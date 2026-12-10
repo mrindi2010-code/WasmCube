@@ -1,4 +1,4 @@
-/* CubeWasm — bus de memoria y MMIO de Flipper (PI, VI, PE, CP, DSP/ARAM, DI, SI, EXI, AI).
+/* WasmCube — bus de memoria y MMIO de Flipper (PI, VI, PE, CP, DSP/ARAM, DI, SI, EXI, AI).
  * MEM1 (24 MB) + ARAM (16 MB) + locked cache (16 KB) viven en un WebAssembly.Memory. */
 "use strict";
 

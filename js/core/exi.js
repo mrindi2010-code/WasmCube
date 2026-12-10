@@ -1,4 +1,4 @@
-/* CubeWasm — dispositivos EXI: Memory Card (ranura A) e IPL/RTC/SRAM (canal 0, dispositivo 1).
+/* WasmCube — dispositivos EXI: Memory Card (ranura A) e IPL/RTC/SRAM (canal 0, dispositivo 1).
  * El bus (bus.js) mueve los bytes de las transferencias inmediatas y DMA; estos objetos responden byte a byte
  * como el hardware real, a partir de la documentación pública del protocolo de la Memory Card. */
 "use strict";

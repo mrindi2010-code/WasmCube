@@ -1,4 +1,4 @@
-/* CubeWasm — recompilador dinámico (JIT) de bloques PowerPC a JavaScript.
+/* WasmCube — recompilador dinámico (JIT) de bloques PowerPC a JavaScript.
  *
  * Cada bloque básico que se ejecuta varias veces se traduce a una función JS especializada: los registros,
  * inmediatos y máscaras quedan como constantes y desaparece el `switch` del intérprete por instrucción.

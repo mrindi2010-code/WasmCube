@@ -1,4 +1,4 @@
-/* CubeWasm — lectura de imagen ISO/GCM y parsers de cabeceras (boot.bin, DOL, FST, banner). */
+/* WasmCube — lectura de imagen ISO/GCM y parsers de cabeceras (boot.bin, DOL, FST, banner). */
 "use strict";
 
 /* Lector por streaming con caché LRU de bloques: la ISO nunca se carga entera en RAM

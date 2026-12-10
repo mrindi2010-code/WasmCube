@@ -1,4 +1,4 @@
-/* CubeWasm — controlador del emulador (sin DOM). El launcher solo llama a estos métodos
+/* WasmCube — controlador del emulador (sin DOM). El launcher solo llama a estos métodos
  * y escucha eventos: "state", "stats", "status", "error". */
 "use strict";
 

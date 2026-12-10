@@ -1,4 +1,4 @@
-/* CubeWasm — launcher: conecta la interfaz con CubeEmulator. No contiene lógica de emulación. */
+/* WasmCube — launcher: conecta la interfaz con CubeEmulator. No contiene lógica de emulación. */
 "use strict";
 
 (function () {
@@ -8,7 +8,8 @@
   const emu = new CubeEmulator($("glCanvas"));
   if (typeof window !== "undefined") window.cubeEmu = emu;            // acceso desde la consola para depurar
   emu.input.attach(window);
-  window.cubewasm = emu; // acceso desde la consola para depurar
+  window.cubewasm = window.wasmcube = emu; // acceso desde la consola para depurar
+  if (typeof WASMCUBE_VERSION !== "undefined" && $("appVersion")) $("appVersion").textContent = "v" + WASMCUBE_VERSION;
 
   const ui = { fstFiltered: [], fstPage: 1 };
 
@@ -147,6 +148,7 @@
 
   emu.on("state", st => {
     const playing = st === "playing";
+    document.body.classList.toggle("playing", playing);
     $("btnPlay").classList.toggle("hidden", playing);
     $("btnPause").classList.toggle("hidden", !playing);
     $("btnPlay").textContent = st === "halted" ? "↺ Volver a empezar" : "▶ Jugar";

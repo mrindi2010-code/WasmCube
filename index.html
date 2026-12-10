@@ -4,7 +4,9 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="dark">
-  <title>CubeWasm — Emulador GameCube</title>
+  <title>WasmCube — Emulador de GameCube en el navegador</title>
+  <meta name="description" content="WasmCube: emulador de GameCube que funciona en el navegador, sin instalar nada.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M32 4 58 18v28L32 60 6 46V18Z' fill='%238b5cf6'/%3E%3Cpath d='M32 4 58 18 32 32 6 18Z' fill='%23ec4899'/%3E%3Cpath d='M32 32 58 18v28L32 60Z' fill='%2322d3ee'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="css/launcher.css">
 </head>
 <body>
@@ -12,10 +14,21 @@
 
     <header class="topbar">
       <div class="brand">
-        <div class="logo" aria-hidden="true">GC</div>
+        <svg class="logo" viewBox="0 0 64 64" aria-hidden="true">
+          <defs>
+            <linearGradient id="lgTop" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f472b6"/><stop offset="1" stop-color="#a855f7"/></linearGradient>
+            <linearGradient id="lgL" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#7c3aed"/><stop offset="1" stop-color="#3b0f8c"/></linearGradient>
+            <linearGradient id="lgR" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#22d3ee"/><stop offset="1" stop-color="#0e5f9c"/></linearGradient>
+          </defs>
+          <path d="M32 4 58 18 32 32 6 18Z" fill="url(#lgTop)"/>
+          <path d="M6 18 32 32v28L6 46Z" fill="url(#lgL)"/>
+          <path d="M58 18 32 32v28l26-14Z" fill="url(#lgR)"/>
+          <path d="M32 18 44 24.5 32 31 20 24.5Z" fill="#0b0716" opacity=".55"/>
+          <path d="M32 4 58 18v28L32 60 6 46V18Z" fill="none" stroke="#fff" stroke-opacity=".35" stroke-width="1.2" stroke-linejoin="round"/>
+        </svg>
         <div>
-          <h1>CubeWasm</h1>
-          <p class="muted" id="hwLine">Detectando equipo…</p>
+          <h1>WasmCube<span class="ver" id="appVersion">v1.0.0</span></h1>
+          <p class="tagline" id="hwLine">Detectando equipo…</p>
         </div>
       </div>
       <div class="topbar-right">
@@ -33,7 +46,8 @@
         <input type="file" id="fileInput" accept=".iso,.gcm" hidden>
         <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Cargar juego">
           <div class="drop-icon" aria-hidden="true">💿</div>
-          <div><strong>Arrastra aquí tu juego</strong> o haz clic para elegirlo</div>
+          <div><strong>Inserta tu disco</strong></div>
+          <div>Arrastra aquí tu juego o haz clic para elegirlo</div>
           <div class="muted small">Imagen de GameCube sin comprimir: .iso o .gcm</div>
         </div>
 
@@ -110,9 +124,9 @@
       </section>
 
       <p class="notice small">
-        <strong>Estado del emulador:</strong> experimental. La CPU, el DVD y las interrupciones están emulados;
-        el vídeo tiene texturas, TEV e iluminación (faltan texturas indirectas y niebla) y todavía no hay sonido.
-        Algunos juegos ya arrancan y se juegan, aunque por debajo de la velocidad real.
+        <strong>WasmCube 1.0.0:</strong> CPU con recompilador JIT, gráficos por WebGL2 (TEV, iluminación, copias EFB),
+        sonido (AX y JAudio), Memory Card, estados guardados y mandos. Todavía faltan texturas indirectas y niebla, y la
+        velocidad depende del juego y del equipo.
       </p>
     </main>
 
@@ -152,8 +166,8 @@
 
         <section class="card">
           <h2>Memory Card (ranura A)</h2>
-          <p class="muted small">Se guarda por juego en el navegador (IndexedDB). La emulación EXI de la tarjeta aún no está
-            implementada, así que el juego todavía no puede guardar partidas en ella.</p>
+          <p class="muted small">Una tarjeta por juego, guardada en el navegador (IndexedDB) y, si eliges carpeta, también en
+            tu disco. Acepta tarjetas .raw de otros emuladores.</p>
           <input type="file" id="cardInput" accept=".raw,.mcr,.gci" hidden>
           <div class="row">
             <button class="btn btn-ghost" id="btnCardImport" type="button">📥 Importar .raw</button>
@@ -223,7 +237,8 @@
     </details>
 
     <footer class="muted small footer">
-      CubeWasm funciona sin instalar nada: abre <code>index.html</code> en Chrome, Brave o Edge. Las imágenes de disco nunca salen de tu equipo.
+      WasmCube funciona sin instalar nada: abre el archivo en Chrome, Brave o Edge. Las imágenes de disco nunca salen de tu equipo.
+      · Código abierto (MIT) · <a href="https://github.com/mrindi2010-code/WasmCube" target="_blank" rel="noopener">GitHub</a>
     </footer>
   </div>
 

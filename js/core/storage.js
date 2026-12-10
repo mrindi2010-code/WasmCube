@@ -1,4 +1,4 @@
-/* CubeWasm — persistencia: Memory Card (IndexedDB), ajustes (localStorage)
+/* WasmCube — persistencia: Memory Card (IndexedDB), ajustes (localStorage)
  * y carpeta de guardado opcional (File System Access API). */
 "use strict";
 

@@ -1,4 +1,4 @@
-/* CubeWasm — estados guardados (savestates): RAM, ARAM, CPU, registros de hardware y de GX.
+/* WasmCube — estados guardados (savestates): RAM, ARAM, CPU, registros de hardware y de GX.
  * Formato: "CWSS" + versión + JSON (con referencias a bloques binarios) + bloques, todo comprimido con gzip.
  * Lo que vive en la GPU (EFB, copias a textura) no se guarda: el juego lo vuelve a dibujar en el siguiente frame. */
 "use strict";
@@ -71,8 +71,8 @@ async function createSavestate(emu) {
 /* Restaura un estado creado por createSavestate. Devuelve la cabecera (juego, fecha). */
 async function loadSavestate(emu, gz) {
   const raw = await ssGzip(gz, false), dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-  if (raw[0] !== 0x43 || raw[1] !== 0x57 || raw[2] !== 0x53 || raw[3] !== 0x53) throw new Error("No es un estado de CubeWasm.");
-  if (dv.getUint32(4) !== SAVESTATE_VERSION) throw new Error("Estado de otra versión de CubeWasm.");
+  if (raw[0] !== 0x43 || raw[1] !== 0x57 || raw[2] !== 0x53 || raw[3] !== 0x53) throw new Error("No es un estado de WasmCube.");
+  if (dv.getUint32(4) !== SAVESTATE_VERSION) throw new Error("Estado de otra versión de WasmCube.");
   const jl = dv.getUint32(8), head = JSON.parse(new TextDecoder().decode(raw.subarray(12, 12 + jl)));
   if (emu.disc && head.game && head.game !== emu.disc.boot.gameId) throw new Error("Este estado es de otro juego (" + head.game + ").");
   const blobs = []; let o = 12 + jl;

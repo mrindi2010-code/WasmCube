@@ -1,4 +1,4 @@
-/* CubeWasm — renderizador del EFB por GPU (WebGL2).
+/* WasmCube — renderizador del EFB por GPU (WebGL2).
  *
  * La transformación de vértices, la iluminación y el recorte siguen en la CPU (gpu.js); aquí solo se
  * pintan los triángulos ya proyectados. Cada configuración de TEV/prueba alfa se traduce a un fragment

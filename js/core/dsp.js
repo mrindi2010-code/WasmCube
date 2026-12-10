@@ -1,4 +1,4 @@
-/* CubeWasm — HLE del microcódigo del DSP.
+/* WasmCube — HLE del microcódigo del DSP.
  * El DSP de audio ejecuta un ucode que trae cada juego. No se ejecuta: se reproduce su protocolo de buzones
  * para que el juego no se quede esperando. Con AX también se genera el sonido; con JAudio todavía no.
  *   - "ax":    ucode AX del SDK (la mayoría de juegos, p. ej. Resident Evil 4). Listas de comandos 0xBABExxxx + dirección,

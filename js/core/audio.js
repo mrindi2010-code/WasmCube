@@ -1,4 +1,4 @@
-/* CubeWasm — salida de sonido.
+/* WasmCube — salida de sonido.
  * El DMA de audio (bus.js) entrega bloques de pares de 16 bits big-endian (derecho, izquierdo) a 32 kHz. Aquí se
  * pasan a flotante, se juntan por frame del navegador y se envían a un AudioWorklet que los remuestrea a la frecuencia
  * de la tarjeta de sonido. Si la emulación va más lenta que el tiempo real, el worklet reproduce un poco más despacio

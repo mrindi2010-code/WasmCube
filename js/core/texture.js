@@ -1,4 +1,4 @@
-/* CubeWasm — formatos de textura de GX: decodificación (RAM → RGBA8) y codificación (copias EFB → textura).
+/* WasmCube — formatos de textura de GX: decodificación (RAM → RGBA8) y codificación (copias EFB → textura).
  * Las texturas de GameCube están en bloques (tiles) big-endian. Píxeles decodificados en un Uint32
  * little-endian: r | g << 8 | b << 16 | a << 24 (el mismo empaquetado que el EFB). */
 "use strict";

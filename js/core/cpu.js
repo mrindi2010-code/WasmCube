@@ -1,4 +1,4 @@
-/* CubeWasm — intérprete PowerPC Gekko (750CL) con caché de bloques decodificados.
+/* WasmCube — intérprete PowerPC Gekko (750CL) con caché de bloques decodificados.
  * Incluye enteros, FPU, paired singles (ps_*, psq_l/st con GQR), excepciones externas y decrementador. */
 "use strict";
 

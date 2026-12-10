@@ -1,4 +1,4 @@
-/* CubeWasm — Flipper GX: procesador de comandos (FIFO + display lists), decodificador de vértices
+/* WasmCube — Flipper GX: procesador de comandos (FIFO + display lists), decodificador de vértices
  * (VCD/VAT, directo e indexado), XF (matrices, proyección, viewport, iluminación por vértice y generación
  * de coordenadas de textura), rasterizador por software con texturas, TEV, prueba alfa, Z y mezcla,
  * copias EFB→XFB y EFB→textura, y presentación del XFB por WebGL2.

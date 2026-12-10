@@ -1,6 +1,7 @@
-# CubeWasm: estado y plan de acción
+# WasmCube: estado y plan de acción
 
-Rama de trabajo: `claude/project-thread-twtf50` (todo subido). Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documentación del hardware.
+Repositorio público `mrindi2010-code/WasmCube`, rama `main`. Versión 1.0.0 (archivo único: `node build/build.mjs`).
+Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documentación del hardware.
 
 ## Estado actual (diciembre de 2026)
 
