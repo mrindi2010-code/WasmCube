@@ -1,0 +1,122 @@
+/* CubeWasm — lectura de imagen ISO/GCM y parsers de cabeceras (boot.bin, DOL, FST, banner). */
+"use strict";
+
+/* Lector por streaming con caché LRU de bloques: la ISO nunca se carga entera en RAM
+ * (importante en Chromebooks de 4 GB) y las lecturas repetidas del DVD no tocan disco. */
+class DiscStreamReader {
+  constructor(file, cacheBlocks = 48) {
+    this.file = file; this.size = file.size; this.totalBytesRead = 0;
+    this.blockSize = 256 * 1024; this.maxBlocks = cacheBlocks; this.cache = new Map();
+  }
+  async _block(idx) {
+    let b = this.cache.get(idx);
+    if (b) { this.cache.delete(idx); this.cache.set(idx, b); return b; }
+    const off = idx * this.blockSize;
+    b = new Uint8Array(await this.file.slice(off, Math.min(this.size, off + this.blockSize)).arrayBuffer());
+    this.totalBytesRead += b.length;
+    this.cache.set(idx, b);
+    if (this.cache.size > this.maxBlocks) this.cache.delete(this.cache.keys().next().value);
+    return b;
+  }
+  async readBytes(off, len) {
+    off = Math.max(0, off); len = Math.max(0, Math.min(len, this.size - off));
+    const out = new Uint8Array(len);
+    // Lecturas grandes (carga del DOL, DMAs de varios MB) van directas, sin ensuciar la caché.
+    if (len > this.blockSize * 4) {
+      out.set(new Uint8Array(await this.file.slice(off, off + len).arrayBuffer()));
+      this.totalBytesRead += len;
+      return out;
+    }
+    let done = 0;
+    while (done < len) {
+      const pos = off + done, idx = Math.floor(pos / this.blockSize), inner = pos - idx * this.blockSize;
+      const blk = await this._block(idx);
+      const n = Math.min(len - done, blk.length - inner);
+      if (n <= 0) break;
+      out.set(blk.subarray(inner, inner + n), done);
+      done += n;
+    }
+    return out;
+  }
+  async readView(off, len) { const b = await this.readBytes(off, len); return new DataView(b.buffer, b.byteOffset, b.byteLength); }
+}
+
+function parseBootHeader(view) {
+  const b = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+  const rKey = String.fromCharCode(b[3]), rInfo = REGION_CODES[rKey] || { name: rKey, encoding: "windows-1252", tvMode: 0 };
+  return {
+    gameId: String.fromCharCode(b[0], b[1], b[2], b[3]), makerCode: String.fromCharCode(b[4], b[5]),
+    regionInfo: rInfo, magicWord: view.getUint32(0x1C, false) >>> 0,
+    internalTitle: decodeCString(b, 0x20, 0x3E0, rInfo.encoding),
+    dolOffset: view.getUint32(0x420, false) >>> 0, fstOffset: view.getUint32(0x424, false) >>> 0,
+    fstSize: view.getUint32(0x428, false) >>> 0, fstMaxSize: view.getUint32(0x42C, false) >>> 0
+  };
+}
+
+function parseDolHeader(view, dolOff) {
+  const sections = []; let totalPayloadSize = 0;
+  for (let i = 0; i < 7; i++) {
+    const fo = view.getUint32(i * 4, false) >>> 0, ra = view.getUint32(0x48 + i * 4, false) >>> 0, sz = view.getUint32(0x90 + i * 4, false) >>> 0;
+    if (sz && fo) { sections.push({ name: ".text" + i, discOffset: dolOff + fo, ramAddr: ra, size: sz, loaded: false }); totalPayloadSize += sz; }
+  }
+  for (let i = 0; i < 11; i++) {
+    const fo = view.getUint32(0x1C + i * 4, false) >>> 0, ra = view.getUint32(0x64 + i * 4, false) >>> 0, sz = view.getUint32(0xAC + i * 4, false) >>> 0;
+    if (sz && fo) { sections.push({ name: ".data" + i, discOffset: dolOff + fo, ramAddr: ra, size: sz, loaded: false }); totalPayloadSize += sz; }
+  }
+  return { sections, bssAddr: view.getUint32(0xD8, false) >>> 0, bssSize: view.getUint32(0xDC, false) >>> 0, entryPoint: view.getUint32(0xE0, false) >>> 0, totalPayloadSize };
+}
+
+function parseFst(view, enc) {
+  const b = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+  if (b.length < 12) return { totalEntries: 0, entries: [] };
+  const totalEntries = Math.min(view.getUint32(8, false) >>> 0, Math.floor(b.length / 12));
+  const strOff = totalEntries * 12;
+  const entries = [], stack = [{ name: "", endIdx: totalEntries }];
+  for (let i = 1; i < totalEntries; i++) {
+    while (stack.length > 1 && i >= stack[stack.length - 1].endIdx) stack.pop();
+    const base = i * 12, flags = view.getUint8(base);
+    const nameOff = (view.getUint8(base + 1) << 16) | (view.getUint8(base + 2) << 8) | view.getUint8(base + 3);
+    const p1 = view.getUint32(base + 4, false) >>> 0, p2 = view.getUint32(base + 8, false) >>> 0;
+    const name = decodeCString(b, strOff + nameOff, 512, enc);
+    const parent = stack.map(d => d.name).filter(Boolean).join("/");
+    const fullPath = parent ? "/" + parent + "/" + name : "/" + name;
+    if (flags === 1) { entries.push({ index: i, isDir: true, fullPath: fullPath + "/", offset: p1, size: p2 }); stack.push({ name, endIdx: p2 }); }
+    else entries.push({ index: i, isDir: false, fullPath, offset: p1, size: p2 });
+  }
+  return { totalEntries, entries };
+}
+
+/* Banner opening.bnr: imagen 96×32 RGB5A3 en tiles 4×4 + textos. */
+function decodeOpeningBanner(view, canvas, enc) {
+  const b = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+  const magic = String.fromCharCode(b[0], b[1], b[2], b[3]);
+  if (magic !== "BNR1" && magic !== "BNR2") return null;
+  const ctx = canvas.getContext("2d"), img = ctx.createImageData(96, 32), rgba = img.data;
+  let src = 0x20;
+  for (let ty = 0; ty < 32; ty += 4) for (let tx = 0; tx < 96; tx += 4)
+    for (let py = 0; py < 4; py++) for (let px = 0; px < 4; px++) {
+      const p = view.getUint16(src, false); src += 2;
+      let r, g, bl, a;
+      if (p & 0x8000) { r = ((p >> 10) & 0x1F) * 255 / 31; g = ((p >> 5) & 0x1F) * 255 / 31; bl = (p & 0x1F) * 255 / 31; a = 255; }
+      else { a = ((p >> 12) & 7) * 255 / 7; r = ((p >> 8) & 15) * 17; g = ((p >> 4) & 15) * 17; bl = (p & 15) * 17; }
+      const idx = ((ty + py) * 96 + (tx + px)) * 4; rgba[idx] = r | 0; rgba[idx + 1] = g | 0; rgba[idx + 2] = bl | 0; rgba[idx + 3] = a | 0;
+    }
+  ctx.putImageData(img, 0, 0);
+  return {
+    title: decodeCString(b, 0x1860, 0x40, enc) || decodeCString(b, 0x1820, 0x20, enc),
+    maker: decodeCString(b, 0x18A0, 0x40, enc) || decodeCString(b, 0x1840, 0x20, enc)
+  };
+}
+
+function evaluateCompatibility(boot, dol, fileSize, hasGl2) {
+  const dolInBounds = boot.dolOffset > 0 && boot.dolOffset + DOL_HEADER_SIZE <= fileSize;
+  const entryValid = dol.entryPoint >= MEM1_BASE && dol.entryPoint < MEM1_END;
+  const memFits = dol.sections.every(s => s.ramAddr >= MEM1_BASE && (s.ramAddr + s.size) <= MEM1_END);
+  const checks = [
+    { label: "Firma GameCube", ok: boot.magicWord === GC_MAGIC_WORD },
+    { label: "Ejecutable .DOL válido", ok: dolInBounds && dol.sections.length > 0 },
+    { label: "Cabe en MEM1 (24 MB)", ok: memFits && entryValid },
+    { label: "WebGL2 + WebAssembly", ok: hasGl2 && typeof WebAssembly === "object" }
+  ];
+  return { compatible: checks.every(c => c.ok), checks };
+}

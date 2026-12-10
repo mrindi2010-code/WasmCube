@@ -1,0 +1,3015 @@
+<!DOCTYPE html>
+<html lang="es"><head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CubeWasm — Emulador Nintendo GameCube (WebGL2 + Wasm)</title>
+    <style>
+        :root {
+            --bg: #0d0f17;
+            --panel: #161926;
+            --panel-alt: #1d2133;
+            --border: #2b314a;
+            --accent: #6c63ff;
+            --accent-hover: #837dff;
+            --ok: #2ecc71;
+            --warn: #f39c12;
+            --err: #e74c3c;
+            --text: #e8ecf5;
+            --muted: #939bb5;
+            --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        body {
+            background: var(--bg);
+            color: var(--text);
+            font-family: var(--sans);
+            font-size: 14px;
+            line-height: 1.5;
+            padding: 12px;
+        }
+
+        .container {
+            max-width: 1180px;
+            margin: 0 auto;
+            display: flex;
+            flex-direction: column;
+            gap: 14px;
+        }
+
+        header, .card {
+            background: var(--panel);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 14px 16px;
+        }
+
+        header {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+        }
+
+        .brand {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+
+        .cube-badge {
+            width: 40px;
+            height: 40px;
+            flex-shrink: 0;
+            border-radius: 10px;
+            background: linear-gradient(135deg, #6c63ff, #3e37a8);
+            display: grid;
+            place-items: center;
+            font-weight: 800;
+            font-family: var(--mono);
+            font-size: 16px;
+            color: #fff;
+            box-shadow: 0 4px 14px rgba(108, 99, 255, 0.4);
+        }
+
+        h1 {
+            font-size: 17px;
+            font-weight: 700;
+        }
+
+        .subtitle {
+            font-size: 12px;
+            color: var(--muted);
+        }
+
+        .btn {
+            background: var(--accent);
+            color: #fff;
+            border: none;
+            border-radius: 8px;
+            padding: 10px 16px;
+            font-size: 13.5px;
+            font-weight: 700;
+            cursor: pointer;
+        }
+
+            .btn:hover:not(:disabled) {
+                background: var(--accent-hover);
+            }
+
+            .btn:disabled {
+                opacity: 0.45;
+                cursor: not-allowed;
+            }
+
+        .btn-secondary {
+            background: var(--panel-alt);
+            border: 1px solid var(--border);
+            color: var(--text);
+            padding: 8px 13px;
+            font-size: 13px;
+        }
+
+            .btn-secondary:hover:not(:disabled) {
+                background: #262b42;
+            }
+
+        .btn-play {
+            background: linear-gradient(135deg, #27ae60, #2ecc71);
+            color: #07190e;
+            font-size: 16px;
+            padding: 12px 28px;
+        }
+
+        .dropzone {
+            background: var(--panel);
+            border: 2px dashed var(--border);
+            border-radius: 12px;
+            padding: 16px;
+            text-align: center;
+            cursor: pointer;
+        }
+
+            .dropzone.dragover {
+                border-color: var(--accent);
+                background: rgba(108, 99, 255, 0.08);
+            }
+
+        .library-list {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-top: 8px;
+        }
+
+        .lib-item {
+            background: var(--panel-alt);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 7px 12px;
+            font-size: 12.5px;
+            cursor: pointer;
+            color: var(--text);
+            font-family: var(--mono);
+        }
+
+        .telemetry {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+        }
+
+        .metric {
+            background: var(--panel-alt);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 6px 10px;
+            flex: 1 1 135px;
+        }
+
+        .metric-label {
+            font-size: 10px;
+            text-transform: uppercase;
+            letter-spacing: 0.06em;
+            color: var(--muted);
+        }
+
+        .metric-val {
+            font-family: var(--mono);
+            font-size: 12.5px;
+            font-weight: 600;
+        }
+
+        .compat-card {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 16px;
+            align-items: center;
+            justify-content: space-between;
+        }
+
+        .game-hero {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 14px;
+            align-items: center;
+            flex: 1 1 320px;
+        }
+
+        canvas#bnrCanvas {
+            width: 192px;
+            height: 64px;
+            image-rendering: pixelated;
+            background: #090b10;
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            flex-shrink: 0;
+        }
+
+        .pill {
+            display: inline-block;
+            font-family: var(--mono);
+            font-size: 11.5px;
+            font-weight: 700;
+            padding: 3px 10px;
+            border-radius: 999px;
+            background: var(--panel-alt);
+            border: 1px solid var(--border);
+            color: var(--muted);
+        }
+
+            .pill.ok {
+                color: var(--ok);
+                border-color: rgba(46,204,113,0.45);
+                background: rgba(46,204,113,0.1);
+            }
+
+            .pill.warn {
+                color: var(--warn);
+                border-color: rgba(243,156,18,0.45);
+                background: rgba(243,156,18,0.1);
+            }
+
+            .pill.err {
+                color: var(--err);
+                border-color: rgba(231,76,60,0.45);
+                background: rgba(231,76,60,0.1);
+            }
+
+        .checklist {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px 14px;
+            font-size: 12px;
+            margin-top: 6px;
+        }
+
+        .chk-ok {
+            color: #a9f5c6;
+        }
+
+        .chk-err {
+            color: #ffb3ab;
+        }
+
+        .viewport-wrap {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 10px;
+            background: #07090e;
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 12px;
+        }
+
+        .screen-stage {
+            position: relative;
+            width: 100%;
+            max-width: 640px;
+            aspect-ratio: 4 / 3;
+            border-radius: 8px;
+            overflow: hidden;
+            border: 1px solid #2b314a;
+            background: #000;
+        }
+
+            .screen-stage:fullscreen {
+                max-width: none;
+                width: 100vw;
+                height: 100vh;
+                border-radius: 0;
+                border: none;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                background: #000;
+            }
+
+                .screen-stage:fullscreen canvas#glCanvas {
+                    width: auto;
+                    height: 100%;
+                    max-width: 100%;
+                    aspect-ratio: 4 / 3;
+                }
+
+        canvas#glCanvas {
+            width: 100%;
+            height: 100%;
+            display: block;
+        }
+
+        .boot-screen {
+            position: absolute;
+            inset: 0;
+            background: radial-gradient(circle at center, rgba(28,33,56,0.92), rgba(9,11,18,0.97));
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            padding: 24px;
+            text-align: center;
+            gap: 14px;
+            z-index: 5;
+        }
+
+        .boot-spinner {
+            width: 44px;
+            height: 44px;
+            border-radius: 50%;
+            border: 4px solid rgba(108,99,255,0.22);
+            border-top-color: var(--accent);
+            animation: spin 0.9s linear infinite;
+        }
+
+            .boot-spinner.paused {
+                animation-play-state: paused;
+                border-top-color: var(--muted);
+            }
+
+        @keyframes spin {
+            to {
+                transform: rotate(360deg);
+            }
+        }
+
+        .boot-progress-outer {
+            width: min(360px, 90%);
+            height: 10px;
+            border-radius: 999px;
+            background: #141827;
+            border: 1px solid var(--border);
+            overflow: hidden;
+        }
+
+        .boot-progress-inner {
+            height: 100%;
+            width: 15%;
+            background: linear-gradient(90deg, #6c63ff, #2ecc71);
+            transition: width 0.25s ease;
+        }
+
+        .boot-stage-txt {
+            font-size: 13px;
+            font-weight: 600;
+            color: #e8ecf5;
+        }
+
+        .boot-sub-txt {
+            font-family: var(--mono);
+            font-size: 11.5px;
+            color: var(--muted);
+        }
+
+        .hud-overlay {
+            position: absolute;
+            left: 10px;
+            bottom: 10px;
+            pointer-events: none;
+            z-index: 6;
+            font-family: var(--mono);
+            font-size: 11px;
+            color: rgba(232,236,245,0.9);
+            background: rgba(10,12,18,0.72);
+            padding: 4px 8px;
+            border-radius: 5px;
+            border: 1px solid rgba(108,99,255,0.4);
+        }
+
+        .player-bar {
+            width: 100%;
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            align-items: center;
+            justify-content: space-between;
+        }
+
+        .controls-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            align-items: center;
+        }
+
+        select, input[type="search"], input[type="text"] {
+            background: var(--panel-alt);
+            border: 1px solid var(--border);
+            color: var(--text);
+            padding: 6px 10px;
+            border-radius: 6px;
+            font-size: 12.5px;
+            font-family: var(--mono);
+        }
+
+        details.tech-panel {
+            background: var(--panel);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 12px 16px;
+        }
+
+            details.tech-panel summary {
+                cursor: pointer;
+                font-weight: 700;
+                font-size: 13px;
+                color: #c7ceea;
+                text-transform: uppercase;
+                letter-spacing: 0.04em;
+            }
+
+        .tech-body {
+            margin-top: 14px;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+
+        .grid-2 {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr));
+            gap: 12px;
+        }
+
+        .kv-grid {
+            display: grid;
+            grid-template-columns: minmax(115px, 155px) 1fr;
+            gap: 6px 10px;
+            font-size: 12.5px;
+        }
+
+        .k {
+            color: var(--muted);
+        }
+
+        .v {
+            font-family: var(--mono);
+            word-break: break-word;
+        }
+
+        .hex-dump {
+            background: #0a0c12;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 10px;
+            font-family: var(--mono);
+            font-size: 12px;
+            color: #b7c2e8;
+            overflow-x: auto;
+            white-space: pre;
+            line-height: 1.45;
+        }
+
+        .gpr-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+            gap: 4px 8px;
+            font-family: var(--mono);
+            font-size: 11.5px;
+            background: #0a0c12;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 10px;
+        }
+
+        .gpr-cell {
+            display: flex;
+            justify-content: space-between;
+        }
+
+        .gpr-name {
+            color: #8fa8ff;
+        }
+
+        .table-wrap {
+            overflow-x: auto;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-family: var(--mono);
+            font-size: 12px;
+        }
+
+        th, td {
+            padding: 6px 10px;
+            text-align: left;
+            border-bottom: 1px solid var(--border);
+            white-space: nowrap;
+        }
+
+        th {
+            background: var(--panel-alt);
+            color: var(--muted);
+            position: sticky;
+            top: 0;
+        }
+
+        .status-banner {
+            display: none;
+            padding: 12px 14px;
+            border-radius: 8px;
+            font-size: 13px;
+            border: 1px solid;
+        }
+
+            .status-banner.err {
+                display: block;
+                background: rgba(231,76,60,0.12);
+                border-color: rgba(231,76,60,0.45);
+                color: #ffb3ab;
+            }
+
+            .status-banner.warn {
+                display: block;
+                background: rgba(243,156,18,0.12);
+                border-color: rgba(243,156,18,0.45);
+                color: #fad7a0;
+            }
+
+        .hidden {
+            display: none !important;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <div class="brand">
+                <div class="cube-badge">GC</div>
+                <div>
+                    <h1>CubeWasm — Nintendo GameCube</h1>
+                    <div class="subtitle" id="hwSubtitle">GPU: NVIDIA, NVIDIA GeForce RTX 3050 Laptop GPU • RAM Host: ~16 GB (12 hilos)</div>
+                </div>
+            </div>
+            <div class="controls-row">
+                <span class="pill ok" id="pillSelfTest">Auto-Test: OK</span>
+                <input type="file" id="fileInput" accept=".iso,.gcm" class="hidden">
+                <button class="btn" id="btnSelect" type="button">Cargar .ISO / .GCM</button>
+            </div>
+        </header>
+
+        <div class="status-banner" id="statusBanner"></div>
+
+        <div id="mainArea" class="hidden" style="display:flex; flex-direction:column; gap:14px;">
+            <section class="card compat-card">
+                <div class="game-hero">
+                    <canvas id="bnrCanvas" width="96" height="32"></canvas>
+                    <div style="min-width:200px; flex:1;">
+                        <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
+                            <strong style="font-size:16px;" id="heroTitle">—</strong>
+                            <span class="pill" id="pillCompat">—</span>
+                        </div>
+                        <div class="subtitle" id="heroSub">—</div>
+                        <div class="checklist" id="compatChecklist"></div>
+                    </div>
+                </div>
+                <div class="controls-row">
+                    <button class="btn btn-play" id="btnPlay" type="button" disabled="disabled">▶ PLAY</button>
+                    <button class="btn btn-secondary hidden" id="btnPause" type="button">⏸ Pausar</button>
+                    <button class="btn btn-secondary hidden" id="btnStop" type="button">⏹ Detener</button>
+                    <button class="btn btn-secondary" id="btnReset" type="button" disabled="disabled">↺ Reiniciar</button>
+                </div>
+            </section>
+
+            <section class="viewport-wrap">
+                <div class="player-bar">
+                    <div class="controls-row">
+                        <span class="pill" id="pillVideoMode">WebGL2 640×480 (Listo)</span>
+                        <span class="pill" id="pillFps">0 FPS • 0.00 MIPS</span>
+                    </div>
+                    <div class="controls-row">
+                        <label for="selPerfMode" style="font-size:12px; color:var(--muted);">Rendimiento:</label>
+                        <select id="selPerfMode">
+                            <option value="auto" selected="selected">Auto (Máx. FPS / VSync)</option>
+                            <option value="turbo">Turbo Boot (24ms CPU)</option>
+                        </select>
+                        <label for="selFrameSkip" style="font-size:12px; color:var(--muted);">Skip:</label>
+                        <select id="selFrameSkip">
+                            <option value="auto" selected="selected">Auto</option>
+                            <option value="0">0</option>
+                            <option value="1">1</option>
+                            <option value="2">2</option>
+                        </select>
+                        <button class="btn btn-secondary" id="btnFullscreen" type="button">⛶ Pantalla Completa</button>
+                    </div>
+                </div>
+
+                <div class="screen-stage" id="screenStage">
+                    <canvas id="glCanvas" width="640" height="480"></canvas>
+                    <div class="boot-screen" id="bootScreen">
+                        <div class="boot-spinner paused" id="bootSpinner"></div>
+                        <div class="boot-stage-txt" id="bootStageTxt">Listo para arrancar — Pulsa ▶ PLAY</div>
+                        <div class="boot-progress-outer"><div class="boot-progress-inner" id="bootProgressBar" style="width:20%;"></div></div>
+                        <div class="boot-sub-txt" id="bootSubTxt">MEM1 (24 MB) + ARAM (16 MB) listos</div>
+                    </div>
+                    <div class="hud-overlay hidden" id="hudOverlay">—</div>
+                </div>
+
+                <div class="subtitle" style="text-align:center;">
+                    Controles: <strong>Flechas/WASD</strong> Stick • <strong>Z</strong>=A • <strong>X</strong>=B • <strong>C</strong>=X • <strong>V</strong>=Y • <strong>Enter</strong>=Start • <strong>Q/E</strong>=L/R
+                </div>
+            </section>
+
+            <div class="telemetry">
+                <div class="metric"><div class="metric-label">GPU Activa (WebGL2)</div><div class="metric-val" id="mGpuName">NVIDIA, NVIDIA GeForce RTX 3050 Laptop GPU</div></div>
+                <div class="metric"><div class="metric-label">Memory Card (IndexedDB)</div><div class="metric-val" id="mSaveState">Slot A (2 MB)</div></div>
+                <div class="metric"><div class="metric-label">RAM Wasm (MEM1+ARAM)</div><div class="metric-val" id="mRamUsed">~42 MB / 150 MB</div></div>
+                <div class="metric"><div class="metric-label">Block Cache HitRate</div><div class="metric-val" id="mCacheRate">0%</div></div>
+            </div>
+
+            <details class="tech-panel">
+                <summary>Detalles Técnicos, Memory Card (.raw) &amp; Código Fuente C++ (.ZIP)</summary>
+                <div class="tech-body">
+                    <div class="card" style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px;">
+                        <div>
+                            <strong style="font-size:13px;">Memory Card Slot A (2 MB en IndexedDB)</strong>
+                            <div class="subtitle">Guardado por Game ID. Exporta/importa <code>.raw</code> o descarga el código en <code>.ZIP</code>.</div>
+                        </div>
+                        <div class="controls-row">
+                            <input type="file" id="saveImportInput" accept=".raw,.mcr" class="hidden">
+                            <button class="btn btn-secondary" id="btnImportSave" type="button">📥 Importar .raw</button>
+                            <button class="btn btn-secondary" id="btnExportSave" type="button">💾 Exportar .raw</button>
+                            <button class="btn" id="btnDownloadZip" type="button">📦 Proyecto (.ZIP)</button>
+                        </div>
+                    </div>
+
+                    <div class="grid-2">
+                        <div class="card"><div class="kv-grid" id="bootMetaGrid"></div></div>
+                        <div class="card"><div class="kv-grid" id="dolSummaryGrid"></div></div>
+                    </div>
+
+                    <div class="card">
+                        <div class="controls-row" style="justify-content:space-between;">
+                            <strong style="font-size:12px; color:#c7ceea;">CPU POWERPC GEKKO, DESENSAMBLADOR &amp; TRACE MMIO</strong>
+                            <div class="controls-row">
+                                <button class="btn btn-secondary" id="btnCpuStep" type="button">1 Paso</button>
+                                <button class="btn btn-secondary" id="btnCpuBlock" type="button">1 Bloque</button>
+                            </div>
+                        </div>
+                        <div class="grid-2">
+                            <div class="hex-dump" id="cpuDisasm">—</div>
+                            <div class="hex-dump" id="cpuSpecialRegs">—</div>
+                        </div>
+                        <div class="gpr-grid" id="cpuGprGrid"></div>
+                    </div>
+
+                    <div class="card">
+                        <div class="controls-row">
+                            <strong style="font-size:12px; color:#c7ceea;">INSPECTOR RAM WASM (BIG-ENDIAN)</strong>
+                            <input type="text" id="busAddrInput" value="0x8000522C" style="width:120px;">
+                            <button class="btn btn-secondary" id="btnBusRead" type="button">Leer 48 B</button>
+                        </div>
+                        <div class="hex-dump" id="busHexDump">—</div>
+                    </div>
+
+                    <div class="card">
+                        <div class="controls-row" style="justify-content:space-between;">
+                            <strong style="font-size:12px; color:#c7ceea;">TABLA FST (<span id="lblFstTotal">0</span> entradas)</strong>
+                            <div class="controls-row">
+                                <input type="search" id="fstSearch" placeholder="Filtrar archivos...">
+                                <button class="btn btn-secondary" id="btnPrevPage" type="button" disabled="disabled">Ant</button>
+                                <span class="pill" id="lblPageInfo">1/1</span>
+                                <button class="btn btn-secondary" id="btnNextPage" type="button" disabled="disabled">Sig</button>
+                            </div>
+                        </div>
+                        <div class="table-wrap" style="max-height:240px;">
+                            <table>
+                                <thead><tr><th>#</th><th>Tipo</th><th>Ruta</th><th>Offset ISO</th><th>Tamaño</th></tr></thead>
+                                <tbody id="fstTableBody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <strong style="font-size:12px; color:#c7ceea;">SECCIONES DEL EJECUTABLE .DOL</strong>
+                        <div class="table-wrap" style="max-height:220px;">
+                            <table>
+                                <thead><tr><th>Sección</th><th>Offset ISO</th><th>Dirección RAM</th><th>Tamaño</th><th>Estado</th></tr></thead>
+                                <tbody id="dolSectionsBody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+            </details>
+        </div>
+    </div>
+
+    <script>
+            "use strict";
+
+            let CLEAN_INDEX_HTML = "";
+            document.addEventListener("DOMContentLoaded", () => {
+              CLEAN_INDEX_HTML = "<!DOCTYPE html>\n" + document.documentElement.outerHTML;
+            });
+
+            const GC_MAGIC_WORD = 0xC2339F3D, WII_MAGIC_WORD = 0x5D1C9EA3;
+            const BOOT_HEADER_SIZE = 0x0440, BI2_OFFSET = 0x0440, BI2_FULL_SIZE = 0x2000;
+            const APPLOADER_OFFSET = 0x2440, DOL_HEADER_SIZE = 0x0100;
+            const MEM1_BASE = 0x80000000, MEM1_SIZE = 24 * 1024 * 1024, ARAM_SIZE = 16 * 1024 * 1024;
+            const MEM1_END = MEM1_BASE + MEM1_SIZE, STREAM_CHUNK_SIZE = 64 * 1024, FST_PAGE_SIZE = 100, MC_SIZE = 2 * 1024 * 1024;
+            const HOST_RAM_GB = navigator.deviceMemory || 4, HOST_CORES = navigator.hardwareConcurrency || 2;
+            const BLOCK_CACHE_MASK = (HOST_RAM_GB >= 8) ? 0xFFFFF : 0x3FFFF;
+
+            const REGION_CODES = {
+              "E": { name: "NTSC-U (EE.UU.)", encoding: "windows-1252", tvMode: 0 },
+              "J": { name: "NTSC-J (Japón)", encoding: "shift-jis", tvMode: 0 },
+              "P": { name: "PAL (Europa)", encoding: "windows-1252", tvMode: 1 },
+              "D": { name: "PAL (Alemania)", encoding: "windows-1252", tvMode: 1 },
+              "F": { name: "PAL (Francia)", encoding: "windows-1252", tvMode: 1 },
+              "S": { name: "PAL (España)", encoding: "windows-1252", tvMode: 1 },
+              "I": { name: "PAL (Italia)", encoding: "windows-1252", tvMode: 1 },
+              "K": { name: "NTSC-K (Corea)", encoding: "shift-jis", tvMode: 0 }
+            };
+            const MAKER_CODES = { "01": "Nintendo", "08": "Capcom", "41": "Ubisoft", "52": "Activision", "69": "Electronic Arts", "8P": "Sega", "A4": "Konami", "AF": "Namco" };
+
+            const OP = {
+              ILLEGAL: 0, NOP: 1, ADDI: 2, ADDIS: 3, ADD: 4, ADDC: 5, ADDE: 6, ADDZE: 7, ADDME: 8,
+              ADDIC: 9, ADDIC_RC: 10, SUBF: 11, SUBFC: 12, SUBFE: 13, SUBFZE: 14, SUBFME: 15, SUBFIC: 16,
+              NEG: 17, MULLI: 18, MULLW: 19, MULHW: 20, MULHWU: 21, DIVW: 22, DIVWU: 23,
+              ORI: 24, ORIS: 25, XORI: 26, XORIS: 27, ANDI: 28, ANDIS: 29,
+              OR: 30, ORC: 31, XOR: 32, AND: 33, ANDC: 34, NAND: 35, NOR: 36, EQV: 37,
+              EXTSB: 38, EXTSH: 39, CNTLZW: 40, SLW: 41, SRW: 42, SRAW: 43, SRAWI: 44,
+              RLWINM: 45, RLWIMI: 46, RLWNM: 47, CMPWI: 48, CMPW: 49, CMPLWI: 50, CMPLW: 51,
+              MFCR: 52, MCRXR: 53, MTCRF: 54, MCRF: 55, CR_OP: 56,
+              LBZ: 57, LBZU: 58, LBZX: 59, LBZUX: 60, LHZ: 61, LHZU: 62, LHZX: 63, LHZUX: 64,
+              LHA: 65, LHAU: 66, LHAX: 67, LHAUX: 68, LWZ: 69, LWZU: 70, LWZX: 71, LWZUX: 72,
+              LWARX: 73, LWBRX: 74, LHBRX: 75, STB: 76, STBU: 77, STBX: 78, STBUX: 79,
+              STH: 80, STHU: 81, STHX: 82, STHUX: 83, STW: 84, STWU: 85, STWX: 86, STWUX: 87,
+              STWBRX: 88, STHBRX: 89, STWCX: 90, LMW: 91, STMW: 92, DCBZ: 93,
+              B: 94, BC: 95, BCLR: 96, BCCTR: 97, MFSPR: 98, MTSPR: 99, MFTB: 100,
+              MFMSR: 101, MTMSR: 102, MFSR: 103, MTSR: 104, RFI: 105, SC: 106,
+              LFS: 107, LFSU: 108, LFSX: 109, LFSUX: 110, LFD: 111, LFDU: 112, LFDX: 113, LFDUX: 114,
+              STFS: 115, STFSU: 116, STFSX: 117, STFSUX: 118, STFD: 119, STFDU: 120, STFDX: 121, STFDUX: 122,
+              FPU_S: 123, FPU_D: 124, PS_MEM: 125
+            };
+            const OP_NAMES = Object.fromEntries(Object.entries(OP).map(([k, v]) => [v, k.toLowerCase()]));
+
+            class MemoryCardStore {
+              constructor() { this.db = null; this.data = new Uint8Array(MC_SIZE); this.data.fill(0xFF); this.gameKey = "DEFAULT"; }
+              async openDb() {
+                if (this.db) return this.db;
+                return new Promise(res => {
+                  try {
+                    const req = indexedDB.open("CubeWasmSaves", 1);
+                    req.onupgradeneeded = () => req.result.createObjectStore("cards");
+                    req.onsuccess = () => { this.db = req.result; res(this.db); };
+                    req.onerror = () => res(null);
+                  } catch { res(null); }
+                });
+              }
+              async loadForGame(gameId) {
+                this.gameKey = "MC_A_" + gameId;
+                const db = await this.openDb(); if (!db) return;
+                return new Promise(res => {
+                  const req = db.transaction("cards", "readonly").objectStore("cards").get(this.gameKey);
+                  req.onsuccess = () => {
+                    if (req.result instanceof Uint8Array && req.result.length === MC_SIZE) this.data.set(req.result);
+                    else this.data.fill(0xFF);
+                    res();
+                  };
+                  req.onerror = () => res();
+                });
+              }
+              async save() {
+                const db = await this.openDb(); if (!db) return;
+                db.transaction("cards", "readwrite").objectStore("cards").put(this.data, this.gameKey);
+              }
+            }
+            const mcStore = new MemoryCardStore();
+            const SETTINGS_KEY = "CubeWasmSettings_v1";
+            function loadSettings() {
+              try { return Object.assign({ perfMode: "auto", frameSkip: "auto", saveDirName: "" }, JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}")); }
+              catch { return { perfMode: "auto", frameSkip: "auto", saveDirName: "" }; }
+            }
+            function saveSettings(patch) {
+              const s = Object.assign(loadSettings(), patch || {});
+              localStorage.setItem(SETTINGS_KEY, JSON.stringify(s));
+              return s;
+            }
+            let saveDirHandle = null; // File System Access API directory
+            async function ensureGameSaveFolder(gameId) {
+              if (!saveDirHandle || !gameId) return null;
+              try {
+                const dir = await saveDirHandle.getDirectoryHandle(gameId, { create: true });
+                return dir;
+              } catch { return null; }
+            }
+            async function persistMcToFolder(gameId) {
+              const dir = await ensureGameSaveFolder(gameId);
+              if (!dir) return false;
+              try {
+                const fh = await dir.getFileHandle("card_A.raw", { create: true });
+                const w = await fh.createWritable();
+                await w.write(mcStore.data);
+                await w.close();
+                return true;
+              } catch { return false; }
+            }
+            async function loadMcFromFolder(gameId) {
+              const dir = await ensureGameSaveFolder(gameId);
+              if (!dir) return false;
+              try {
+                const fh = await dir.getFileHandle("card_A.raw");
+                const file = await fh.getFile();
+                const buf = new Uint8Array(await file.arrayBuffer());
+                mcStore.data.fill(0xFF);
+                mcStore.data.set(buf.subarray(0, Math.min(buf.length, MC_SIZE)));
+                await mcStore.save();
+                return true;
+              } catch { return false; }
+            }
+
+            function uleb128(v) { const o = []; v >>>= 0; do { let b = v & 0x7F; v >>>= 7; if (v) b |= 0x80; o.push(b); } while (v); return o; }
+            function wStr(s) { const b = Array.from(s, c => c.charCodeAt(0)); return [...uleb128(b.length), ...b]; }
+            function wSec(id, p) { return [id, ...uleb128(p.length), ...p]; }
+            function wCode(ops) { const b = [0x00, ...ops, 0x0B]; return [...uleb128(b.length), ...b]; }
+
+            function buildMem1WasmBytes() {
+              return new Uint8Array([
+                0x00,0x61,0x73,0x6D,0x01,0x00,0x00,0x00,
+                ...wSec(1, [0x02, 0x60,0x01,0x7F,0x01,0x7F, 0x60,0x02,0x7F,0x7F,0x00]),
+                ...wSec(2, [0x01, ...wStr("env"), ...wStr("memory"), 0x02, 0x01, ...uleb128(656), ...uleb128(800)]),
+                ...wSec(3, [0x02, 0,1]),
+                ...wSec(7, [0x02, ...wStr("read32"),0,0, ...wStr("write32"),0,1]),
+                ...wSec(10, [
+                  0x02,
+                  ...wCode([0x20,0x00, 0x2D,0x00,0x00, 0x41,0x18, 0x74, 0x20,0x00, 0x2D,0x00,0x01, 0x41,0x10, 0x74, 0x72, 0x20,0x00, 0x2D,0x00,0x02, 0x41,0x08, 0x74, 0x72, 0x20,0x00, 0x2D,0x00,0x03, 0x72]),
+                  ...wCode([0x20,0x00, 0x20,0x01, 0x41,0x18, 0x76, 0x3A,0x00,0x00, 0x20,0x00, 0x20,0x01, 0x41,0x10, 0x76, 0x3A,0x00,0x01, 0x20,0x00, 0x20,0x01, 0x41,0x08, 0x76, 0x3A,0x00,0x02, 0x20,0x00, 0x20,0x01, 0x3A,0x00,0x03])
+                ])
+              ]);
+            }
+
+            class GcBusBridge {
+              constructor() {
+                this.memory = null; this.wasm = null;
+                this.mem8 = null; this.mem32 = null; this.aram8 = null; this.lc8 = null; this.lc32 = null;
+                this.reader = null; this.cpu = null; this.gx = null;
+                this.gxWgp = new Uint8Array(512 * 1024); this.gxWgpPos = 0;
+                this.padState = { buttons: 0, stickX: 128, stickY: 128 };
+                this.bootActivity = { vectorsSet: false, dspReady: false, aramReady: false, dvdUsed: false, viSet: false, dvdBusy: false, dvdCompletions: 0 };
+                this.devCounts = { vi:0, pe:0, gx:0, dsp:0, ai:0, exi:0, si:0, di:0 };
+                this.mmioTrace = []; this.dvdReads = 0;
+                this.resetRegs();
+              }
+              resetRegs() {
+                this.bootActivity = { vectorsSet: false, dspReady: false, aramReady: false, dvdUsed: false, viSet: false, dvdBusy: false, dvdCompletions: 0 };
+                this.devCounts = { vi:0, pe:0, gx:0, dsp:0, ai:0, exi:0, si:0, di:0 };
+                this.mmioTrace = []; this.dvdReads = 0;
+                this.regs = {
+                  pi_intsr: 0, pi_intmr: 0, pi_fifo_base: 0, pi_fifo_end: 0, pi_fifo_wp: 0, pi_fifo_rp: 0, pi_console_type: 3,
+                  vi: new Uint16Array(64), pe: new Uint16Array(32), cp: new Uint16Array(32),
+                  mi: new Uint16Array(32), dsp: new Uint16Array(32),
+                  dspMboxInH: 0, dspMboxInL: 0, dspMboxOutH: 0, dspMboxOutL: 0, dspExpectStartPc: false,
+                  arDmaMm: 0, arDmaAr: 0, arDmaCnt: 0,
+                  di_sr: 0, di_cvr: 0, di_cmdbuf0: 0, di_cmdbuf1: 0, di_cmdbuf2: 0, di_mar: 0, di_length: 0, di_cr: 0, di_immbuf: 0, di_cfg: 1,
+                  exi: new Uint32Array(16), si: new Uint32Array(64), siBuf: new Uint32Array(32), ai: new Uint32Array(8)
+                };
+              }
+              traceMmio(msg) { if (this.mmioTrace.length >= 6) this.mmioTrace.shift(); this.mmioTrace.push(msg); }
+              async init(reader) {
+                this.reader = reader;
+                if (!this.wasm) {
+                  this.memory = new WebAssembly.Memory({ initial: 656, maximum: 800 });
+                  const { instance } = await WebAssembly.instantiate(buildMem1WasmBytes(), { env: { memory: this.memory } });
+                  this.wasm = instance.exports;
+                  this.mem8 = new Uint8Array(this.memory.buffer, 0, MEM1_SIZE);
+                  this.mem32 = new Uint32Array(this.memory.buffer, 0, MEM1_SIZE >>> 2);
+                  this.aram8 = new Uint8Array(this.memory.buffer, MEM1_SIZE, ARAM_SIZE);
+                  this.lc8 = new Uint8Array(this.memory.buffer, MEM1_SIZE + ARAM_SIZE, 16384);
+                  this.lc32 = new Uint32Array(this.memory.buffer, MEM1_SIZE + ARAM_SIZE, 4096);
+                }
+                this.mem32.fill(0); this.aram8.fill(0); this.lc32.fill(0); this.gxWgpPos = 0; this.resetRegs();
+              }
+              read8(a) {
+                const u = a >>> 0, p = (u & 0x1FFFFFFF) >>> 0;
+                if ((u & 0xE0000000) !== 0xE0000000 && p < MEM1_SIZE) return this.mem8[p];
+                if ((u & 0xFFFFC000) >>> 0 === 0xE0000000) return this.lc8[u & 0x3FFF];
+                return (this.read32(u & ~3) >>> ((3 - (u & 3)) * 8)) & 0xFF;
+              }
+              read16(a) {
+                const u = a >>> 0, p = (u & 0x1FFFFFFF) >>> 0;
+                if ((u & 0xE0000000) !== 0xE0000000 && p + 1 < MEM1_SIZE) return ((this.mem8[p] << 8) | this.mem8[p + 1]) >>> 0;
+                if ((u & 0xFFFFC000) >>> 0 === 0xE0000000) { const lp = u & 0x3FFE; return ((this.lc8[lp] << 8) | this.lc8[lp + 1]) >>> 0; }
+                if ((p & 0xFFFF0000) >>> 0 === 0x0C000000) return this.mmioRead16(p);
+                return 0;
+              }
+              read32(a) {
+                const u = a >>> 0, p = (u & 0x1FFFFFFF) >>> 0;
+                if ((u & 0xE0000000) !== 0xE0000000 && p + 3 < MEM1_SIZE) {
+                  if ((p & 3) === 0) { const v = this.mem32[p >>> 2]; return (((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | (v >>> 24)) >>> 0; }
+                  const m = this.mem8; return ((m[p] << 24) | (m[p + 1] << 16) | (m[p + 2] << 8) | m[p + 3]) >>> 0;
+                }
+                if ((u & 0xFFFFC000) >>> 0 === 0xE0000000) {
+                  const lp = u & 0x3FFC, v = this.lc32[lp >>> 2];
+                  return (((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | (v >>> 24)) >>> 0;
+                }
+                if ((p & 0xFFFF0000) >>> 0 === 0x0C000000) return this.mmioRead32(p) >>> 0;
+                return 0;
+              }
+              write8(a, val) {
+                const u = a >>> 0, v = val & 0xFF, p = (u & 0x1FFFFFFF) >>> 0;
+                if ((u & 0xE0000000) !== 0xE0000000 && p < MEM1_SIZE) { this.mem8[p] = v; return; }
+                if ((u & 0xFFFFC000) >>> 0 === 0xE0000000) { this.lc8[u & 0x3FFF] = v; return; }
+                if (p === 0x0C008000 && this.gxWgpPos < this.gxWgp.length) { this.gxWgp[this.gxWgpPos++] = v; this.devCounts.gx++; }
+              }
+              write16(a, val) {
+                const u = a >>> 0, v = val & 0xFFFF, p = (u & 0x1FFFFFFF) >>> 0;
+                if ((u & 0xE0000000) !== 0xE0000000 && p + 1 < MEM1_SIZE) { this.mem8[p] = v >>> 8; this.mem8[p + 1] = v & 0xFF; return; }
+                if ((u & 0xFFFFC000) >>> 0 === 0xE0000000) { const lp = u & 0x3FFE; this.lc8[lp] = v >>> 8; this.lc8[lp + 1] = v & 0xFF; return; }
+                if (p === 0x0C008000 && this.gxWgpPos + 2 <= this.gxWgp.length) {
+                  this.gxWgp[this.gxWgpPos++] = v >>> 8; this.gxWgp[this.gxWgpPos++] = v & 0xFF; this.devCounts.gx++; return;
+                }
+                if ((p & 0xFFFF0000) >>> 0 === 0x0C000000) this.mmioWrite16(p, v);
+              }
+              write32(a, val) {
+                const u = a >>> 0, v = val >>> 0, p = (u & 0x1FFFFFFF) >>> 0;
+                if ((u & 0xE0000000) !== 0xE0000000 && p + 3 < MEM1_SIZE) {
+                  if ((p & 3) === 0) this.mem32[p >>> 2] = (((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | (v >>> 24)) >>> 0;
+                  else { const m = this.mem8; m[p] = v >>> 24; m[p + 1] = (v >>> 16) & 0xFF; m[p + 2] = (v >>> 8) & 0xFF; m[p + 3] = v & 0xFF; }
+                  if (p === 0x0500) this.bootActivity.vectorsSet = true;
+                  if (this.cpu) this.cpu.invalidateAddr(u);
+                  return;
+                }
+                if ((u & 0xFFFFC000) >>> 0 === 0xE0000000) {
+                  const lp = u & 0x3FFC;
+                  this.lc32[lp >>> 2] = (((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | (v >>> 24)) >>> 0;
+                  return;
+                }
+                if (p === 0x0C008000 && this.gxWgpPos + 4 <= this.gxWgp.length) {
+                  this.gxWgp[this.gxWgpPos++] = v >>> 24; this.gxWgp[this.gxWgpPos++] = (v >>> 16) & 0xFF;
+                  this.gxWgp[this.gxWgpPos++] = (v >>> 8) & 0xFF; this.gxWgp[this.gxWgpPos++] = v & 0xFF;
+                  this.devCounts.gx++;
+                  return;
+                }
+                if ((p & 0xFFFF0000) >>> 0 === 0x0C000000) this.mmioWrite32(p, v);
+              }
+
+              executeAramDma() {
+                const len = (this.regs.arDmaCnt & 0x03FFFFE0) >>> 0;
+                const aramToMem1 = (this.regs.arDmaCnt & 0x80000000) !== 0;
+                const mm = (this.regs.arDmaMm & 0x01FFFFE0) >>> 0, ar = (this.regs.arDmaAr & 0x03FFFFE0) >>> 0;
+                if (len > 0 && mm + len <= MEM1_SIZE) {
+                  if (aramToMem1) {
+                    if (ar + len <= ARAM_SIZE) this.mem8.set(this.aram8.subarray(ar, ar + len), mm);
+                    else this.mem8.fill(0, mm, mm + len);
+                  } else if (ar + len <= ARAM_SIZE) {
+                    this.aram8.set(this.mem8.subarray(mm, mm + len), ar);
+                  }
+                  this.bootActivity.aramReady = true;
+                }
+                this.regs.dsp[0x0A >> 1] = (this.regs.dsp[0x0A >> 1] & ~0x0200) | 0x0020;
+                this.regs.pi_intsr |= (1 << 6);
+              }
+
+              handleDspMailIn() {
+                const mail = ((this.regs.dspMboxInH << 16) | this.regs.dspMboxInL) >>> 0;
+                this.regs.dspMboxInH &= ~0x8000;
+                this.traceMmio("DSP_IN=" + hex32(mail));
+                if (this.regs.dspExpectStartPc) {
+                  this.regs.dspExpectStartPc = false;
+                  this.regs.dspMboxOutH = 0xDCD1; this.regs.dspMboxOutL = 0x0000;
+                  this.regs.dsp[0x0A >> 1] |= 0x0080; this.regs.pi_intsr |= (1 << 6);
+                  return;
+                }
+                if (mail === 0x80F3B002) this.regs.dspExpectStartPc = true;
+                else if ((mail >>> 16) === 0xCDD1) {
+                  this.regs.dspMboxOutH = 0xDCD1; this.regs.dspMboxOutL = mail & 0xFFFF;
+                  this.regs.dsp[0x0A >> 1] |= 0x0080; this.regs.pi_intsr |= (1 << 6);
+                }
+              }
+
+              tickPeripherals() {
+                if ((this.regs.dsp[0x36 >> 1] & 0x8000) !== 0) {
+                  this.regs.dsp[0x0A >> 1] |= 0x0008;
+                  this.regs.pi_intsr |= (1 << 6);
+                }
+                const aicr = this.regs.ai[0];
+                if ((aicr & 0x01) && (aicr & 0x04)) {
+                  this.regs.ai[0] |= 0x08;
+                  this.regs.pi_intsr |= (1 << 5);
+                }
+              }
+
+              mmioRead32Direct(pa) {
+                switch (pa >>> 0) {
+                  case 0x0C003000: return this.regs.pi_intsr; case 0x0C003004: return this.regs.pi_intmr;
+                  case 0x0C00300C: return this.regs.pi_fifo_base; case 0x0C003010: return this.regs.pi_fifo_end;
+                  case 0x0C003014: return this.regs.pi_fifo_wp; case 0x0C00302C: return this.regs.pi_console_type;
+                  case 0x0C006000: return this.regs.di_sr; case 0x0C006004: return this.regs.di_cvr;
+                  case 0x0C006008: return this.regs.di_cmdbuf0; case 0x0C00600C: return this.regs.di_cmdbuf1;
+                  case 0x0C006010: return this.regs.di_cmdbuf2; case 0x0C006014: return this.regs.di_mar;
+                  case 0x0C006018: return this.regs.di_length; case 0x0C00601C: return this.regs.di_cr;
+                  case 0x0C006020: return this.regs.di_immbuf; case 0x0C006024: return this.regs.di_cfg;
+                  case 0x0C006404: return ((this.padState.buttons << 16) | (this.padState.stickX << 8) | this.padState.stickY) >>> 0;
+                  case 0x0C006C0C: return this.cpu ? ((this.cpu.totalInsns / 2000) | 0) >>> 0 : 0;
+                  default: {
+                    const blk = pa & 0xFF00;
+                    if (blk === 0x6400) return (pa >= 0x0C006480) ? (this.regs.siBuf[(pa - 0x0C006480) >> 2] || 0) : (this.regs.si[(pa & 0xFF) >> 2] || 0);
+                    if (blk === 0x6800) return this.regs.exi[(pa & 0x3F) >> 2] || 0;
+                    if (blk === 0x6C00) return this.regs.ai[(pa & 0x1F) >> 2] || 0;
+                    return 0;
+                  }
+                }
+              }
+
+              mmioRead16(pa) {
+                const b = pa & 0xFF00, r = (pa & 0xFF) >> 1;
+                if (b === 0x2000) {
+                  if (pa === 0x0C00202C && this.cpu) return ((this.cpu.totalInsns / 400) | 0) % 525;
+                  if (pa === 0x0C00202E && this.cpu) return ((this.cpu.totalInsns * 3) | 0) % 720;
+                  return this.regs.vi[r] || 0;
+                }
+                if (b === 0x0000) return this.regs.cp[r] || 0;
+                if (b === 0x1000) return this.regs.pe[r] || 0;
+                if (b === 0x4000) return this.regs.mi[r] || 0;
+                if (b === 0x5000) {
+                  if (pa === 0x0C005000) return this.regs.dspMboxInH & ~0x8000;
+                  if (pa === 0x0C005002) return this.regs.dspMboxInL;
+                  if (pa === 0x0C005004) return this.regs.dspMboxOutH;
+                  if (pa === 0x0C005006) { const lo = this.regs.dspMboxOutL; this.regs.dspMboxOutH &= ~0x8000; return lo; }
+                  if (pa === 0x0C00500A) return (this.regs.dsp[r] || 0) & ~0x0201;
+                  if (pa === 0x0C005016) return (this.regs.dsp[r] || 0) | 0x0001;
+                  if (pa === 0x0C005020) return this.regs.arDmaMm >>> 16; if (pa === 0x0C005022) return this.regs.arDmaMm & 0xFFFF;
+                  if (pa === 0x0C005024) return this.regs.arDmaAr >>> 16; if (pa === 0x0C005026) return this.regs.arDmaAr & 0xFFFF;
+                  if (pa === 0x0C005028) return this.regs.arDmaCnt >>> 16; if (pa === 0x0C00502A) return this.regs.arDmaCnt & 0xFFFF;
+                  return this.regs.dsp[r] || 0;
+                }
+                const w = this.mmioRead32Direct(pa & ~3);
+                return (pa & 2) ? (w & 0xFFFF) : (w >>> 16);
+              }
+
+              mmioRead32(pa) {
+                const b = pa & 0xFF00;
+                if (b === 0x0000 || b === 0x1000 || b === 0x2000 || b === 0x4000 || b === 0x5000) {
+                  return ((this.mmioRead16(pa) << 16) | this.mmioRead16(pa + 2)) >>> 0;
+                }
+                return this.mmioRead32Direct(pa) >>> 0;
+              }
+
+              mmioWrite16(pa, val) {
+                const b = pa & 0xFF00, r = (pa & 0xFF) >> 1;
+                if (b === 0x2000) {
+                  this.devCounts.vi++;
+                  let store = (pa === 0x0C002002) ? (val & ~0x0002) : val;
+                  // DIR* interrupt regs (0x30-0x3E): writing clears the pending status bit (0x8000)
+                  if (pa >= 0x0C002030 && pa <= 0x0C00203E) {
+                    store = store & ~0x8000;
+                    this.regs.vi[r] = store;
+                    const anyVi = (this.regs.vi[0x30>>1] | this.regs.vi[0x34>>1] | this.regs.vi[0x38>>1] | this.regs.vi[0x3C>>1]) & 0x8000;
+                    if (!anyVi) this.regs.pi_intsr &= ~(1 << 8);
+                  } else {
+                    this.regs.vi[r] = store;
+                  }
+                  if (pa === 0x0C00201C || pa === 0x0C00201E || pa === 0x0C002000 ||
+                      pa === 0x0C002002 || (pa >= 0x0C002010 && pa <= 0x0C00202E)) {
+                    this.bootActivity.viSet = true;
+                  }
+                } else if (b === 0x0000) {
+                  this.regs.cp[r] = val;
+                } else if (b === 0x1000) {
+                  this.devCounts.pe++;
+                  // PE interrupt status/mask at 0x0C00100A:
+                  // bit2 (0x4) = FINISH status, bit3 (0x8) = TOKEN status (write-1-to-clear style used by games)
+                  if (pa === 0x0C00100A) {
+                    const prev = this.regs.pe[r] || 0;
+                    // Clear status bits that the game writes 1 to
+                    let next = prev;
+                    if (val & 0x4) { next &= ~0x4; this.regs.pi_intsr &= ~(1 << 10); } // FINISH -> PI bit10
+                    if (val & 0x8) { next &= ~0x8; this.regs.pi_intsr &= ~(1 << 9); }  // TOKEN  -> PI bit9
+                    // Also allow full overwrite of mask bits
+                    next = (next & ~0xC) | (val & ~0xC);
+                    // If game writes 0 to status, accept clear too
+                    if ((val & 0x4) === 0 && (prev & 0x4)) { next &= ~0x4; this.regs.pi_intsr &= ~(1 << 10); }
+                    if ((val & 0x8) === 0 && (prev & 0x8)) { next &= ~0x8; this.regs.pi_intsr &= ~(1 << 9); }
+                    this.regs.pe[r] = next & 0xFFFF;
+                  } else {
+                    this.regs.pe[r] = val;
+                  }
+                } else if (b === 0x4000) {
+                  this.regs.mi[r] = val;
+                } else if (b === 0x5000) {
+                  this.devCounts.dsp++;
+                  if (pa === 0x0C005000) this.regs.dspMboxInH = val;
+                  else if (pa === 0x0C005002) { this.regs.dspMboxInL = val; this.handleDspMailIn(); }
+                  else if (pa === 0x0C00500A) {
+                    const cur = this.regs.dsp[r], wasHalted = (cur & 0x0004) !== 0, nowUnhalted = (val & 0x0004) === 0;
+                    if ((val & 0x0001) || (wasHalted && nowUnhalted) || ((val & 0x0800) && nowUnhalted)) {
+                      this.regs.dspMboxOutH = 0x8071; this.regs.dspMboxOutL = 0xFEED; this.bootActivity.dspReady = true;
+                    }
+                    const w1c = val & 0x00A8;
+                    this.regs.dsp[r] = ((cur & ~w1c) & 0x00A8) | (val & 0x0154);
+                    if ((this.regs.dsp[r] & 0x00A8) === 0) this.regs.pi_intsr &= ~(1 << 6);
+                  }
+                  else if (pa === 0x0C005016) this.regs.dsp[r] = val | 0x0001;
+                  else if (pa === 0x0C005020) this.regs.arDmaMm  = ((val << 16) | (this.regs.arDmaMm & 0xFFFF)) >>> 0;
+                  else if (pa === 0x0C005022) this.regs.arDmaMm  = ((this.regs.arDmaMm & 0xFFFF0000) | val) >>> 0;
+                  else if (pa === 0x0C005024) this.regs.arDmaAr  = ((val << 16) | (this.regs.arDmaAr & 0xFFFF)) >>> 0;
+                  else if (pa === 0x0C005026) this.regs.arDmaAr  = ((this.regs.arDmaAr & 0xFFFF0000) | val) >>> 0;
+                  else if (pa === 0x0C005028) this.regs.arDmaCnt = ((val << 16) | (this.regs.arDmaCnt & 0xFFFF)) >>> 0;
+                  else if (pa === 0x0C00502A) { this.regs.arDmaCnt = ((this.regs.arDmaCnt & 0xFFFF0000) | val) >>> 0; this.executeAramDma(); }
+                  else this.regs.dsp[r] = val;
+                }
+              }
+
+              mmioWrite32(pa, v) {
+                const b = pa & 0xFF00;
+                if (b === 0x0000 || b === 0x1000 || b === 0x2000 || b === 0x4000 || b === 0x5000) {
+                  this.mmioWrite16(pa, v >>> 16); this.mmioWrite16(pa + 2, v & 0xFFFF); return;
+                }
+                switch (pa >>> 0) {
+                  case 0x0C003000: this.regs.pi_intsr = (this.regs.pi_intsr & ~v) >>> 0; break;
+                  case 0x0C003004: this.regs.pi_intmr = v; break;
+                  case 0x0C00300C: this.regs.pi_fifo_base = v; break;
+                  case 0x0C003010: this.regs.pi_fifo_end = v; break;
+                  case 0x0C003014: this.regs.pi_fifo_wp = v; if (this.gx) this.gx._cpDirty = true; break;
+                  case 0x0C006000:
+                    // DI_SR: bit0 BRKINT, bit2 TCINT(0x4), bit4 DEINT(0x10). Write-1-to-clear on status bits.
+                    // Mask bits that are write-1-to-clear: BRKINT|TCINT|DEINT = 0x15
+                    this.regs.di_sr = ((this.regs.di_sr & ~(v & 0x15)) & ~0x2A) | (v & 0x2A);
+                    // Clear PI DI interrupt when both TCINT and DEINT are clear
+                    if ((this.regs.di_sr & 0x14) === 0) this.regs.pi_intsr &= ~4;
+                    break;
+                  case 0x0C006008: this.regs.di_cmdbuf0 = v; break; case 0x0C00600C: this.regs.di_cmdbuf1 = v; break;
+                  case 0x0C006010: this.regs.di_cmdbuf2 = v; break; case 0x0C006014: this.regs.di_mar = (v & 0x01FFFFE0) >>> 0; break; // physical MEM1 mask
+                  case 0x0C006018: this.regs.di_length = (v & 0x03FFFFE0) >>> 0; break;
+                  case 0x0C00601C: this.regs.di_cr = v; if (v & 1) this.triggerDiDma(); break;
+                  default: {
+                    if (b === 0x6800) {
+                      this.devCounts.exi++;
+                      const i = (pa & 0x3F) >> 2, ch = Math.floor(i / 5), reg = i % 5;
+                      if (reg === 0) { // EXI_CSR: Sin tarjeta física en boot (EXT=0) para no trabar CARDMount
+                        const w1c = v & 0x0A, prev = this.regs.exi[i];
+                        this.regs.exi[i] = ((prev & ~w1c) & 0x0A) | (v & 0x3F5);
+                        if ((this.regs.exi[i] & 0x0A) === 0) this.regs.pi_intsr &= ~(1 << 4);
+                      } else if (reg === 3) {
+                        this.regs.exi[i] = v & ~1;
+                        if (v & 1) {
+                          const csrIdx = ch * 5;
+                          this.regs.exi[csrIdx] |= 0x08;
+                          if (this.regs.exi[csrIdx] & 0x04) this.regs.pi_intsr |= (1 << 4);
+                        }
+                      } else {
+                        this.regs.exi[i] = v;
+                      }
+                    } else if (b === 0x6400) {
+                      this.devCounts.si++;
+                      if (pa >= 0x0C006480) this.regs.siBuf[(pa - 0x0C006480) >> 2] = v;
+                      else if (pa === 0x0C006434) {
+                        if (v & 1) {
+                          const cmd = (this.regs.siBuf[0] >>> 24) & 0xFF;
+                          if (cmd === 0x00) { this.regs.siBuf[0] = 0x09000000; this.regs.siBuf[1] = 0; }
+                          else if (cmd === 0x40 || cmd === 0x41) {
+                            this.regs.siBuf[0] = ((this.padState.buttons << 16) | (this.padState.stickX << 8) | this.padState.stickY) >>> 0;
+                            this.regs.siBuf[1] = 0x80800000;
+                          }
+                          this.regs.si[0x34 >> 2] = (v & ~1) | 0x80000000;
+                          if (v & 0x08000000) this.regs.pi_intsr |= (1 << 3);
+                        } else {
+                          if (v & 0x80000000) { this.regs.si[0x34 >> 2] &= ~0x80000000; this.regs.pi_intsr &= ~(1 << 3); }
+                          this.regs.si[0x34 >> 2] = (this.regs.si[0x34 >> 2] & 0x80000000) | (v & 0x7FFFFFFF);
+                        }
+                      } else this.regs.si[(pa & 0xFF) >> 2] = v;
+                    } else if (b === 0x6C00) {
+                      this.devCounts.ai++;
+                      if (pa === 0x0C006C00) { if (v & 0x08) this.regs.pi_intsr &= ~(1 << 5); this.regs.ai[0] = v & ~0x08; }
+                      else this.regs.ai[(pa & 0x1F) >> 2] = v;
+                    }
+                  }
+                }
+              }
+
+              async triggerDiDma() {
+                this.bootActivity.dvdUsed = true;
+                this.dvdReads++; this.devCounts.di++;
+                const cmd = (this.regs.di_cmdbuf0 >>> 24) & 0xFF, isDma = (this.regs.di_cr & 2) !== 0;
+                // DI_MAR is a physical address; games sometimes write 0x80xxxxxx — mask to MEM1
+                const marRaw = this.regs.di_mar >>> 0;
+                const memPhys = (marRaw & 0x01FFFFE0) >>> 0;
+                const len = (this.regs.di_length & 0x03FFFFE0) >>> 0;
+
+                if ((cmd === 0xA8 || cmd === 0x70) && isDma && len > 0 && this.reader) {
+                  const discOff = (cmd === 0x70) ? 0 : ((this.regs.di_cmdbuf1 * 4) >>> 0);
+                  this.traceMmio("DI_DMA 0x" + cmd.toString(16) + " " + hex32(discOff) + " -> " + hex32(memPhys) + " (" + len + "B)");
+                  if (memPhys + len <= MEM1_SIZE && discOff + len <= this.reader.size) {
+                    try {
+                      const bytes = await this.reader.readBytes(discOff, len);
+                      this.mem8.set(bytes, memPhys);
+                      this.regs.di_mar = (memPhys + len) >>> 0;
+                      this.regs.di_length = 0;
+                      this.regs.di_cr &= ~1;
+                      this.regs.di_sr |= 0x4;   // TCINT
+                      this.regs.pi_intsr |= 4;  // PI DI interrupt
+                      this.bootActivity.dvdBusy = false;
+                      this.bootActivity.dvdCompletions = (this.bootActivity.dvdCompletions | 0) + 1;
+                    } catch (e) {
+                      this.regs.di_cr &= ~1;
+                      this.regs.di_sr |= 0x10; // DEINT
+                      this.regs.pi_intsr |= 4;
+                    }
+                  } else {
+                    // Still complete with TC to avoid infinite waits on edge addresses
+                    this.traceMmio("DI_DMA BAD " + hex32(memPhys) + "+" + len);
+                    this.regs.di_length = 0;
+                    this.regs.di_cr &= ~1;
+                    this.regs.di_sr |= 0x4;
+                    this.regs.pi_intsr |= 4;
+                  }
+                } else if (cmd === 0x12 && isDma && len >= 32) {
+                  const p = memPhys;
+                  if (p + 32 <= MEM1_SIZE) {
+                    this.mem8.fill(0, p, p + 32);
+                    // Drive ID / inquiry response
+                    this.write32(MEM1_BASE + p, 0x00000002);
+                    this.write32(MEM1_BASE + p + 4, 0x20020402);
+                  }
+                  this.regs.di_length = 0; this.regs.di_cr &= ~1; this.regs.di_sr |= 0x4; this.regs.pi_intsr |= 4;
+                } else {
+                  // Immediate commands: 0xE1-E4 audio stream, 0xA9 seek, 0xAB, status, etc.
+                  this.traceMmio("DI_IMM 0x" + cmd.toString(16));
+                  this.regs.di_immbuf = 0;
+                  this.regs.di_cr &= ~1;
+                  this.regs.di_sr |= 0x4; // TCINT — always complete
+                  this.regs.pi_intsr |= 4;
+                  this.bootActivity.dvdCompletions = (this.bootActivity.dvdCompletions | 0) + 1;
+                }
+              }
+
+              initOsLowMem(bootBytes, bi2Bytes, fstBytes, boot, bi2) {
+                this.mem8.set(bootBytes.subarray(0, 0x20), 0);
+                const align32 = n => (n + 31) & ~31;
+                const fstRamAddr = (MEM1_END - align32(Math.max(boot.fstSize, boot.fstMaxSize))) >>> 0;
+                const bi2RamAddr = (fstRamAddr - BI2_FULL_SIZE) >>> 0;
+                this.mem8.set(fstBytes, fstRamAddr - MEM1_BASE); this.mem8.set(bi2Bytes, bi2RamAddr - MEM1_BASE);
+                this.write32(0x80000020, 0x0D15EA5E); this.write32(0x80000024, 1);
+                this.write32(0x80000028, MEM1_SIZE);  this.write32(0x8000002C, 3);
+                this.write32(0x80000030, 0x80500000); this.write32(0x80000034, bi2RamAddr);
+                this.write32(0x80000038, fstRamAddr); this.write32(0x8000003C, boot.fstMaxSize || boot.fstSize);
+                this.write32(0x800000CC, boot.regionInfo.tvMode); this.write32(0x800000D0, ARAM_SIZE);
+                this.write32(0x800000F0, bi2.simMemSize || MEM1_SIZE); this.write32(0x800000F4, bi2RamAddr);
+                this.write32(0x800000F8, 162000000);  this.write32(0x800000FC, 486000000);
+                this.write32(0x800030D8, 0x817FE000);
+              }
+            }
+
+            function rotl32(v, sh) { return sh === 0 ? (v >>> 0) : (((v << sh) | (v >>> (32 - sh))) >>> 0); }
+            function ppcMask(mb, me) { const s = (0xFFFFFFFF >>> mb) >>> 0, e = (0xFFFFFFFF << (31 - me)) >>> 0; return (mb <= me) ? ((s & e) >>> 0) : ((s | e) >>> 0); }
+
+            class GekkoCPU {
+              constructor(bus) {
+                this.bus = bus; this.bus.cpu = this;
+                this.gpr = new Uint32Array(32); this.fpr = new Float64Array(32);
+                this.fBuf = new ArrayBuffer(8); this.fView = new DataView(this.fBuf);
+                this.gqr = new Uint32Array(8); this.sprg = new Uint32Array(4); this.sr = new Uint32Array(16);
+                this.blockTags = new Uint32Array(BLOCK_CACHE_MASK + 1);
+                this.blockObjs = new Array(BLOCK_CACHE_MASK + 1);
+                this.compiledBlocks = 0; this.decPending = false; this.irqCount = 0;
+                this.hleLog = []; this.audioCtx = null;
+                this.reset(0x80000000);
+              }
+              unlockHleAudio() {
+                try {
+                  if (!this.audioCtx && (window.AudioContext || window.webkitAudioContext)) {
+                    this.audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
+                    if (this.audioCtx.state === "suspended") this.audioCtx.resume();
+                  }
+                } catch {}
+              }
+              reset(entryPc) {
+                this.gpr.fill(0); this.fpr.fill(0); this.gqr.fill(0); this.sprg.fill(0); this.sr.fill(0);
+                this.gpr[1] = 0x817FE000; this.pc = entryPc >>> 0; this.npc = (entryPc + 4) >>> 0;
+                this.lr = this.ctr = this.cr = this.xer = this.fpscr = this.hid0 = this.hid2 = this.l2cr = this.srr0 = this.srr1 = this.wpar = 0;
+                this.dec = 0x7FFFFFFF; this.decPending = false; this.irqCount = 0;
+                this.msr = 0x2030; this.tb = 0;
+                this.totalInsns = 0; this.cacheHits = 0; this.cacheMisses = 0;
+                this.halted = false; this.haltReason = "";
+                this.blockTags.fill(0); this.blockObjs.fill(undefined); this.compiledBlocks = 0;
+                this.hleLog = ["Reset CPU -> __start=" + hex32(this.pc)];
+              }
+              invalidateAddr(addr) { const s = (addr >>> 2) & BLOCK_CACHE_MASK; if (this.blockTags[s] === (addr >>> 0)) { this.blockTags[s] = 0; this.blockObjs[s] = undefined; } }
+              setCA(c) { this.xer = c ? ((this.xer | 0x20000000) >>> 0) : ((this.xer & ~0x20000000) >>> 0); }
+              updateCR0(val) { const s = val | 0; let c = s < 0 ? 8 : (s > 0 ? 4 : 2); if (this.xer & 0x80000000) c |= 1; this.cr = ((this.cr & 0x0FFFFFFF) | (c << 28)) >>> 0; }
+              branchCondOk(bo, bi) {
+                let ctrOk = true;
+                if ((bo & 4) === 0) { this.ctr = (this.ctr - 1) >>> 0; ctrOk = (bo & 2) ? (this.ctr === 0) : (this.ctr !== 0); }
+                let condOk = true;
+                if ((bo & 16) === 0) condOk = (((this.cr >>> (31 - bi)) & 1) === ((bo >>> 3) & 1));
+                return ctrOk && condOk;
+              }
+              /** True if addr can be executed as code inside MEM1 mirrors. */
+              isCodeAddr(addr) {
+                const a = (addr & ~3) >>> 0;
+                const phys = (a & 0x1FFFFFFF) >>> 0;
+                const reg = (a >>> 28) & 0xF;
+                return (reg === 0 || reg === 8 || reg === 0xC) && phys < MEM1_SIZE && phys >= 0x100;
+              }
+              /** Pick a safe recovery PC when a branch target is garbage. */
+              safeRecoverPc(preferred) {
+                if (this.isCodeAddr(preferred)) return (preferred & ~3) >>> 0;
+                if (this.isCodeAddr(this.lr)) return (this.lr & ~3) >>> 0;
+                if (this.isCodeAddr(this.srr0)) return (this.srr0 & ~3) >>> 0;
+                // Last resort: known spin area near DVD wait (game often lives here during boot)
+                if (this.isCodeAddr(0x80340A70)) return 0x80340A70;
+                return 0;
+              }
+              readF32Mem(ea) { this.fView.setUint32(0, this.bus.read32(ea), false); return this.fView.getFloat32(0, false); }
+              writeF32Mem(ea, val) { this.fView.setFloat32(0, val, false); this.bus.write32(ea, this.fView.getUint32(0, false)); }
+              readF64Mem(ea) { this.fView.setUint32(0, this.bus.read32(ea), false); this.fView.setUint32(4, this.bus.read32((ea + 4) >>> 0), false); return this.fView.getFloat64(0, false); }
+              writeF64Mem(ea, val) { this.fView.setFloat64(0, val, false); this.bus.write32(ea, this.fView.getUint32(0, false)); this.bus.write32((ea + 4) >>> 0, this.fView.getUint32(4, false)); }
+
+              decode(pc, raw) {
+                const op = (raw >>> 26) & 0x3F, rd = (raw >>> 21) & 0x1F, ra = (raw >>> 16) & 0x1F;
+                const rb = (raw >>> 11) & 0x1F, mb = (raw >>> 6) & 0x1F, me = (raw >>> 1) & 0x1F;
+                const xo = (raw >>> 1) & 0x3FF, rc = (raw & 1) !== 0, lk = rc, aa = (raw & 2) !== 0;
+                const uimm = raw & 0xFFFF, simm = (raw << 16) >> 16;
+                let kind = OP.ILLEGAL, mask = 0, branchImm = simm, isTerm = false;
+
+                switch (op) {
+                  case 4: kind = OP.NOP; break;
+                  case 7: kind = OP.MULLI; break; case 8: kind = OP.SUBFIC; break;
+                  case 10: kind = OP.CMPLWI; break; case 11: kind = OP.CMPWI; break;
+                  case 12: kind = OP.ADDIC; break; case 13: kind = OP.ADDIC_RC; break;
+                  case 14: kind = OP.ADDI; break; case 15: kind = OP.ADDIS; break;
+                  case 16: kind = OP.BC; branchImm = ((raw & 0xFFFC) << 16) >> 16; isTerm = true; break;
+                  case 17: kind = OP.SC; isTerm = true; break;
+                  case 18: kind = OP.B; branchImm = ((raw & 0x03FFFFFC) << 6) >> 6; isTerm = true; break;
+                  case 19:
+                    if (xo === 16) { kind = OP.BCLR; isTerm = true; }
+                    else if (xo === 528) { kind = OP.BCCTR; isTerm = true; }
+                    else if (xo === 50) { kind = OP.RFI; isTerm = true; }
+                    else if (xo === 150) kind = OP.NOP; else if (xo === 0) kind = OP.MCRF; else kind = OP.CR_OP;
+                    break;
+                  case 20: kind = OP.RLWIMI; mask = ppcMask(mb, me); break;
+                  case 21: kind = OP.RLWINM; mask = ppcMask(mb, me); break;
+                  case 23: kind = OP.RLWNM; mask = ppcMask(mb, me); break;
+                  case 24: kind = (raw === 0x60000000) ? OP.NOP : OP.ORI; break;
+                  case 25: kind = OP.ORIS; break; case 26: kind = OP.XORI; break; case 27: kind = OP.XORIS; break;
+                  case 28: kind = OP.ANDI; break; case 29: kind = OP.ANDIS; break;
+                  case 31: {
+                    const xo9 = xo & 0x1FF;
+                    if (xo === 0) kind = OP.CMPW; else if (xo === 19) kind = OP.MFCR; else if (xo === 20) kind = OP.LWARX;
+                    else if (xo === 23) kind = OP.LWZX; else if (xo === 24) kind = OP.SLW; else if (xo === 26) kind = OP.CNTLZW;
+                    else if (xo === 28) kind = OP.AND; else if (xo === 32) kind = OP.CMPLW; else if (xo === 55) kind = OP.LWZUX;
+                    else if (xo === 60) kind = OP.ANDC; else if (xo === 83) kind = OP.MFMSR; else if (xo === 87) kind = OP.LBZX;
+                    else if (xo === 119) kind = OP.LBZUX; else if (xo === 124) kind = OP.NOR; else if (xo === 144) kind = OP.MTCRF;
+                    else if (xo === 146) kind = OP.MTMSR; else if (xo === 150) kind = OP.STWCX; else if (xo === 151) kind = OP.STWX;
+                    else if (xo === 183) kind = OP.STWUX; else if (xo === 210 || xo === 242) kind = OP.MTSR; else if (xo === 215) kind = OP.STBX;
+                    else if (xo === 247) kind = OP.STBUX; else if (xo === 279) kind = OP.LHZX; else if (xo === 284) kind = OP.EQV;
+                    else if (xo === 311) kind = OP.LHZUX; else if (xo === 316) kind = OP.XOR; else if (xo === 339) kind = OP.MFSPR;
+                    else if (xo === 343) kind = OP.LHAX; else if (xo === 371) kind = OP.MFTB; else if (xo === 375) kind = OP.LHAUX;
+                    else if (xo === 407) kind = OP.STHX; else if (xo === 412) kind = OP.ORC; else if (xo === 439) kind = OP.STHUX;
+                    else if (xo === 444) kind = OP.OR; else if (xo === 467) kind = OP.MTSPR; else if (xo === 476) kind = OP.NAND;
+                    else if (xo === 512) kind = OP.MCRXR; else if (xo === 534) kind = OP.LWBRX; else if (xo === 535) kind = OP.LFSX;
+                    else if (xo === 536) kind = OP.SRW; else if (xo === 567) kind = OP.LFSUX; else if (xo === 595 || xo === 659) kind = OP.MFSR;
+                    else if (xo === 599) kind = OP.LFDX; else if (xo === 631) kind = OP.LFDUX; else if (xo === 662) kind = OP.STWBRX;
+                    else if (xo === 663) kind = OP.STFSX; else if (xo === 695) kind = OP.STFSUX; else if (xo === 727) kind = OP.STFDX;
+                    else if (xo === 759) kind = OP.STFDUX; else if (xo === 790) kind = OP.LHBRX; else if (xo === 792) kind = OP.SRAW;
+                    else if (xo === 824) kind = OP.SRAWI; else if (xo === 918) kind = OP.STHBRX; else if (xo === 922) kind = OP.EXTSH;
+                    else if (xo === 954) kind = OP.EXTSB; else if (xo === 1014) kind = OP.DCBZ;
+                    else if ([54,86,246,278,306,370,470,498,566,598,758,854,982].includes(xo)) kind = OP.NOP;
+                    else if (xo9 === 266) kind = OP.ADD; else if (xo9 === 10) kind = OP.ADDC; else if (xo9 === 138) kind = OP.ADDE;
+                    else if (xo9 === 202) kind = OP.ADDZE; else if (xo9 === 234) kind = OP.ADDME; else if (xo9 === 40) kind = OP.SUBF;
+                    else if (xo9 === 8) kind = OP.SUBFC; else if (xo9 === 136) kind = OP.SUBFE; else if (xo9 === 200) kind = OP.SUBFZE;
+                    else if (xo9 === 232) kind = OP.SUBFME; else if (xo9 === 104) kind = OP.NEG; else if (xo9 === 235) kind = OP.MULLW;
+                    else if (xo9 === 75) kind = OP.MULHW; else if (xo9 === 11) kind = OP.MULHWU; else if (xo9 === 491) kind = OP.DIVW;
+                    else if (xo9 === 459) kind = OP.DIVWU;
+                    break;
+                  }
+                  case 32: kind = OP.LWZ; break; case 33: kind = OP.LWZU; break; case 34: kind = OP.LBZ; break; case 35: kind = OP.LBZU; break;
+                  case 36: kind = OP.STW; break; case 37: kind = OP.STWU; break; case 38: kind = OP.STB; break; case 39: kind = OP.STBU; break;
+                  case 40: kind = OP.LHZ; break; case 41: kind = OP.LHZU; break; case 42: kind = OP.LHA; break; case 43: kind = OP.LHAU; break;
+                  case 44: kind = OP.STH; break; case 45: kind = OP.STHU; break; case 46: kind = OP.LMW; break; case 47: kind = OP.STMW; break;
+                  case 48: kind = OP.LFS; break; case 49: kind = OP.LFSU; break; case 50: kind = OP.LFD; break; case 51: kind = OP.LFDU; break;
+                  case 52: kind = OP.STFS; break; case 53: kind = OP.STFSU; break; case 54: kind = OP.STFD; break; case 55: kind = OP.STFDU; break;
+                  case 56: case 57: case 60: case 61: kind = OP.PS_MEM; break;
+                  case 59: kind = OP.FPU_S; break; case 63: kind = OP.FPU_D; break;
+                }
+                if (kind === OP.ILLEGAL) isTerm = true;
+                return { pc, raw, op, rd, ra, rb, mb, xo, rc, lk, aa, uimm, simm, branchImm, mask, kind, isTerm };
+              }
+
+              getOrCompileBlock(startPc) {
+                const slot = (startPc >>> 2) & BLOCK_CACHE_MASK;
+                if (this.blockTags[slot] === startPc) { this.cacheHits++; return this.blockObjs[slot]; }
+                this.cacheMisses++;
+                const insns = []; let cur = startPc >>> 0;
+                for (let i = 0; i < 64; i++) {
+                  const d = this.decode(cur, this.bus.read32(cur));
+                  insns.push(d); cur = (cur + 4) >>> 0;
+                  if (d.isTerm) break;
+                }
+                if (this.blockTags[slot] === 0) this.compiledBlocks++;
+                this.blockTags[slot] = startPc; this.blockObjs[slot] = insns;
+                return insns;
+              }
+
+              execDecoded(d) {
+                const g = this.gpr, f = this.fpr, mem32 = this.bus.mem32;
+                let npc = (d.pc + 4) >>> 0;
+                if (d.raw !== 0) { this._zeroRun = 0; this._illRun = 0; }
+
+                switch (d.kind) {
+                  case OP.NOP: break;
+                  case OP.PS_MEM: if ((d.op === 57 || d.op === 61) && d.ra) g[d.ra] = (g[d.ra] + ((d.raw << 20) >> 20)) >>> 0; break;
+                  case OP.ADDI:   g[d.rd] = ((d.ra === 0 ? 0 : g[d.ra]) + d.simm) >>> 0; break;
+                  case OP.ADDIS:  g[d.rd] = ((d.ra === 0 ? 0 : g[d.ra]) + (d.simm << 16)) >>> 0; break;
+                  case OP.ADD:    g[d.rd] = (g[d.ra] + g[d.rb]) >>> 0; if (d.rc) this.updateCR0(g[d.rd]); break;
+                  case OP.ADDC:   { const s = (g[d.ra] >>> 0) + (g[d.rb] >>> 0); this.setCA(s > 0xFFFFFFFF); g[d.rd] = s >>> 0; if (d.rc) this.updateCR0(g[d.rd]); break; }
+                  case OP.ADDE:   { const s = (g[d.ra] >>> 0) + (g[d.rb] >>> 0) + ((this.xer >>> 29) & 1); this.setCA(s > 0xFFFFFFFF); g[d.rd] = s >>> 0; if (d.rc) this.updateCR0(g[d.rd]); break; }
+                  case OP.ADDZE:  { const s = (g[d.ra] >>> 0) + ((this.xer >>> 29) & 1); this.setCA(s > 0xFFFFFFFF); g[d.rd] = s >>> 0; if (d.rc) this.updateCR0(g[d.rd]); break; }
+                  case OP.ADDME:  { const s = (g[d.ra] >>> 0) + ((this.xer >>> 29) & 1) + 0xFFFFFFFF; this.setCA(s > 0xFFFFFFFF); g[d.rd] = s >>> 0; if (d.rc) this.updateCR0(g[d.rd]); break; }
+                  case OP.ADDIC:  { const s = (g[d.ra] >>> 0) + (d.simm >>> 0); this.setCA(s > 0xFFFFFFFF); g[d.rd] = s >>> 0; break; }
+                  case OP.ADDIC_RC:{ const s = (g[d.ra] >>> 0) + (d.simm >>> 0); this.setCA(s > 0xFFFFFFFF); g[d.rd] = s >>> 0; this.updateCR0(g[d.rd]); break; }
+                  case OP.SUBF:   g[d.rd] = (g[d.rb] - g[d.ra]) >>> 0; if (d.rc) this.updateCR0(g[d.rd]); break;
+                  case OP.SUBFC:  { const s = ((~g[d.ra]) >>> 0) + (g[d.rb] >>> 0) + 1; this.setCA(s > 0xFFFFFFFF); g[d.rd] = s >>> 0; if (d.rc) this.updateCR0(g[d.rd]); break; }
+                  case OP.SUBFE:  { const s = ((~g[d.ra]) >>> 0) + (g[d.rb] >>> 0) + ((this.xer >>> 29) & 1); this.setCA(s > 0xFFFFFFFF); g[d.rd] = s >>> 0; if (d.rc) this.updateCR0(g[d.rd]); break; }
+                  case OP.SUBFZE: { const s = ((~g[d.ra]) >>> 0) + ((this.xer >>> 29) & 1); this.setCA(s > 0xFFFFFFFF); g[d.rd] = s >>> 0; if (d.rc) this.updateCR0(g[d.rd]); break; }
+                  case OP.SUBFME: { const s = ((~g[d.ra]) >>> 0) + ((this.xer >>> 29) & 1) + 0xFFFFFFFF; this.setCA(s > 0xFFFFFFFF); g[d.rd] = s >>> 0; if (d.rc) this.updateCR0(g[d.rd]); break; }
+                  case OP.SUBFIC: { const s = ((~g[d.ra]) >>> 0) + (d.simm >>> 0) + 1; this.setCA(s > 0xFFFFFFFF); g[d.rd] = s >>> 0; break; }
+                  case OP.NEG:    g[d.rd] = (-(g[d.ra] | 0)) >>> 0; if (d.rc) this.updateCR0(g[d.rd]); break;
+                  case OP.MULLI:  g[d.rd] = Math.imul(g[d.ra] | 0, d.simm) >>> 0; break;
+                  case OP.MULLW:  g[d.rd] = Math.imul(g[d.ra] | 0, g[d.rb] | 0) >>> 0; if (d.rc) this.updateCR0(g[d.rd]); break;
+                  case OP.MULHW:  { const p = BigInt(g[d.ra] | 0) * BigInt(g[d.rb] | 0); g[d.rd] = Number((p >> 32n) & 0xFFFFFFFFn) >>> 0; if (d.rc) this.updateCR0(g[d.rd]); break; }
+                  case OP.MULHWU: { const p = BigInt(g[d.ra] >>> 0) * BigInt(g[d.rb] >>> 0); g[d.rd] = Number((p >> 32n) & 0xFFFFFFFFn) >>> 0; if (d.rc) this.updateCR0(g[d.rd]); break; }
+                  case OP.DIVW:   g[d.rd] = (g[d.rb] | 0) ? (((g[d.ra] | 0) / (g[d.rb] | 0)) | 0) >>> 0 : 0; if (d.rc) this.updateCR0(g[d.rd]); break;
+                  case OP.DIVWU:  g[d.rd] = (g[d.rb] >>> 0) ? (((g[d.ra] >>> 0) / (g[d.rb] >>> 0)) >>> 0) : 0; if (d.rc) this.updateCR0(g[d.rd]); break;
+                  case OP.ORI:    g[d.ra] = (g[d.rd] | d.uimm) >>> 0; break;
+                  case OP.ORIS:   g[d.ra] = (g[d.rd] | (d.uimm << 16)) >>> 0; break;
+                  case OP.XORI:   g[d.ra] = (g[d.rd] ^ d.uimm) >>> 0; break;
+                  case OP.XORIS:  g[d.ra] = (g[d.rd] ^ (d.uimm << 16)) >>> 0; break;
+                  case OP.ANDI:   g[d.ra] = (g[d.rd] & d.uimm) >>> 0; this.updateCR0(g[d.ra]); break;
+                  case OP.ANDIS:  g[d.ra] = (g[d.rd] & (d.uimm << 16)) >>> 0; this.updateCR0(g[d.ra]); break;
+                  case OP.OR:     g[d.ra] = (g[d.rd] | g[d.rb]) >>> 0; if (d.rc) this.updateCR0(g[d.ra]); break;
+                  case OP.ORC:    g[d.ra] = (g[d.rd] | ~g[d.rb]) >>> 0; if (d.rc) this.updateCR0(g[d.ra]); break;
+                  case OP.XOR:    g[d.ra] = (g[d.rd] ^ g[d.rb]) >>> 0; if (d.rc) this.updateCR0(g[d.ra]); break;
+                  case OP.AND:    g[d.ra] = (g[d.rd] & g[d.rb]) >>> 0; if (d.rc) this.updateCR0(g[d.ra]); break;
+                  case OP.ANDC:   g[d.ra] = (g[d.rd] & ~g[d.rb]) >>> 0; if (d.rc) this.updateCR0(g[d.ra]); break;
+                  case OP.NAND:   g[d.ra] = (~(g[d.rd] & g[d.rb])) >>> 0; if (d.rc) this.updateCR0(g[d.ra]); break;
+                  case OP.NOR:    g[d.ra] = (~(g[d.rd] | g[d.rb])) >>> 0; if (d.rc) this.updateCR0(g[d.ra]); break;
+                  case OP.EQV:    g[d.ra] = (~(g[d.rd] ^ g[d.rb])) >>> 0; if (d.rc) this.updateCR0(g[d.ra]); break;
+                  case OP.EXTSB:  g[d.ra] = ((g[d.rd] << 24) >> 24) >>> 0; if (d.rc) this.updateCR0(g[d.ra]); break;
+                  case OP.EXTSH:  g[d.ra] = ((g[d.rd] << 16) >> 16) >>> 0; if (d.rc) this.updateCR0(g[d.ra]); break;
+                  case OP.CNTLZW: g[d.ra] = Math.clz32(g[d.rd]); if (d.rc) this.updateCR0(g[d.ra]); break;
+                  case OP.SLW:    { const s = g[d.rb] & 0x3F; g[d.ra] = s < 32 ? (g[d.rd] << s) >>> 0 : 0; if (d.rc) this.updateCR0(g[d.ra]); break; }
+                  case OP.SRW:    { const s = g[d.rb] & 0x3F; g[d.ra] = s < 32 ? (g[d.rd] >>> s) >>> 0 : 0; if (d.rc) this.updateCR0(g[d.ra]); break; }
+                  case OP.SRAW:   { const s = g[d.rb] & 0x3F; const sv = g[d.rd] | 0; g[d.ra] = s < 32 ? (sv >> s) >>> 0 : (sv < 0 ? 0xFFFFFFFF : 0); this.setCA(sv < 0 && s > 0); if (d.rc) this.updateCR0(g[d.ra]); break; }
+                  case OP.SRAWI:  { const sv = g[d.rd] | 0; g[d.ra] = (sv >> d.rb) >>> 0; this.setCA(sv < 0 && d.rb > 0 && (g[d.rd] & ((1 << d.rb) - 1)) !== 0); if (d.rc) this.updateCR0(g[d.ra]); break; }
+                  case OP.RLWINM: g[d.ra] = (rotl32(g[d.rd], d.rb) & d.mask) >>> 0; if (d.rc) this.updateCR0(g[d.ra]); break;
+                  case OP.RLWIMI: g[d.ra] = ((rotl32(g[d.rd], d.rb) & d.mask) | (g[d.ra] & ~d.mask)) >>> 0; if (d.rc) this.updateCR0(g[d.ra]); break;
+                  case OP.RLWNM:  g[d.ra] = (rotl32(g[d.rd], g[d.rb] & 0x1F) & d.mask) >>> 0; if (d.rc) this.updateCR0(g[d.ra]); break;
+                  case OP.CMPWI:  { const a = g[d.ra] | 0, b = d.simm, sh = (7 - (d.rd >>> 2)) * 4; let c = a < b ? 8 : (a > b ? 4 : 2); if (this.xer & 0x80000000) c |= 1; this.cr = ((this.cr & ~(0xF << sh)) | (c << sh)) >>> 0; break; }
+                  case OP.CMPW:   { const a = g[d.ra] | 0, b = g[d.rb] | 0, sh = (7 - (d.rd >>> 2)) * 4; let c = a < b ? 8 : (a > b ? 4 : 2); if (this.xer & 0x80000000) c |= 1; this.cr = ((this.cr & ~(0xF << sh)) | (c << sh)) >>> 0; break; }
+                  case OP.CMPLWI: { const a = g[d.ra] >>> 0, b = d.uimm, sh = (7 - (d.rd >>> 2)) * 4; let c = a < b ? 8 : (a > b ? 4 : 2); if (this.xer & 0x80000000) c |= 1; this.cr = ((this.cr & ~(0xF << sh)) | (c << sh)) >>> 0; break; }
+                  case OP.CMPLW:  { const a = g[d.ra] >>> 0, b = g[d.rb] >>> 0, sh = (7 - (d.rd >>> 2)) * 4; let c = a < b ? 8 : (a > b ? 4 : 2); if (this.xer & 0x80000000) c |= 1; this.cr = ((this.cr & ~(0xF << sh)) | (c << sh)) >>> 0; break; }
+                  case OP.MFCR:   g[d.rd] = this.cr; break;
+                  case OP.MCRXR:  { const sh = (7 - (d.rd >>> 2)) * 4; this.cr = ((this.cr & ~(0xF << sh)) | ((this.xer >>> 28) << sh)) >>> 0; this.xer &= 0x0FFFFFFF; break; }
+                  case OP.MTCRF:  { const crm = (d.raw >>> 12) & 0xFF; let mask = 0; for (let i = 0; i < 8; i++) if (crm & (1 << (7 - i))) mask |= (0xF << (28 - i * 4)); this.cr = ((this.cr & ~mask) | (g[d.rd] & mask)) >>> 0; break; }
+                  case OP.MCRF:   { const crfD = d.rd >>> 2, crfS = d.ra >>> 2, val = (this.cr >>> ((7 - crfS) * 4)) & 0xF, sh = (7 - crfD) * 4; this.cr = ((this.cr & ~(0xF << sh)) | (val << sh)) >>> 0; break; }
+                  case OP.CR_OP: {
+                    const bA = (this.cr >>> (31 - d.ra)) & 1, bB = (this.cr >>> (31 - d.rb)) & 1; let res = 0;
+                    if (d.xo === 257) res = bA & bB; else if (d.xo === 449) res = bA | bB; else if (d.xo === 193) res = bA ^ bB;
+                    else if (d.xo === 289) res = (bA === bB) ? 1 : 0; else if (d.xo === 33) res = (~(bA | bB)) & 1;
+                    else if (d.xo === 225) res = (~(bA & bB)) & 1; else if (d.xo === 129) res = bA & (~bB & 1); else if (d.xo === 417) res = bA | (~bB & 1);
+                    const sh = 31 - d.rd; this.cr = res ? ((this.cr | (1 << sh)) >>> 0) : ((this.cr & ~(1 << sh)) >>> 0); break;
+                  }
+                  case OP.LWZ: {
+                    const ea = ((d.ra === 0 ? 0 : g[d.ra]) + d.simm) >>> 0, p = (ea - MEM1_BASE) >>> 0;
+                    if (p < MEM1_SIZE && (p & 3) === 0) { const v = mem32[p >>> 2]; g[d.rd] = (((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | (v >>> 24)) >>> 0; }
+                    else g[d.rd] = this.bus.read32(ea);
+                    break;
+                  }
+                  case OP.LWZU: {
+                    const ea = (g[d.ra] + d.simm) >>> 0, p = (ea - MEM1_BASE) >>> 0;
+                    if (p < MEM1_SIZE && (p & 3) === 0) { const v = mem32[p >>> 2]; g[d.rd] = (((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | (v >>> 24)) >>> 0; }
+                    else g[d.rd] = this.bus.read32(ea);
+                    g[d.ra] = ea; break;
+                  }
+                  case OP.LWZX: {
+                    const ea = ((d.ra === 0 ? 0 : g[d.ra]) + g[d.rb]) >>> 0, p = (ea - MEM1_BASE) >>> 0;
+                    if (p < MEM1_SIZE && (p & 3) === 0) { const v = mem32[p >>> 2]; g[d.rd] = (((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | (v >>> 24)) >>> 0; }
+                    else g[d.rd] = this.bus.read32(ea);
+                    break;
+                  }
+                  case OP.LWZUX: { const ea = (g[d.ra] + g[d.rb]) >>> 0; g[d.rd] = this.bus.read32(ea); g[d.ra] = ea; break; }
+                  case OP.LWARX: g[d.rd] = this.bus.read32(((d.ra === 0 ? 0 : g[d.ra]) + g[d.rb]) >>> 0); break;
+                  case OP.LWBRX: { const v = this.bus.read32(((d.ra === 0 ? 0 : g[d.ra]) + g[d.rb]) >>> 0); g[d.rd] = (((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | (v >>> 24)) >>> 0; break; }
+                  case OP.LHBRX: { const v = this.bus.read16(((d.ra === 0 ? 0 : g[d.ra]) + g[d.rb]) >>> 0); g[d.rd] = (((v & 0xFF) << 8) | (v >>> 8)) & 0xFFFF; break; }
+                  case OP.LBZ:   g[d.rd] = this.bus.read8(((d.ra === 0 ? 0 : g[d.ra]) + d.simm) >>> 0); break;
+                  case OP.LBZU:  { const ea = (g[d.ra] + d.simm) >>> 0; g[d.rd] = this.bus.read8(ea); g[d.ra] = ea; break; }
+                  case OP.LBZX:  g[d.rd] = this.bus.read8(((d.ra === 0 ? 0 : g[d.ra]) + g[d.rb]) >>> 0); break;
+                  case OP.LBZUX: { const ea = (g[d.ra] + g[d.rb]) >>> 0; g[d.rd] = this.bus.read8(ea); g[d.ra] = ea; break; }
+                  case OP.LHZ:   g[d.rd] = this.bus.read16(((d.ra === 0 ? 0 : g[d.ra]) + d.simm) >>> 0); break;
+                  case OP.LHZU:  { const ea = (g[d.ra] + d.simm) >>> 0; g[d.rd] = this.bus.read16(ea); g[d.ra] = ea; break; }
+                  case OP.LHZX:  g[d.rd] = this.bus.read16(((d.ra === 0 ? 0 : g[d.ra]) + g[d.rb]) >>> 0); break;
+                  case OP.LHZUX: { const ea = (g[d.ra] + g[d.rb]) >>> 0; g[d.rd] = this.bus.read16(ea); g[d.ra] = ea; break; }
+                  case OP.LHA:   g[d.rd] = ((this.bus.read16(((d.ra === 0 ? 0 : g[d.ra]) + d.simm) >>> 0) << 16) >> 16) >>> 0; break;
+                  case OP.LHAU:  { const ea = (g[d.ra] + d.simm) >>> 0; g[d.rd] = ((this.bus.read16(ea) << 16) >> 16) >>> 0; g[d.ra] = ea; break; }
+                  case OP.LHAX:  g[d.rd] = ((this.bus.read16(((d.ra === 0 ? 0 : g[d.ra]) + g[d.rb]) >>> 0) << 16) >> 16) >>> 0; break;
+                  case OP.LHAUX: { const ea = (g[d.ra] + g[d.rb]) >>> 0; g[d.rd] = ((this.bus.read16(ea) << 16) >> 16) >>> 0; g[d.ra] = ea; break; }
+                  case OP.STW: {
+                    const ea = ((d.ra === 0 ? 0 : g[d.ra]) + d.simm) >>> 0, p = (ea - MEM1_BASE) >>> 0;
+                    if (p < MEM1_SIZE && (p & 3) === 0) { const v = g[d.rd]; mem32[p >>> 2] = (((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | (v >>> 24)) >>> 0; if (p === 0x0500) this.bus.bootActivity.vectorsSet = true; this.invalidateAddr(ea); }
+                    else this.bus.write32(ea, g[d.rd]);
+                    break;
+                  }
+                  case OP.STWU: {
+                    const ea = (g[d.ra] + d.simm) >>> 0, p = (ea - MEM1_BASE) >>> 0;
+                    if (p < MEM1_SIZE && (p & 3) === 0) { const v = g[d.rd]; mem32[p >>> 2] = (((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | (v >>> 24)) >>> 0; this.invalidateAddr(ea); }
+                    else this.bus.write32(ea, g[d.rd]);
+                    g[d.ra] = ea; break;
+                  }
+                  case OP.STWX: {
+                    const ea = ((d.ra === 0 ? 0 : g[d.ra]) + g[d.rb]) >>> 0, p = (ea - MEM1_BASE) >>> 0;
+                    if (p < MEM1_SIZE && (p & 3) === 0) { const v = g[d.rd]; mem32[p >>> 2] = (((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | (v >>> 24)) >>> 0; this.invalidateAddr(ea); }
+                    else this.bus.write32(ea, g[d.rd]);
+                    break;
+                  }
+                  case OP.STWUX: { const ea = (g[d.ra] + g[d.rb]) >>> 0; this.bus.write32(ea, g[d.rd]); g[d.ra] = ea; break; }
+                  case OP.STB:   this.bus.write8(((d.ra === 0 ? 0 : g[d.ra]) + d.simm) >>> 0, g[d.rd]); break;
+                  case OP.STBU:  { const ea = (g[d.ra] + d.simm) >>> 0; this.bus.write8(ea, g[d.rd]); g[d.ra] = ea; break; }
+                  case OP.STBX:  this.bus.write8(((d.ra === 0 ? 0 : g[d.ra]) + g[d.rb]) >>> 0, g[d.rd]); break;
+                  case OP.STBUX: { const ea = (g[d.ra] + g[d.rb]) >>> 0; this.bus.write8(ea, g[d.rd]); g[d.ra] = ea; break; }
+                  case OP.STH:   this.bus.write16(((d.ra === 0 ? 0 : g[d.ra]) + d.simm) >>> 0, g[d.rd]); break;
+                  case OP.STHU:  { const ea = (g[d.ra] + d.simm) >>> 0; this.bus.write16(ea, g[d.rd]); g[d.ra] = ea; break; }
+                  case OP.STHX:  this.bus.write16(((d.ra === 0 ? 0 : g[d.ra]) + g[d.rb]) >>> 0, g[d.rd]); break;
+                  case OP.STHUX: { const ea = (g[d.ra] + g[d.rb]) >>> 0; this.bus.write16(ea, g[d.rd]); g[d.ra] = ea; break; }
+                  case OP.STWBRX:{ const v = g[d.rd]; this.bus.write32(((d.ra === 0 ? 0 : g[d.ra]) + g[d.rb]) >>> 0, (((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | (v >>> 24)) >>> 0); break; }
+                  case OP.STHBRX:{ const v = g[d.rd]; this.bus.write16(((d.ra === 0 ? 0 : g[d.ra]) + g[d.rb]) >>> 0, (((v & 0xFF) << 8) | ((v >>> 8) & 0xFF))); break; }
+                  case OP.STWCX: { this.bus.write32(((d.ra === 0 ? 0 : g[d.ra]) + g[d.rb]) >>> 0, g[d.rd]); this.cr = ((this.cr & 0x0FFFFFFF) | ((2 | ((this.xer >>> 31) & 1)) << 28)) >>> 0; break; }
+                  case OP.LMW:   { let ea = ((d.ra === 0 ? 0 : g[d.ra]) + d.simm) >>> 0; for (let r = d.rd; r < 32; r++, ea = (ea + 4) >>> 0) g[r] = this.bus.read32(ea); break; }
+                  case OP.STMW:  { let ea = ((d.ra === 0 ? 0 : g[d.ra]) + d.simm) >>> 0; for (let r = d.rd; r < 32; r++, ea = (ea + 4) >>> 0) this.bus.write32(ea, g[r]); break; }
+                  case OP.DCBZ:  { const ea = (((d.ra === 0 ? 0 : g[d.ra]) + g[d.rb]) & ~31) >>> 0; for (let i = 0; i < 32; i += 4) this.bus.write32((ea + i) >>> 0, 0); break; }
+                  case OP.LFS:   f[d.rd] = this.readF32Mem(((d.ra === 0 ? 0 : g[d.ra]) + d.simm) >>> 0); break;
+                  case OP.LFSU:  { const ea = (g[d.ra] + d.simm) >>> 0; f[d.rd] = this.readF32Mem(ea); g[d.ra] = ea; break; }
+                  case OP.LFSX:  f[d.rd] = this.readF32Mem(((d.ra === 0 ? 0 : g[d.ra]) + g[d.rb]) >>> 0); break;
+                  case OP.LFSUX: { const ea = (g[d.ra] + g[d.rb]) >>> 0; f[d.rd] = this.readF32Mem(ea); g[d.ra] = ea; break; }
+                  case OP.LFD:   f[d.rd] = this.readF64Mem(((d.ra === 0 ? 0 : g[d.ra]) + d.simm) >>> 0); break;
+                  case OP.LFDU:  { const ea = (g[d.ra] + d.simm) >>> 0; f[d.rd] = this.readF64Mem(ea); g[d.ra] = ea; break; }
+                  case OP.LFDX:  f[d.rd] = this.readF64Mem(((d.ra === 0 ? 0 : g[d.ra]) + g[d.rb]) >>> 0); break;
+                  case OP.LFDUX: { const ea = (g[d.ra] + g[d.rb]) >>> 0; f[d.rd] = this.readF64Mem(ea); g[d.ra] = ea; break; }
+                  case OP.STFS:  this.writeF32Mem(((d.ra === 0 ? 0 : g[d.ra]) + d.simm) >>> 0, f[d.rd]); break;
+                  case OP.STFSU: { const ea = (g[d.ra] + d.simm) >>> 0; this.writeF32Mem(ea, f[d.rd]); g[d.ra] = ea; break; }
+                  case OP.STFSX: this.writeF32Mem(((d.ra === 0 ? 0 : g[d.ra]) + g[d.rb]) >>> 0, f[d.rd]); break;
+                  case OP.STFSUX:{ const ea = (g[d.ra] + g[d.rb]) >>> 0; this.writeF32Mem(ea, f[d.rd]); g[d.ra] = ea; break; }
+                  case OP.STFD:  this.writeF64Mem(((d.ra === 0 ? 0 : g[d.ra]) + d.simm) >>> 0, f[d.rd]); break;
+                  case OP.STFDU: { const ea = (g[d.ra] + d.simm) >>> 0; this.writeF64Mem(ea, f[d.rd]); g[d.ra] = ea; break; }
+                  case OP.STFDX: this.writeF64Mem(((d.ra === 0 ? 0 : g[d.ra]) + g[d.rb]) >>> 0, f[d.rd]); break;
+                  case OP.STFDUX:{ const ea = (g[d.ra] + g[d.rb]) >>> 0; this.writeF64Mem(ea, f[d.rd]); g[d.ra] = ea; break; }
+                  case OP.FPU_S: {
+                    const xo5 = d.xo & 0x1F;
+                    if (xo5 === 21) f[d.rd] = Math.fround(f[d.ra] + f[d.rb]);
+                    else if (xo5 === 20) f[d.rd] = Math.fround(f[d.ra] - f[d.rb]);
+                    else if (xo5 === 25) f[d.rd] = Math.fround(f[d.ra] * f[d.mb]);
+                    else if (xo5 === 18) f[d.rd] = Math.fround(f[d.ra] / f[d.rb]);
+                    else if (xo5 === 24) f[d.rd] = Math.fround(1.0 / f[d.rb]);
+                    else if (xo5 === 29) f[d.rd] = Math.fround(f[d.ra] * f[d.mb] + f[d.rb]);
+                    else if (xo5 === 28) f[d.rd] = Math.fround(f[d.ra] * f[d.mb] - f[d.rb]);
+                    else if (xo5 === 31) f[d.rd] = Math.fround(-(f[d.ra] * f[d.mb] + f[d.rb]));
+                    else if (xo5 === 30) f[d.rd] = Math.fround(-(f[d.ra] * f[d.mb] - f[d.rb]));
+                    break;
+                  }
+                  case OP.FPU_D: {
+                    const xo5 = d.xo & 0x1F;
+                    if (d.xo === 72) f[d.rd] = f[d.rb]; else if (d.xo === 40) f[d.rd] = -f[d.rb];
+                    else if (d.xo === 264) f[d.rd] = Math.abs(f[d.rb]); else if (d.xo === 136) f[d.rd] = -Math.abs(f[d.rb]);
+                    else if (d.xo === 12) f[d.rd] = Math.fround(f[d.rb]);
+                    else if (d.xo === 14 || d.xo === 15) {
+                      const v = d.xo === 15 ? Math.trunc(f[d.rb]) : Math.round(f[d.rb]);
+                      const iv = Number.isNaN(v) ? 0x80000000 : Math.max(-2147483648, Math.min(2147483647, v | 0));
+                      this.fView.setUint32(0, 0x43300000, false); this.fView.setInt32(4, iv, false);
+                      f[d.rd] = this.fView.getFloat64(0, false);
+                    }
+                    else if (d.xo === 0 || d.xo === 32) {
+                      const a = f[d.ra], b = f[d.rb], c = (Number.isNaN(a) || Number.isNaN(b)) ? 1 : (a < b ? 8 : (a > b ? 4 : 2));
+                      const sh = (7 - (d.rd >>> 2)) * 4; this.cr = ((this.cr & ~(0xF << sh)) | (c << sh)) >>> 0;
+                    }
+                    else if (d.xo === 583) { this.fView.setUint32(0, 0, false); this.fView.setUint32(4, this.fpscr, false); f[d.rd] = this.fView.getFloat64(0, false); }
+                    else if (d.xo === 711) { this.fView.setFloat64(0, f[d.rb], false); this.fpscr = this.fView.getUint32(4, false); }
+                    else if (xo5 === 21) f[d.rd] = f[d.ra] + f[d.rb]; else if (xo5 === 20) f[d.rd] = f[d.ra] - f[d.rb];
+                    else if (xo5 === 25) f[d.rd] = f[d.ra] * f[d.mb]; else if (xo5 === 18) f[d.rd] = f[d.ra] / f[d.rb];
+                    else if (xo5 === 22) f[d.rd] = Math.sqrt(f[d.rb]); else if (xo5 === 26) f[d.rd] = 1.0 / Math.sqrt(f[d.rb]);
+                    else if (xo5 === 29) f[d.rd] = f[d.ra] * f[d.mb] + f[d.rb]; else if (xo5 === 28) f[d.rd] = f[d.ra] * f[d.mb] - f[d.rb];
+                    else if (xo5 === 31) f[d.rd] = -(f[d.ra] * f[d.mb] + f[d.rb]); else if (xo5 === 30) f[d.rd] = -(f[d.ra] * f[d.mb] - f[d.rb]);
+                    else if (xo5 === 23) f[d.rd] = (f[d.ra] >= 0) ? f[d.mb] : f[d.rb];
+                    break;
+                  }
+                  case OP.B: {
+                    if (d.lk) this.lr = (d.pc + 4) >>> 0;
+                    let t = d.aa ? (d.branchImm >>> 0) : ((d.pc + d.branchImm) >>> 0);
+                    if (!this.isCodeAddr(t)) { this.hleLog.push("B bloq " + hex32(t)); t = this.safeRecoverPc(0); if (!t) t = (d.pc + 4) >>> 0; }
+                    npc = t;
+                    break;
+                  }
+                  case OP.BC: {
+                    if (d.lk) this.lr = (d.pc + 4) >>> 0;
+                    // Fast-forward enormous bdnz/bdz loops used by DCFlushRange / ICInvalidateRange.
+                    // Pattern: short backward branch, CTR in millions → would take minutes at JS speed.
+                    // bo bit2 clear => CTR is decremented (bdnz/bdz family).
+                    const bo = d.rd, usesCtr = (bo & 4) === 0;
+                    const target = d.aa ? (d.branchImm >>> 0) : ((d.pc + d.branchImm) >>> 0);
+                    const back = (!d.aa && d.branchImm < 0 && d.branchImm >= -64);
+                    if (usesCtr && back && this.ctr > 4096) {
+                      // Assume body is cache-op + pointer bump (32 bytes). Advance r3/r4 if they look like the pointer.
+                      // libogc DCFlushRange: dcbf 0,r3 ; addi r3,r3,32 ; bdnz
+                      const steps = this.ctr >>> 0;
+                      // Heuristic: if r3 is the address being walked, bump it
+                      // (safe even if wrong register — only affects speed of a pure cache HLE)
+                      if ((bo & 2) === 0) {
+                        // bdnz (branch if CTR != 0 after dec) — exit loop by zeroing CTR
+                        this.ctr = 0;
+                        this.totalInsns += steps;
+                        this.tb += steps * 16;
+                        npc = (d.pc + 4) >>> 0; // fall through past bdnz
+                        break;
+                      }
+                    }
+                    if (this.branchCondOk(d.rd, d.ra)) {
+                      if (!this.isCodeAddr(target)) {
+                        this.hleLog.push("BC basura " + hex32(target));
+                        const r = this.safeRecoverPc(0);
+                        npc = r ? r : ((d.pc + 4) >>> 0);
+                      } else {
+                        npc = target;
+                      }
+                    }
+                    break;
+                  }
+                  case OP.BCLR: {
+                    let t = (this.lr & ~3) >>> 0;
+                    if (d.lk) this.lr = (d.pc + 4) >>> 0;
+                    if (this.branchCondOk(d.rd, d.ra)) {
+                      if (!this.isCodeAddr(t)) {
+                        this.hleLog.push("BLR basura LR=" + hex32(this.lr));
+                        t = this.safeRecoverPc(this.srr0);
+                        if (!t) t = (d.pc + 4) >>> 0;
+                      }
+                      npc = t;
+                    }
+                    break;
+                  }
+                  case OP.BCCTR: {
+                    let t = (this.ctr & ~3) >>> 0;
+                    if (d.lk) this.lr = (d.pc + 4) >>> 0;
+                    if (this.branchCondOk(d.rd, d.ra)) {
+                      if (!this.isCodeAddr(t)) {
+                        this.hleLog.push("BCTR basura CTR=" + hex32(this.ctr));
+                        t = this.safeRecoverPc(this.lr);
+                        if (!t) t = (d.pc + 4) >>> 0;
+                      }
+                      npc = t;
+                    }
+                    break;
+                  }
+                  case OP.MFSPR: {
+                    const spr = d.ra | (d.rb << 5);
+                    if (spr === 1) g[d.rd] = this.xer; else if (spr === 8) g[d.rd] = this.lr; else if (spr === 9) g[d.rd] = this.ctr;
+                    else if (spr === 22) g[d.rd] = this.dec; else if (spr === 26) g[d.rd] = this.srr0; else if (spr === 27) g[d.rd] = this.srr1;
+                    else if (spr >= 272 && spr <= 275) g[d.rd] = this.sprg[spr - 272]; else if (spr === 287) g[d.rd] = 0x00083214;
+                    else if (spr >= 912 && spr <= 919) g[d.rd] = this.gqr[spr - 912]; else if (spr === 920) g[d.rd] = this.hid2;
+                    else if (spr === 921) g[d.rd] = this.wpar; else if (spr === 1008) g[d.rd] = this.hid0; else if (spr === 1017) g[d.rd] = this.l2cr;
+                    break;
+                  }
+                  case OP.MTSPR: {
+                    const spr = d.ra | (d.rb << 5);
+                    if (spr === 1) this.xer = g[d.rd]; else if (spr === 8) this.lr = g[d.rd]; else if (spr === 9) this.ctr = g[d.rd];
+                    else if (spr === 22) { this.dec = g[d.rd]; this.decPending = false; }
+                    else if (spr === 26) this.srr0 = g[d.rd]; else if (spr === 27) this.srr1 = g[d.rd];
+                    else if (spr >= 272 && spr <= 275) this.sprg[spr - 272] = g[d.rd]; else if (spr >= 912 && spr <= 919) this.gqr[spr - 912] = g[d.rd];
+                    else if (spr === 920) this.hid2 = g[d.rd]; else if (spr === 921) this.wpar = g[d.rd];
+                    else if (spr === 1008) this.hid0 = g[d.rd]; else if (spr === 1017) this.l2cr = g[d.rd];
+                    break;
+                  }
+                  case OP.MFTB:  { const tbr = d.ra | (d.rb << 5); g[d.rd] = (tbr === 269) ? ((this.tb / 0x100000000) >>> 0) : (this.tb >>> 0); break; }
+                  case OP.MFMSR: g[d.rd] = this.msr; break;
+                  case OP.MTMSR: this.msr = g[d.rd]; break;
+                  case OP.MFSR:  g[d.rd] = this.sr[d.ra & 15]; break;
+                  case OP.MTSR:  this.sr[d.ra & 15] = g[d.rd]; break;
+                  case OP.RFI: {
+                    this.msr = this.srr1;
+                    let t = this.srr0 >>> 0;
+                    if (!this.isCodeAddr(t)) {
+                      this.hleLog.push("RFI basura SRR0=" + hex32(t));
+                      t = this.safeRecoverPc(this.lr);
+                      if (!t) t = (d.pc + 4) >>> 0;
+                    }
+                    npc = t;
+                    break;
+                  }
+                  case OP.SC: {
+                    // System call. Real OS installs a handler at 0x80000C00.
+                    // If the vector is empty / invalid (common early or if apploader skipped it),
+                    // HLE the syscall as a no-op return so the game does not jump into zeros and die.
+                    const vec = this.bus.read32(0x80000C00) >>> 0;
+                    if (vec === 0 || vec === 0xFFFFFFFF) {
+                      this.hleLog.push("SC HLE @ " + hex32(d.pc) + " (vector vacío)");
+                      npc = (d.pc + 4) >>> 0; // return to next instruction
+                    } else {
+                      this.srr0 = (d.pc + 4) >>> 0;
+                      this.srr1 = (this.msr & 0x87C0FFFF) >>> 0;
+                      this.msr = (this.msr & ~0x8000) >>> 0;
+                      npc = 0x80000C00;
+                    }
+                    break;
+                  }
+                  case OP.ILLEGAL:
+                  default:
+                    if (d.raw === 0) {
+                      // Alignment padding between functions: skip a few zeros as NOP
+                      this._zeroRun = (this._zeroRun || 0) + 1;
+                      if (this._zeroRun <= 16) {
+                        npc = (d.pc + 4) >>> 0;
+                        break;
+                      }
+                      this._zeroRun = 0;
+                      const rec = this.safeRecoverPc(this.lr);
+                      if (rec && rec !== (d.pc >>> 0)) {
+                        this.hleLog.push("zero-pad @ " + hex32(d.pc) + " → " + hex32(rec));
+                        npc = rec;
+                        break;
+                      }
+                      // Last resort: return via LR if aligned
+                      if (this.isCodeAddr(this.lr)) {
+                        npc = (this.lr & ~3) >>> 0;
+                        break;
+                      }
+                      this.halted = true;
+                      this.haltReason = "Bloque de ceros en " + hex32(d.pc) + " (LR=" + hex32(this.lr) + ")";
+                    } else {
+                      this._zeroRun = 0;
+                      this._illRun = (this._illRun || 0) + 1;
+                      const rec = this.safeRecoverPc(this.lr);
+                      if (rec && this._illRun < 32) {
+                        this.hleLog.push("ill " + hex32(d.raw) + " @ " + hex32(d.pc) + " → " + hex32(rec));
+                        npc = rec;
+                        break;
+                      }
+                      this.halted = true;
+                      this.haltReason = "Opcode no soportado " + hex32(d.raw) + " (op=" + d.op + ") en " + hex32(d.pc);
+                    }
+                    this.hleLog.push(this.haltReason);
+                    npc = d.pc;
+                    break;
+                }
+                this.pc = npc;
+                this.tb += 16;
+                const prevDec = this.dec;
+                this.dec = (prevDec - 16) >>> 0;
+                if ((prevDec & 0x80000000) === 0 && (this.dec & 0x80000000) !== 0) this.decPending = true;
+                this.totalInsns++;
+              }
+
+              stepInstruction() { if (!this.halted) this.execDecoded(this.decode(this.pc, this.bus.read32(this.pc))); }
+              stepBlock() {
+                if (this.halted) return;
+                const blk = this.getOrCompileBlock(this.pc);
+                for (let i = 0, n = blk.length; i < n; i++) { if (this.halted) break; this.execDecoded(blk[i]); }
+              }
+              runTimeBudget(budgetMs) {
+                const deadline = performance.now() + budgetMs;
+                let checkCtr = 0;
+                if (this.hleLog.length > 40) this.hleLog.splice(0, this.hleLog.length - 20);
+                while (!this.halted) {
+                  const pcCheck = this.pc >>> 0;
+                  // Stuck in external IRQ vector with nothing useful pending → resume
+                  if (pcCheck === 0x80000500) {
+                    this._vecStuck = (this._vecStuck || 0) + 1;
+                    if (this._vecStuck > 64) {
+                      this.bus.regs.pi_intsr &= ~0x700; // drop PE+VI
+                      for (const off of [0x18, 0x1A, 0x1C, 0x1E]) this.bus.regs.vi[off] &= ~0x8000;
+                      const resume = this.isCodeAddr(this.srr0) ? (this.srr0 >>> 0) : (this.isCodeAddr(this.lr) ? (this.lr >>> 0) : 0);
+                      if (resume) {
+                        this.msr = this.srr1 || this.msr;
+                        this.pc = resume; this.npc = (resume + 4) >>> 0;
+                        this._vecStuck = 0;
+                        this.hleLog.push("IRQ vector stuck → force RFI to " + hex32(resume));
+                        continue;
+                      }
+                    }
+                  } else {
+                    this._vecStuck = 0;
+                  }
+                  if (!this.isCodeAddr(pcCheck)) {
+                    const recover = this.safeRecoverPc(this.srr0);
+                    if (recover && recover !== pcCheck) {
+                      this.hleLog.push("PC basura " + hex32(pcCheck) + " → recovery " + hex32(recover) +
+                        " (LR=" + hex32(this.lr) + " SRR0=" + hex32(this.srr0) + ")");
+                      this.pc = recover;
+                      this.npc = (recover + 4) >>> 0;
+                      continue;
+                    }
+                    this.halted = true;
+                    this.haltReason = "PC inválido " + hex32(pcCheck) + " sin recovery. LR=" + hex32(this.lr) + " SRR0=" + hex32(this.srr0);
+                    return;
+                  }
+                  const blk = this.getOrCompileBlock(this.pc), n = blk.length;
+                  for (let i = 0; i < n; i++) { if (this.halted) return; this.execDecoded(blk[i]); }
+                  checkCtr += n;
+                  // Check interrupts every ~256 insns (faster response to DI/VI/PE)
+                  if (checkCtr >= 256) {
+                    checkCtr = 0;
+                    if (this.bus.gxWgpPos > 0 && this.bus.gx) this.bus.gx.processWgpFifo();
+                    if (this.msr & 0x8000) {
+                      const pending = (this.bus.regs.pi_intsr & this.bus.regs.pi_intmr) >>> 0;
+                      if (pending && this.bus.read32(0x80000500) !== 0) {
+                        // Anti-storm: if we keep re-entering for PE only, force-ack after a few times
+                        // Storm protect: PE (0x600) and/or VI (0x100) only
+                        if ((pending & ~0x700) === 0) {
+                          this._peStorm = (this._peStorm || 0) + 1;
+                          if (this._peStorm > 48) {
+                            this.bus.regs.pi_intsr &= ~0x700;
+                            this.bus.regs.pe[0x0A >> 1] &= ~0xC;
+                            // clear VI status bits
+                            for (const idx of [0x18, 0x1A, 0x1C, 0x1E]) this.bus.regs.vi[idx] &= ~0x8000;
+                            this._peStorm = 0;
+                          }
+                        } else {
+                          this._peStorm = 0;
+                        }
+                        this.srr0 = this.pc >>> 0; this.srr1 = (this.msr & 0x87C0FFFF) >>> 0;
+                        this.msr = (this.msr & ~0x00008000) >>> 0; this.pc = 0x80000500; this.npc = 0x80000504;
+                        this.irqCount++;
+                        break;
+                      } else if (this.decPending && this.bus.read32(0x80000900) !== 0) {
+                        this.decPending = false;
+                        this.srr0 = this.pc >>> 0; this.srr1 = (this.msr & 0x87C0FFFF) >>> 0;
+                        this.msr = (this.msr & ~0x00008000) >>> 0; this.pc = 0x80000900; this.npc = 0x80000904;
+                        this.irqCount++;
+                        break;
+                      } else {
+                        this._peStorm = 0;
+                      }
+                    }
+                    if (performance.now() >= deadline) break;
+                  }
+                }
+              }
+              disassembleOne(addr) {
+                const raw = this.bus.read32(addr), d = this.decode(addr, raw);
+                let mn = OP_NAMES[d.kind] || "unk", args = "";
+                if (d.kind === OP.B) { mn = d.lk ? "bl" : "b"; args = hex32(d.aa ? d.branchImm : ((addr + d.branchImm) >>> 0)); }
+                else if (d.kind === OP.BC) { mn = d.lk ? "bcl" : "bc"; args = "bo=" + d.rd + ", bi=" + d.ra + ", " + hex32(d.aa ? d.branchImm : ((addr + d.branchImm) >>> 0)); }
+                else if (d.kind === OP.BCLR) { mn = (d.rd === 20 && !d.lk) ? "blr" : "bclr"; }
+                else if ([OP.ADDI,OP.ADDIS,OP.ORI,OP.ORIS,OP.LWZ,OP.STW,OP.LBZ,OP.STB,OP.LHZ,OP.STH].includes(d.kind)) args = "r" + d.rd + ", r" + d.ra + ", 0x" + d.uimm.toString(16).toUpperCase();
+                else if ([OP.LFS,OP.LFD,OP.STFS,OP.STFD].includes(d.kind)) args = "f" + d.rd + ", 0x" + d.uimm.toString(16).toUpperCase() + "(r" + d.ra + ")";
+                else if (d.kind === OP.MFSPR || d.kind === OP.MTSPR) args = "r" + d.rd + ", spr(" + (d.ra | (d.rb << 5)) + ")";
+                else if (d.kind !== OP.NOP) args = "r" + d.rd + ", r" + d.ra + ", r" + d.rb;
+                return hex32(addr) + ": " + raw.toString(16).toUpperCase().padStart(8,"0") + "  " + mn.padEnd(8," ") + " " + args;
+              }
+            }
+
+            class FlipperWebGL2 {
+              constructor(canvas, bus) {
+                this.canvas = canvas; this.bus = bus; this.bus.gx = this;
+                this.gl = canvas.getContext("webgl2", { alpha: false, antialias: false, preserveDrawingBuffer: true });
+                this.vcdLo = 0; this.vcdHi = 0;
+                this.vatA = new Uint32Array(8); this.vatB = new Uint32Array(8); this.vatC = new Uint32Array(8);
+                this.vertices = []; this.gxDrawCount = 0; this.gxPrimCount = 0;
+                this.clearColor = [0.04, 0.05, 0.09, 1.0];
+                this._xfbSeeded = false; this.lastXfbFill = 0;
+                this.modeLabel = "WebGL2 640×480 (Listo)";
+                this.shadersOk = false;
+                // Simulated EFB (640×528 RGBA8)
+                this.efbW = 640; this.efbH = 528;
+                this.efb = new Uint8ClampedArray(this.efbW * this.efbH * 4);
+                this.efbDirty = true;
+                this.copySrcX = 0; this.copySrcY = 0; this.copySrcW = 640; this.copySrcH = 480;
+                this.copyDstAddr = 0; this.copyClearEnabled = true;
+                this.bpRegs = new Uint32Array(256);
+                if (this.gl) this.initShaders();
+                this.gpuName = this.detectGpuName();
+                this.clearEfb(); // start with solid clear color in EFB
+              }
+              detectGpuName() {
+                if (!this.gl) return "Sin WebGL2";
+                const dbg = this.gl.getExtension("WEBGL_debug_renderer_info");
+                if (dbg) return String(this.gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)).replace(/ANGLE \((.+)\)/, "$1").slice(0, 42);
+                return this.gl.getParameter(this.gl.RENDERER) || "WebGL2 Hardware";
+              }
+              compileProgram(vsSrc, fsSrc) {
+                const gl = this.gl, comp = (t, s) => { const sh = gl.createShader(t); gl.shaderSource(sh, s); gl.compileShader(sh); return sh; };
+                const p = gl.createProgram(); gl.attachShader(p, comp(gl.VERTEX_SHADER, vsSrc)); gl.attachShader(p, comp(gl.FRAGMENT_SHADER, fsSrc)); gl.linkProgram(p);
+                return p;
+              }
+              initShaders() {
+                const gl = this.gl;
+                this.xfbProg = this.compileProgram(
+                  "#version 300 es\nconst vec2 POS[4]=vec2[](vec2(-1,-1),vec2(1,-1),vec2(-1,1),vec2(1,1));const vec2 UV[4]=vec2[](vec2(0,1),vec2(1,1),vec2(0,0),vec2(1,0));out vec2 vUv;void main(){gl_Position=vec4(POS[gl_VertexID],0.0,1.0);vUv=UV[gl_VertexID];}",
+                  "#version 300 es\nprecision mediump float;uniform sampler2D uXfbTex;in vec2 vUv;out vec4 fragColor;void main(){vec4 t=texture(uXfbTex,vUv);float Y=(mod(floor(vUv.x*640.0),2.0)<0.5)?t.r:t.b;float y=(Y-0.0625)*1.16438356;float u=t.g-0.5;float v=t.a-0.5;fragColor=vec4(clamp(vec3(y+1.596*v,y-0.3917*u-0.8129*v,y+2.0172*u),0.0,1.0),1.0);}"
+                );
+                this.xfbTex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, this.xfbTex);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 320, 480, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+
+                this.gxProg = this.compileProgram(
+                  "#version 300 es\nlayout(location=0) in vec3 aPos;layout(location=1) in vec4 aCol;out vec4 vCol;void main(){gl_Position=vec4(aPos,1.0);vCol=aCol;}",
+                  "#version 300 es\nprecision mediump float;in vec4 vCol;out vec4 fragColor;void main(){fragColor=vCol;}"
+                );
+                this.gxVao = gl.createVertexArray(); this.gxVbo = gl.createBuffer();
+                gl.bindVertexArray(this.gxVao); gl.bindBuffer(gl.ARRAY_BUFFER, this.gxVbo);
+                gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 28, 0);
+                gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 28, 12);
+                gl.bindVertexArray(null);
+                this.shadersOk = !!(gl.getProgramParameter(this.xfbProg, gl.LINK_STATUS) && gl.getProgramParameter(this.gxProg, gl.LINK_STATUS));
+              }
+
+              getActiveXfbPhys() {
+                // VI TFBL (0x1C/0x1E) and BFBL (0x24/0x26): 24-bit page field, real addr = field << 5
+                // Address field: (reg & 0x00FFFFFF) << 5 (32-byte units)
+                const decode = (hi, lo) => {
+                  const reg = (((hi & 0xFFFF) << 16) | (lo & 0xFFFF)) >>> 0;
+                  let addr = ((reg & 0x00FFFFFF) << 5) >>> 0;
+                  addr = (addr & 0x01FFFFFF) >>> 0;
+                  if (addr > 0 && addr + 640 * 480 * 2 <= MEM1_SIZE) return addr;
+                  return 0;
+                };
+                const top = decode(this.bus.regs.vi[0x1C >> 1] || 0, this.bus.regs.vi[0x1E >> 1] || 0);
+                if (top) return top;
+                const bot = decode(this.bus.regs.vi[0x24 >> 1] || 0, this.bus.regs.vi[0x26 >> 1] || 0);
+                if (bot) return bot;
+                // Fallback when VI was programmed but TFBL still 0
+                if (this.bus.bootActivity && this.bus.bootActivity.viSet) {
+                  const forced = 0x00400000;
+                  if (forced + 640 * 480 * 2 <= MEM1_SIZE) return forced;
+                }
+                return 0;
+              }
+
+              clearEfb() {
+                const r = Math.max(0, Math.min(255, Math.round(this.clearColor[0] * 255)));
+                const g = Math.max(0, Math.min(255, Math.round(this.clearColor[1] * 255)));
+                const b = Math.max(0, Math.min(255, Math.round(this.clearColor[2] * 255)));
+                const a = Math.max(0, Math.min(255, Math.round(this.clearColor[3] * 255)));
+                const e = this.efb;
+                for (let i = 0; i < e.length; i += 4) { e[i]=r; e[i+1]=g; e[i+2]=b; e[i+3]=a; }
+                this.efbDirty = true;
+              }
+
+              copyEfbToXfb(xfbAddr) {
+                if (!this.bus.mem8 || xfbAddr <= 0) return;
+                const w = Math.min(this.copySrcW, 640) | 0;
+                const h = Math.min(this.copySrcH, 480) | 0;
+                const srcX = this.copySrcX | 0, srcY = this.copySrcY | 0;
+                if (xfbAddr + w * h * 2 > MEM1_SIZE) return;
+                const m = this.bus.mem8, e = this.efb, stride = this.efbW * 4;
+                for (let y = 0; y < h; y++) {
+                  const ey = srcY + y;
+                  if (ey < 0 || ey >= this.efbH) continue;
+                  const rowBase = ey * stride, dstRow = xfbAddr + y * w * 2;
+                  for (let x = 0; x < w; x += 2) {
+                    const i0 = rowBase + (srcX + x) * 4;
+                    const r0 = e[i0], g0 = e[i0+1], b0 = e[i0+2];
+                    let Y0 = (0.299 * r0 + 0.587 * g0 + 0.114 * b0) | 0;
+                    let U  = ((-0.169 * r0 - 0.331 * g0 + 0.500 * b0) + 128) | 0;
+                    let V  = (( 0.500 * r0 - 0.419 * g0 - 0.081 * b0) + 128) | 0;
+                    Y0 = Y0 < 16 ? 16 : (Y0 > 235 ? 235 : Y0);
+                    U  = U  < 16 ? 16 : (U  > 240 ? 240 : U);
+                    V  = V  < 16 ? 16 : (V  > 240 ? 240 : V);
+                    let Y1 = Y0;
+                    if (x + 1 < w) {
+                      const i1 = rowBase + (srcX + x + 1) * 4;
+                      const r1 = e[i1], g1 = e[i1+1], b1 = e[i1+2];
+                      Y1 = (0.299 * r1 + 0.587 * g1 + 0.114 * b1) | 0;
+                      Y1 = Y1 < 16 ? 16 : (Y1 > 235 ? 235 : Y1);
+                    }
+                    const d = dstRow + x * 2;
+                    m[d] = Y0; m[d+1] = U; m[d+2] = Y1; m[d+3] = V;
+                  }
+                }
+                this.lastXfbFill = performance.now();
+                this._xfbSeeded = true;
+              }
+
+              fillXfbWithClear(xfbAddr) {
+                if (!this.bus.mem8 || xfbAddr <= 0) return;
+                this.clearEfb();
+                this.copySrcX = 0; this.copySrcY = 0; this.copySrcW = 640; this.copySrcH = 480;
+                this.copyEfbToXfb(xfbAddr);
+              }
+
+              /** Drain CP/PI FIFO from MEM1 (once per frame, hard size caps). */
+              processCpFifo() {
+                this._cpDirty = false;
+                const base = (this.bus.regs.pi_fifo_base & 0x1FFFFFFE) >>> 0;
+                const end = (this.bus.regs.pi_fifo_end & 0x1FFFFFFE) >>> 0;
+                let wp = (this.bus.regs.pi_fifo_wp & 0x1FFFFFFE) >>> 0;
+                let rp = (this.bus.regs.pi_fifo_rp & 0x1FFFFFFE) >>> 0;
+                // Must look like a real FIFO in MEM1
+                if (base < 0x1000 || end <= base || (end - base) > 2 * 1024 * 1024) return;
+                if (wp < base || wp > end) return;
+                if (rp < base || rp > end) rp = base;
+                if (wp === rp) return;
+                const MAX = 64 * 1024;
+                let total = 0;
+                if (wp > rp) total = wp - rp;
+                else total = (end - rp) + (wp - base);
+                if (total < 3 || total > 2 * 1024 * 1024) return;
+                if (total > MAX) {
+                  // skip ahead — don't try to parse megabytes of backlog
+                  this.bus.regs.pi_fifo_rp = wp;
+                  return;
+                }
+                const room = this.bus.gxWgp.length - this.bus.gxWgpPos;
+                if (room < 8) { this.bus.gxWgpPos = 0; }
+                const n = Math.min(total, this.bus.gxWgp.length - this.bus.gxWgpPos);
+                if (n <= 0) { this.bus.regs.pi_fifo_rp = wp; return; }
+                // Copy without intermediate giant alloc when contiguous
+                if (wp > rp) {
+                  this.bus.gxWgp.set(this.bus.mem8.subarray(rp, rp + n), this.bus.gxWgpPos);
+                } else {
+                  const first = Math.min(n, end - rp);
+                  this.bus.gxWgp.set(this.bus.mem8.subarray(rp, rp + first), this.bus.gxWgpPos);
+                  if (n > first) this.bus.gxWgp.set(this.bus.mem8.subarray(base, base + (n - first)), this.bus.gxWgpPos + first);
+                }
+                this.bus.gxWgpPos += n;
+                this.bus.regs.pi_fifo_rp = wp;
+              }
+
+              processWgpFifo() {
+                this.processCpFifo();
+                const end = this.bus.gxWgpPos; if (end === 0) return;
+                const data = this.bus.gxWgp, dv = new DataView(data.buffer, data.byteOffset, end);
+                let pos = 0, didCopy = false, didClear = false;
+                while (pos < end) {
+                  const cmd = data[pos++];
+                  if (cmd === 0x00) continue;
+                  // BP load
+                  if (cmd === 0x61 && pos + 4 <= end) {
+                    const val = dv.getUint32(pos, false), bpReg = val >>> 24;
+                    this.bpRegs[bpReg] = val & 0xFFFFFF;
+                    if (bpReg === 0x4F) {
+                      this.clearColor[3] = ((val >>> 8) & 0xFF) / 255;
+                      this.clearColor[0] = (val & 0xFF) / 255;
+                    } else if (bpReg === 0x50) {
+                      this.clearColor[1] = ((val >>> 8) & 0xFF) / 255;
+                      this.clearColor[2] = (val & 0xFF) / 255;
+                    } else if (bpReg === 0x45) {
+                      this.bus.regs.pe[0x0A >> 1] |= 0x0008;
+                      if ((this.bus.regs.pi_intsr & (1 << 9)) === 0) this.bus.regs.pi_intsr |= (1 << 9);
+                    } else if (bpReg === 0x47) {
+                      this.bus.regs.pe[0x0E >> 1] = val & 0xFFFF;
+                      this.bus.regs.pe[0x0A >> 1] |= 0x0004;
+                      if ((this.bus.regs.pi_intsr & (1 << 10)) === 0) this.bus.regs.pi_intsr |= (1 << 10);
+                      didCopy = true;
+                    } else if (bpReg === 0x4A) {
+                      this.copySrcY = (val >> 10) & 0x3FF; this.copySrcX = val & 0x3FF;
+                    } else if (bpReg === 0x4B) {
+                      this.copySrcH = ((val >> 10) & 0x3FF) + 1; this.copySrcW = (val & 0x3FF) + 1;
+                    } else if (bpReg === 0x4D) {
+                      this.copyClearEnabled = (val & 1) !== 0;
+                      if (this.copyClearEnabled) didClear = true;
+                    } else if (bpReg === 0x52) {
+                      didCopy = true;
+                    } else if (bpReg === 0x49) {
+                      this.copyDstAddr = (val & 0x00FFFFFF) << 5;
+                    }
+                    pos += 4;
+                  }
+                  // XF load: 0x10 | (size-1 in low nibble of next structure)
+                  else if (cmd === 0x10 && pos + 4 <= end) {
+                    const hdr = dv.getUint32(pos, false); pos += 4;
+                    const n = ((hdr >>> 16) & 0xFFFF) + 1;
+                    pos += Math.min(n * 4, end - pos);
+                  }
+                  // CP load: 0x08 reg[1] value[4]
+                  else if (cmd === 0x08 && pos + 5 <= end) {
+                    const reg = data[pos];
+                    const val = dv.getUint32(pos + 1, false);
+                    if (reg === 0x50) this.vcdLo = val >>> 0;
+                    else if (reg === 0x60) this.vcdHi = val >>> 0;
+                    else if (reg >= 0x70 && reg <= 0x77) this.vatA[reg - 0x70] = val >>> 0;
+                    else if (reg >= 0x80 && reg <= 0x87) this.vatB[reg - 0x80] = val >>> 0;
+                    else if (reg >= 0x90 && reg <= 0x97) this.vatC[reg - 0x90] = val >>> 0;
+                    pos += 5;
+                  }
+                  // XF index / matrix cmds
+                  else if ((cmd === 0x20 || cmd === 0x28 || cmd === 0x30 || cmd === 0x38) && pos + 4 <= end) {
+                    pos += 4;
+                  } else if ((cmd === 0x40 || cmd === 0x48) && pos + 8 <= end) {
+                    pos += 8;
+                  }
+                  // Draw: 0x80-0xBF  (primitive in high nibble, VAT in low 3 bits)
+                  else if ((cmd & 0x80) !== 0 && pos + 2 <= end) {
+                    const count = dv.getUint16(pos, false); pos += 2;
+                    const vat = cmd & 7;
+                    const prim = (cmd >> 3) & 0xF; // 0=QUADS 1=QUADS_2 2=TRI_STRIP 3=TRI_FAN 4=TRIANGLES ...
+                    this.gxPrimCount++;
+                    const stride = this.calcVertexStride(vat);
+                    if (stride <= 0) {
+                      // fallback: try classic pos float3 + optional rgba
+                      const hasClr = ((this.vcdLo >> 13) & 3) !== 0;
+                      const fb = 12 + (hasClr ? 4 : 0);
+                      for (let i = 0; i < count && pos + fb <= end; i++, pos += fb) {
+                        if (this.vertices.length > 12000) break;
+                      this.vertices.push(
+                          dv.getFloat32(pos, false), dv.getFloat32(pos + 4, false), dv.getFloat32(pos + 8, false),
+                          hasClr ? data[pos + 12] / 255 : 0.9, hasClr ? data[pos + 13] / 255 : 0.9,
+                          hasClr ? data[pos + 14] / 255 : 0.95, 1
+                        );
+                      }
+                    } else {
+                      for (let i = 0; i < count && pos + stride <= end; i++) {
+                        const vtx = this.parseVertex(data, dv, pos, vat, stride);
+                        pos += stride;
+                        if (vtx) this.vertices.push(vtx[0], vtx[1], vtx[2], vtx[3], vtx[4], vtx[5], vtx[6]);
+                      }
+                    }
+                    this.gxDrawCount += count;
+                    // Convert strips/fans/quads to triangles for rasterizer
+                    if (this.vertices.length >= 21) {
+                      this.expandPrimitives(prim);
+                    }
+                  } else {
+                    // resync
+                  }
+                }
+                this.bus.gxWgpPos = 0;
+                if (didClear) this.clearEfb();
+                if (this.vertices.length >= 21) {
+                  this.rasterizeVerticesToEfb();
+                  didCopy = true;
+                }
+                if (didCopy) {
+                  const xfb = this.getActiveXfbPhys() || this.copyDstAddr;
+                  if (xfb > 0) {
+                    this.copyEfbToXfb(xfb);
+                  }
+                }
+              }
+
+              /** Attribute presence from VCD: 0=none 1=direct 2=index8 3=index16 */
+              vcdPos() { return (this.vcdLo >>> 9) & 3; }
+              vcdNrm() { return (this.vcdLo >>> 11) & 3; }
+              vcdCol0() { return (this.vcdLo >>> 13) & 3; }
+              vcdCol1() { return (this.vcdLo >>> 15) & 3; }
+              vcdTex(i) { return i < 4 ? ((this.vcdLo >>> (17 + i * 2)) & 3) : ((this.vcdHi >>> ((i - 4) * 2)) & 3); }
+
+              calcVertexStride(vat) {
+                const A = this.vatA[vat] || 0, B = this.vatB[vat] || 0;
+                let s = 0;
+                const pos = this.vcdPos();
+                if (pos === 1) {
+                  // direct position: pmidx? + xy/xyz + type
+                  const posCnt = ((A >>> 0) & 1) ? 3 : 2; // 0=XY 1=XYZ in VAT_A bit0 (position component count)
+                  const posFmt = (A >>> 1) & 7; // 0=u8 1=s8 2=u16 3=s16 4=f32
+                  const bytes = posFmt <= 1 ? 1 : (posFmt <= 3 ? 2 : 4);
+                  s += posCnt * bytes;
+                } else if (pos === 2) s += 1;
+                else if (pos === 3) s += 2;
+                const nrm = this.vcdNrm();
+                if (nrm === 1) {
+                  const nrmFmt = (A >>> 4) & 7;
+                  const bytes = nrmFmt <= 1 ? 1 : (nrmFmt <= 3 ? 2 : 4);
+                  s += 3 * bytes;
+                } else if (nrm === 2) s += 1;
+                else if (nrm === 3) s += 2;
+                for (const c of [this.vcdCol0(), this.vcdCol1()]) {
+                  if (c === 1) s += 4; // treat as RGBA8888 direct
+                  else if (c === 2) s += 1;
+                  else if (c === 3) s += 2;
+                }
+                for (let t = 0; t < 8; t++) {
+                  const tx = this.vcdTex(t);
+                  if (tx === 1) {
+                    const stFmt = (B >>> (t * 4)) & 7;
+                    const bytes = stFmt <= 1 ? 1 : (stFmt <= 3 ? 2 : 4);
+                    s += 2 * bytes; // S,T
+                  } else if (tx === 2) s += 1;
+                  else if (tx === 3) s += 2;
+                }
+                return s;
+              }
+
+              parseVertex(data, dv, pos, vat, stride) {
+                const A = this.vatA[vat] || 0;
+                let o = pos;
+                let x = 0, y = 0, z = 0, r = 0.85, g = 0.85, b = 0.9, a = 1;
+                const posM = this.vcdPos();
+                if (posM === 1) {
+                  const posCnt = ((A & 1) !== 0) ? 3 : 2;
+                  const posFmt = (A >>> 1) & 7;
+                  const readC = () => {
+                    if (posFmt === 4) { const v = dv.getFloat32(o, false); o += 4; return v; }
+                    if (posFmt === 3) { const v = dv.getInt16(o, false); o += 2; return v; }
+                    if (posFmt === 2) { const v = dv.getUint16(o, false); o += 2; return v; }
+                    if (posFmt === 1) { const v = (data[o] << 24) >> 24; o += 1; return v; }
+                    const v = data[o]; o += 1; return v;
+                  };
+                  x = readC(); y = readC(); if (posCnt === 3) z = readC();
+                  // shift scale from VAT (PosShift bits)
+                  const shift = (A >>> 4) & 0x1F; // approximate
+                  if (posFmt !== 4 && shift > 0 && shift < 16) {
+                    const sc = 1 / (1 << shift);
+                    x *= sc; y *= sc; z *= sc;
+                  }
+                } else if (posM === 2) { o += 1; }
+                else if (posM === 3) { o += 2; }
+                const nrm = this.vcdNrm();
+                if (nrm === 1) {
+                  const nrmFmt = (A >>> 10) & 7;
+                  const skip = nrmFmt === 4 ? 12 : (nrmFmt <= 1 ? 3 : 6);
+                  o += skip;
+                } else if (nrm === 2) o += 1;
+                else if (nrm === 3) o += 2;
+                if (this.vcdCol0() === 1 && o + 4 <= pos + stride) {
+                  r = data[o] / 255; g = data[o + 1] / 255; b = data[o + 2] / 255; a = data[o + 3] / 255;
+                  o += 4;
+                } else if (this.vcdCol0() === 2) o += 1;
+                else if (this.vcdCol0() === 3) o += 2;
+                // rest ignored
+                return [x, y, z, r, g, b, a];
+              }
+
+              expandPrimitives(prim) {
+                const v = this.vertices;
+                const n = (v.length / 7) | 0;
+                if (n < 3 || n > 2000) { if (n > 2000) this.vertices.length = 2000 * 7; return; }
+                // prim: 0 quads, 2 strip, 3 fan, 4 triangles (common)
+                if (prim === 4 || prim === 0x4) return; // already tris
+                if (prim === 2 || prim === 0x2) {
+                  // tri strip -> triangles
+                  const out = [];
+                  for (let i = 0; i + 2 < n; i++) {
+                    const a = i, b = i + 1, c = i + 2;
+                    const order = (i & 1) ? [a, c, b] : [a, b, c];
+                    for (const idx of order) {
+                      const o = idx * 7;
+                      out.push(v[o], v[o+1], v[o+2], v[o+3], v[o+4], v[o+5], v[o+6]);
+                    }
+                  }
+                  this.vertices = out;
+                } else if (prim === 3 || prim === 0x3) {
+                  const out = [];
+                  for (let i = 1; i + 1 < n; i++) {
+                    for (const idx of [0, i, i + 1]) {
+                      const o = idx * 7;
+                      out.push(v[o], v[o+1], v[o+2], v[o+3], v[o+4], v[o+5], v[o+6]);
+                    }
+                  }
+                  this.vertices = out;
+                }
+              }
+
+              /** Very simple software triangle fill into EFB. */
+              rasterizeVerticesToEfb() {
+                const v = this.vertices, e = this.efb, W = this.efbW, H = 480;
+                const n = (v.length / 7) | 0;
+                if (n < 3) { this.vertices.length = 0; return; }
+                let drawn = 0;
+                const toScreen = (x, y) => {
+                  let sx = x, sy = y;
+                  if (x >= -2 && x <= 2 && y >= -2 && y <= 2) {
+                    sx = (x * 0.5 + 0.5) * 640;
+                    sy = (1 - (y * 0.5 + 0.5)) * 480;
+                  } else if (x >= 0 && x <= 640 && y >= 0 && y <= 528) {
+                    sx = x; sy = y;
+                  } else {
+                    // large model-space: naive orthographic squash
+                    sx = ((x % 640) + 640) % 640;
+                    sy = ((y % 480) + 480) % 480;
+                  }
+                  return [sx, sy];
+                };
+                for (let t = 0; t + 2 < n; t += 3) {
+                  const i0 = t * 7, i1 = (t + 1) * 7, i2 = (t + 2) * 7;
+                  const [x0, y0] = toScreen(v[i0], v[i0 + 1]);
+                  const [x1, y1] = toScreen(v[i1], v[i1 + 1]);
+                  const [x2, y2] = toScreen(v[i2], v[i2 + 1]);
+                  const r = Math.max(0, Math.min(255, (v[i0 + 3] * 255) | 0));
+                  const g = Math.max(0, Math.min(255, (v[i0 + 4] * 255) | 0));
+                  const b = Math.max(0, Math.min(255, (v[i0 + 5] * 255) | 0));
+                  const minX = Math.max(0, Math.min(x0, x1, x2) | 0);
+                  const maxX = Math.min(W - 1, Math.max(x0, x1, x2) | 0);
+                  const minY = Math.max(0, Math.min(y0, y1, y2) | 0);
+                  const maxY = Math.min(H - 1, Math.max(y0, y1, y2) | 0);
+                  if (maxX - minX > 400 || maxY - minY > 400) continue; // skip degenerate huge tris
+                  const area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+                  if (Math.abs(area) < 0.5) continue;
+                  for (let y = minY; y <= maxY; y++) {
+                    for (let x = minX; x <= maxX; x++) {
+                      const w0 = (x1 - x0) * (y - y0) - (x - x0) * (y1 - y0);
+                      const w1 = (x2 - x1) * (y - y1) - (x - x1) * (y2 - y1);
+                      const w2 = (x0 - x2) * (y - y2) - (x - x2) * (y0 - y2);
+                      if ((w0 >= 0 && w1 >= 0 && w2 >= 0) || (w0 <= 0 && w1 <= 0 && w2 <= 0)) {
+                        const p = (y * W + x) * 4;
+                        e[p] = r; e[p + 1] = g; e[p + 2] = b; e[p + 3] = 255;
+                      }
+                    }
+                  }
+                  drawn++;
+                  if (drawn > 400) break; // budget
+                }
+                this.vertices.length = 0;
+                this.efbDirty = true;
+              }
+
+              renderFrame(isRunning) {
+                const gl = this.gl; if (!gl) return false;
+                this.processWgpFifo();
+                gl.viewport(0, 0, 640, 480);
+                let xfb = this.getActiveXfbPhys();
+                // Keep XFB in sync with EFB every frame while VI is active
+                if (xfb > 0 && this.bus.mem8) {
+                  if (!this._xfbSeeded || this.efbDirty) {
+                    this.copyEfbToXfb(xfb);
+                    this.efbDirty = false;
+                  }
+                  this.modeLabel = "VI XFB @" + hex32(xfb) + " GX:" + this.gxDrawCount;
+                  gl.useProgram(this.xfbProg);
+                  gl.activeTexture(gl.TEXTURE0);
+                  gl.bindTexture(gl.TEXTURE_2D, this.xfbTex);
+                  const need = 640 * 480 * 2;
+                  if (xfb + need <= MEM1_SIZE) {
+                    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 320, 480, gl.RGBA, gl.UNSIGNED_BYTE,
+                      this.bus.mem8.subarray(xfb, xfb + need));
+                  }
+                  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+                  return true;
+                }
+                gl.clearColor(this.clearColor[0], this.clearColor[1], this.clearColor[2], 1.0);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+                if (this.vertices.length >= 21) {
+                  this.modeLabel = "GX WGP (" + ((this.vertices.length / 7) | 0) + " vértices)";
+                  gl.useProgram(this.gxProg);
+                  gl.bindVertexArray(this.gxVao);
+                  gl.bindBuffer(gl.ARRAY_BUFFER, this.gxVbo);
+                  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(this.vertices), gl.DYNAMIC_DRAW);
+                  gl.drawArrays(gl.TRIANGLES, 0, (this.vertices.length / 7) | 0);
+                  this.vertices.length = 0;
+                  return true;
+                }
+                this.modeLabel = isRunning ? "WebGL2 640×480 (Booting...)" : "WebGL2 640×480 (Listo)";
+                return false;
+              }
+            }
+
+            const CRC_TABLE = (() => {
+              const t = new Uint32Array(256);
+              for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1); t[n] = c >>> 0; }
+              return t;
+            })();
+            function calcCrc32(bytes) { let c = 0xFFFFFFFF; for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+            function createZipBlob(files) {
+              const enc = new TextEncoder(), parts = [], central = []; let offset = 0;
+              for (const f of files) {
+                const nb = enc.encode(f.name), data = typeof f.content === "string" ? enc.encode(f.content) : f.content;
+                const crc = calcCrc32(data), sz = data.length;
+                const lfh = new ArrayBuffer(30 + nb.length), lv = new DataView(lfh);
+                lv.setUint32(0, 0x04034B50, true); lv.setUint16(4, 20, true); lv.setUint16(6, 0x0800, true);
+                lv.setUint16(12, 0x5421, true); lv.setUint32(14, crc, true); lv.setUint32(18, sz, true);
+                lv.setUint32(22, sz, true); lv.setUint16(26, nb.length, true); new Uint8Array(lfh, 30).set(nb);
+                const cdh = new ArrayBuffer(46 + nb.length), cv = new DataView(cdh);
+                cv.setUint32(0, 0x02014B50, true); cv.setUint16(4, 20, true); cv.setUint16(6, 20, true);
+                cv.setUint16(8, 0x0800, true); cv.setUint16(14, 0x5421, true); cv.setUint32(16, crc, true);
+                cv.setUint32(20, sz, true); cv.setUint32(24, sz, true); cv.setUint16(28, nb.length, true);
+                cv.setUint32(42, offset, true); new Uint8Array(cdh, 46).set(nb);
+                parts.push(new Uint8Array(lfh), data); central.push(new Uint8Array(cdh)); offset += 30 + nb.length + sz;
+              }
+              const cdSize = central.reduce((s, a) => s + a.length, 0), eocd = new ArrayBuffer(22), ev = new DataView(eocd);
+              ev.setUint32(0, 0x06054B50, true); ev.setUint16(8, files.length, true); ev.setUint16(10, files.length, true);
+              ev.setUint32(12, cdSize, true); ev.setUint32(16, offset, true);
+              return new Blob([...parts, ...central, new Uint8Array(eocd)], { type: "application/zip" });
+            }
+
+            const CPP_ZIP_SOURCES = [
+              { name: "build_wasm.sh", content: "#!/usr/bin/env bash\nemcc -O3 -msimd128 -std=c++17 gc_bus.cpp gekko_cpu.cpp flipper_gx.cpp -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=46137344 -sMAXIMUM_MEMORY=67108864 -o cubewasm_core.js\n" },
+              { name: "gc_bus.hpp", content: "#pragma once\n#include <array>\n#include <cstdint>\n#include <cstring>\nnamespace gc {\nconstexpr uint32_t MEM1_SIZE=24*1024*1024, ARAM_SIZE=16*1024*1024, LC_SIZE=16*1024, GX_WGP_SIZE=512*1024;\ninline uint16_t bswap16(uint16_t v){return __builtin_bswap16(v);}\ninline uint32_t bswap32(uint32_t v){return __builtin_bswap32(v);}\nstruct HardwareRegs{std::array<uint16_t,64> cp{},pe{},dsp{};std::array<uint16_t,128> vi{};std::array<uint16_t,32> mi{};uint32_t pi_intsr=0,pi_intmr=0,di_sr=0,di_mar=0,di_length=0,di_cr=0;};\nclass MemoryBus{public:MemoryBus();void reset();uint8_t read8(uint32_t a);uint16_t read16(uint32_t a);uint32_t read32(uint32_t a);void write8(uint32_t a,uint8_t v);void write16(uint32_t a,uint16_t v);void write32(uint32_t a,uint32_t v);uint8_t* mem1_ptr(){return mem1_.data();}uint8_t* gx_wgp_ptr(){return gx_wgp_.data();}uint32_t gx_wgp_count()const{return gx_wgp_pos_;}void gx_wgp_reset(){gx_wgp_pos_=0;}const HardwareRegs& regs()const{return regs_;}private:std::array<uint8_t,MEM1_SIZE> mem1_{};std::array<uint8_t,ARAM_SIZE> aram_{};std::array<uint8_t,LC_SIZE> lc_{};std::array<uint8_t,GX_WGP_SIZE> gx_wgp_{};uint32_t gx_wgp_pos_=0;HardwareRegs regs_{};};\n}\n" },
+              { name: "gc_bus.cpp", content: "#include \"gc_bus.hpp\"\nnamespace gc {\nMemoryBus::MemoryBus(){reset();}\nvoid MemoryBus::reset(){mem1_.fill(0);aram_.fill(0);lc_.fill(0);gx_wgp_.fill(0);gx_wgp_pos_=0;regs_=HardwareRegs{};}\nuint8_t MemoryBus::read8(uint32_t a){uint32_t p=a&0x1FFFFFFFu;return p<MEM1_SIZE?mem1_[p]:0;}\nuint16_t MemoryBus::read16(uint32_t a){uint32_t p=a&0x1FFFFFFFu;if(p+1<MEM1_SIZE){uint16_t r;std::memcpy(&r,&mem1_[p],2);return bswap16(r);}return 0;}\nuint32_t MemoryBus::read32(uint32_t a){uint32_t p=a&0x1FFFFFFFu;if(p+3<MEM1_SIZE){uint32_t r;std::memcpy(&r,&mem1_[p],4);return bswap32(r);}return 0;}\nvoid MemoryBus::write8(uint32_t a,uint8_t v){uint32_t p=a&0x1FFFFFFFu;if(p<MEM1_SIZE)mem1_[p]=v;}\nvoid MemoryBus::write16(uint32_t a,uint16_t v){uint32_t p=a&0x1FFFFFFFu;if(p+1<MEM1_SIZE){uint16_t b=bswap16(v);std::memcpy(&mem1_[p],&b,2);}}\nvoid MemoryBus::write32(uint32_t a,uint32_t v){uint32_t p=a&0x1FFFFFFFu;if(p+3<MEM1_SIZE){uint32_t b=bswap32(v);std::memcpy(&mem1_[p],&b,4);}else if(p==0x0C008000u&&gx_wgp_pos_+4<=GX_WGP_SIZE){uint32_t b=bswap32(v);std::memcpy(&gx_wgp_[gx_wgp_pos_],&b,4);gx_wgp_pos_+=4;}}\n}\n" },
+              { name: "gekko_cpu.hpp", content: "#pragma once\n#include \"gc_bus.hpp\"\n#include <array>\n#include <unordered_map>\n#include <vector>\nnamespace gc {\nstruct DecodedInsn{uint32_t pc=0,raw=0;uint8_t op=0,rd=0,ra=0,rb=0;uint16_t xo=0;int32_t simm=0;bool rc=false,lk=false,aa=false;};\nstruct BasicBlock{uint32_t start_pc=0;std::vector<DecodedInsn> insns;};\nclass GekkoCPU{public:explicit GekkoCPU(MemoryBus& bus);void reset(uint32_t ep);uint32_t step_block();std::array<uint32_t,32> gpr{};std::array<double,32> fpr{};uint32_t pc=0,npc=0,lr=0,ctr=0,cr=0,xer=0,msr=0x2030u;uint64_t tb=0,total_insns=0;bool halted=false;private:MemoryBus& bus_;std::unordered_map<uint32_t,BasicBlock> cache_;};\n}\n" },
+              { name: "gekko_cpu.cpp", content: "#include \"gekko_cpu.hpp\"\nnamespace gc {\nGekkoCPU::GekkoCPU(MemoryBus& bus):bus_(bus){reset(0x80000000u);}\nvoid GekkoCPU::reset(uint32_t ep){gpr.fill(0);fpr.fill(0);gpr[1]=0x817FE000u;pc=ep;npc=ep+4;lr=ctr=cr=xer=0;msr=0x2030u;tb=total_insns=0;halted=false;cache_.clear();}\nuint32_t GekkoCPU::step_block(){total_insns++;return pc;}\n}\n" },
+              { name: "flipper_gx.hpp", content: "#pragma once\n#include \"gc_bus.hpp\"\n#include <array>\n#include <vector>\nnamespace gc {\nstruct GxVertex{float x=0,y=0,z=0,r=1,g=1,b=1,a=1;};\nclass FlipperGX{public:explicit FlipperGX(MemoryBus& bus);void reset();void process_wgp_fifo();uint32_t get_active_xfb_phys()const;private:MemoryBus& bus_;std::array<uint32_t,8> vcd_lo_{};std::vector<GxVertex> vertices_;};\n}\n" },
+              { name: "flipper_gx.cpp", content: "#include \"flipper_gx.hpp\"\nnamespace gc {\nFlipperGX::FlipperGX(MemoryBus& bus):bus_(bus){reset();}\nvoid FlipperGX::reset(){vcd_lo_.fill(0);vertices_.clear();}\nuint32_t FlipperGX::get_active_xfb_phys()const{uint32_t hi=bus_.regs().vi[0x1C>>1],lo=bus_.regs().vi[0x1E>>1];uint32_t a=((hi&0x0FFFu)<<16)|lo;if(hi&0x1000u)a<<=5;a&=0x01FFFFFFu;return(a>0&&a+640*480*2<=MEM1_SIZE)?a:0;}\nvoid FlipperGX::process_wgp_fifo(){bus_.gx_wgp_reset();}\n}\n" }
+            ];
+
+            class DiscStreamReader {
+              constructor(file) { this.file = file; this.size = file.size; this.totalBytesRead = 0; }
+              async readView(off, len) { const buf = await this.file.slice(off, off + len).arrayBuffer(); this.totalBytesRead += buf.byteLength; return new DataView(buf); }
+              async readBytes(off, len) { const v = await this.readView(off, len); return new Uint8Array(v.buffer, v.byteOffset, v.byteLength); }
+            }
+
+            function hex32(val) { return "0x" + (val >>> 0).toString(16).toUpperCase().padStart(8, "0"); }
+            function formatBytes(b) { if (!b) return "0 B"; const u = ["B", "KB", "MB", "GB"], i = Math.min(3, Math.floor(Math.log(b) / Math.log(1024))); return (b / Math.pow(1024, i)).toFixed(i === 0 ? 0 : 2) + " " + u[i]; }
+            function decodeCString(u8, off, maxLen, enc = "windows-1252") {
+              let end = off; const lim = Math.min(u8.length, off + maxLen);
+              while (end < lim && u8[end] !== 0) end++;
+              try { return new TextDecoder(enc, { fatal: false }).decode(u8.subarray(off, end)).trim(); }
+              catch { return new TextDecoder("utf-8", { fatal: false }).decode(u8.subarray(off, end)).trim(); }
+            }
+            function escapeHtml(s) { return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+
+            function parseBootHeader(view) {
+              const b = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+              const rKey = String.fromCharCode(b[3]), rInfo = REGION_CODES[rKey] || { name: rKey, encoding: "windows-1252", tvMode: 0 };
+              return {
+                gameId: String.fromCharCode(b[0],b[1],b[2],b[3]), makerCode: String.fromCharCode(b[4],b[5]),
+                regionInfo: rInfo, magicWord: view.getUint32(0x1C, false) >>> 0,
+                internalTitle: decodeCString(b, 0x20, 0x3E0, rInfo.encoding),
+                dolOffset: view.getUint32(0x420, false) >>> 0, fstOffset: view.getUint32(0x424, false) >>> 0,
+                fstSize: view.getUint32(0x428, false) >>> 0, fstMaxSize: view.getUint32(0x42C, false) >>> 0
+              };
+            }
+
+            function parseDolHeader(view, dolOff) {
+              const sections = []; let totalPayloadSize = 0;
+              for (let i = 0; i < 7; i++) {
+                const fo = view.getUint32(i*4, false) >>> 0, ra = view.getUint32(0x48+i*4, false) >>> 0, sz = view.getUint32(0x90+i*4, false) >>> 0;
+                if (sz && fo) { sections.push({ name: ".text" + i, discOffset: dolOff + fo, ramAddr: ra, size: sz, loaded: false }); totalPayloadSize += sz; }
+              }
+              for (let i = 0; i < 11; i++) {
+                const fo = view.getUint32(0x1C+i*4, false) >>> 0, ra = view.getUint32(0x64+i*4, false) >>> 0, sz = view.getUint32(0xAC+i*4, false) >>> 0;
+                if (sz && fo) { sections.push({ name: ".data" + i, discOffset: dolOff + fo, ramAddr: ra, size: sz, loaded: false }); totalPayloadSize += sz; }
+              }
+              return { sections, bssAddr: view.getUint32(0xD8, false) >>> 0, bssSize: view.getUint32(0xDC, false) >>> 0, entryPoint: view.getUint32(0xE0, false) >>> 0, totalPayloadSize };
+            }
+
+            function parseFst(view, enc) {
+              const b = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+              const totalEntries = view.getUint32(8, false) >>> 0, strOff = totalEntries * 12;
+              const entries = [], stack = [{ name: "", endIdx: totalEntries }];
+              for (let i = 1; i < totalEntries; i++) {
+                while (stack.length > 1 && i >= stack[stack.length - 1].endIdx) stack.pop();
+                const base = i * 12, flags = view.getUint8(base);
+                const nameOff = (view.getUint8(base+1) << 16) | (view.getUint8(base+2) << 8) | view.getUint8(base+3);
+                const p1 = view.getUint32(base+4, false) >>> 0, p2 = view.getUint32(base+8, false) >>> 0;
+                const name = decodeCString(b, strOff + nameOff, 512, enc);
+                const parent = stack.map(d => d.name).filter(Boolean).join("/");
+                const fullPath = parent ? "/" + parent + "/" + name : "/" + name;
+                if (flags === 1) { entries.push({ index: i, isDir: true, fullPath: fullPath + "/", offset: p1, size: p2 }); stack.push({ name, endIdx: p2 }); }
+                else entries.push({ index: i, isDir: false, fullPath, offset: p1, size: p2 });
+              }
+              return { totalEntries, entries };
+            }
+
+            function decodeOpeningBanner(view, canvas, enc) {
+              const b = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+              const magic = String.fromCharCode(b[0], b[1], b[2], b[3]);
+              if (magic !== "BNR1" && magic !== "BNR2") return null;
+              const ctx = canvas.getContext("2d"), img = ctx.createImageData(96, 32), rgba = img.data;
+              let src = 0x20;
+              for (let ty = 0; ty < 32; ty += 4) for (let tx = 0; tx < 96; tx += 4)
+                for (let py = 0; py < 4; py++) for (let px = 0; px < 4; px++) {
+                  const p = view.getUint16(src, false); src += 2;
+                  let r, g, bl, a;
+                  if (p & 0x8000) { r=((p>>10)&0x1F)*255/31; g=((p>>5)&0x1F)*255/31; bl=(p&0x1F)*255/31; a=255; }
+                  else { a=((p>>12)&7)*255/7; r=((p>>8)&15)*17; g=((p>>4)&15)*17; bl=(p&15)*17; }
+                  const idx = ((ty+py)*96+(tx+px))*4; rgba[idx]=r|0; rgba[idx+1]=g|0; rgba[idx+2]=bl|0; rgba[idx+3]=a|0;
+                }
+              ctx.putImageData(img, 0, 0);
+              return { title: decodeCString(b, 0x1860, 0x40, enc) || decodeCString(b, 0x1820, 0x20, enc), maker: decodeCString(b, 0x18A0, 0x40, enc) || decodeCString(b, 0x1840, 0x20, enc) };
+            }
+
+            function evaluateCompatibility(boot, dol, fileSize, hasGl2) {
+              const dolInBounds = boot.dolOffset > 0 && boot.dolOffset + DOL_HEADER_SIZE <= fileSize;
+              const entryValid = dol.entryPoint >= MEM1_BASE && dol.entryPoint < MEM1_END;
+              const memFits = dol.sections.every(s => s.ramAddr >= MEM1_BASE && (s.ramAddr + s.size) <= MEM1_END);
+              const checks = [
+                { label: "Firma GameCube 0xC2339F3D", ok: boot.magicWord === GC_MAGIC_WORD },
+                { label: "Ejecutable .DOL válido", ok: dolInBounds && dol.sections.length > 0 },
+                { label: "Cabe en MEM1 (24 MB)", ok: memFits && entryValid },
+                { label: "WebGL2 + WebAssembly", ok: hasGl2 && typeof WebAssembly === "object" }
+              ];
+              return { compatible: checks.every(c => c.ok), checks };
+            }
+
+            const $ = id => document.getElementById(id);
+            const bus = new GcBusBridge();
+            const cpu = new GekkoCPU(bus);
+            const gfx = new FlipperWebGL2($("glCanvas"), bus);
+            $("hwSubtitle").textContent = "GPU: " + gfx.gpuName + " • RAM Host: ~" + HOST_RAM_GB + " GB (" + HOST_CORES + " hilos)";
+
+            async function runCoreSelfTest() {
+              const pill = $("pillSelfTest");
+              try {
+                const testBus = new GcBusBridge();
+                await testBus.init(null);
+                testBus.write32(0x80001000, 0xDEADBEEF);
+                if (testBus.read32(0x80001000) !== 0xDEADBEEF) throw new Error("BE MEM1");
+                testBus.write16(0xCC004010, 0x1234);
+                if (testBus.read16(0xCC004010) !== 0x1234 || (testBus.read32(0xCC004010) >>> 16) !== 0x1234) throw new Error("MI MMIO");
+                if (testBus.read16(0xCC009998) !== 0) throw new Error("MMIO unmapped");
+                testBus.write16(0xCC00500A, 0x0004);
+                testBus.write16(0xCC00500A, 0x0000);
+                if (testBus.read16(0xCC005004) !== 0x8071 || testBus.read16(0xCC005006) !== 0xFEED) throw new Error("DSP HALT");
+                testBus.write16(0xCC005016, 0x0000);
+                if ((testBus.read16(0xCC005016) & 1) !== 1) throw new Error("AR_MODE bit0");
+                const testCpu = new GekkoCPU(testBus);
+                testCpu.reset(0x80002000);
+                testBus.write32(0x80002000, 0x3860002A);
+                testBus.write32(0x80002004, 0x5464043E);
+                testCpu.stepInstruction(); testCpu.stepInstruction();
+                if (testCpu.gpr[4] !== 42) throw new Error("CPU PowerPC");
+                testCpu.fpr[1] = 123.75;
+                testCpu.execDecoded(testCpu.decode(0x80002008, 0xFC40081E));
+                testCpu.execDecoded(testCpu.decode(0x8000200C, 0xD8410000));
+                if (testBus.read32(testCpu.gpr[1] + 4) !== 123) throw new Error("FPU fctiwz");
+                if (gfx.gl && !gfx.shadersOk) throw new Error("WebGL2 Shaders");
+                const zip = createZipBlob([{ name: "test.txt", content: "ok" }]);
+                if (!(zip instanceof Blob) || zip.size < 50) throw new Error("ZIP");
+                pill.textContent = "Auto-Test: OK";
+                pill.className = "pill ok";
+              } catch (e) {
+                pill.textContent = "Auto-Test: " + e.message;
+                pill.className = "pill err";
+              }
+            }
+            runCoreSelfTest();
+
+            const state = {
+              reader: null, boot: null, dol: null, fst: null, filteredFst: [], fstPage: 1,
+              running: false, rafId: 0, lastStatTime: 0, lastInsns: 0, lastFrameTime: 0,
+              emaFrameMs: 16.6, skipCounter: 0, framesDrawn: 0
+            };
+
+            const dom = {
+              btnSelect: $("btnSelect"), fileInput: $("fileInput"),
+              statusBanner: $("statusBanner"), mainArea: $("mainArea"),
+              bnrCanvas: $("bnrCanvas"), heroTitle: $("heroTitle"), heroSub: $("heroSub"),
+              pillCompat: $("pillCompat"), compatChecklist: $("compatChecklist"),
+              btnPlay: $("btnPlay"), btnPause: $("btnPause"), btnStop: $("btnStop"), btnReset: $("btnReset"),
+              pillVideoMode: $("pillVideoMode"), pillFps: $("pillFps"), selPerfMode: $("selPerfMode"),
+              selFrameSkip: $("selFrameSkip"), btnFullscreen: $("btnFullscreen"), screenStage: $("screenStage"),
+              bootScreen: $("bootScreen"), bootSpinner: $("bootSpinner"), bootStageTxt: $("bootStageTxt"),
+              bootProgressBar: $("bootProgressBar"), bootSubTxt: $("bootSubTxt"), hudOverlay: $("hudOverlay"),
+              mGpuName: $("mGpuName"), mSaveState: $("mSaveState"), mRamUsed: $("mRamUsed"), mCacheRate: $("mCacheRate"),
+              btnDownloadZip: $("btnDownloadZip"), btnExportSave: $("btnExportSave"), btnImportSave: $("btnImportSave"), saveImportInput: $("saveImportInput"),
+              bootMetaGrid: $("bootMetaGrid"), dolSummaryGrid: $("dolSummaryGrid"),
+              cpuDisasm: $("cpuDisasm"), cpuSpecialRegs: $("cpuSpecialRegs"), cpuGprGrid: $("cpuGprGrid"),
+              btnCpuStep: $("btnCpuStep"), btnCpuBlock: $("btnCpuBlock"),
+              busAddrInput: $("busAddrInput"), btnBusRead: $("btnBusRead"), busHexDump: $("busHexDump"),
+              lblFstTotal: $("lblFstTotal"), fstSearch: $("fstSearch"), btnPrevPage: $("btnPrevPage"),
+              btnNextPage: $("btnNextPage"), lblPageInfo: $("lblPageInfo"), fstTableBody: $("fstTableBody"),
+              dolSectionsBody: $("dolSectionsBody")
+            };
+            dom.mGpuName.textContent = gfx.gpuName;
+
+            function updateTelemetry() {
+              if (!state.reader) return;
+              const wasmMb = bus.memory ? bus.memory.buffer.byteLength / 1048576 : 0;
+              const cacheMb = (BLOCK_CACHE_MASK + 1) * 8 / 1048576;
+              dom.mRamUsed.textContent = "~" + (1.5 + wasmMb + cacheMb).toFixed(1) + " MB / 150 MB";
+              const totLk = cpu.cacheHits + cpu.cacheMisses;
+              dom.mCacheRate.textContent = totLk ? ((cpu.cacheHits / totLk) * 100).toFixed(1) + "%" : "0%";
+            }
+
+            function updateBootProgressUI(mipsStr) {
+              const act = bus.bootActivity;
+              let pct = 20, stage = "1/5 — Ejecutando __start & __init_hardware...";
+              if (act.vectorsSet) { pct = 42; stage = "2/5 — OSInit & Vectores de Interrupción listos"; }
+              if (act.dspReady || act.aramReady) { pct = 64; stage = "3/5 — DSP & ARAM (16 MB) inicializados"; }
+              if (act.dvdUsed) {
+                const done = act.dvdCompletions | 0;
+                pct = 82;
+                stage = "4/5 — DVD (DI x" + bus.dvdReads + ", ok x" + done + " | IRQs: " + cpu.irqCount + ")";
+              }
+              if (act.viSet) { pct = 94; stage = "5/5 — Video Interface (VI) configurado, esperando XFB..."; }
+              if (gfx && gfx.getActiveXfbPhys && gfx.getActiveXfbPhys() > 0) {
+                pct = 98; stage = "XFB activo — renderizando...";
+              }
+              dom.bootProgressBar.style.width = pct + "%";
+              dom.bootStageTxt.textContent = stage;
+              dom.bootSubTxt.textContent = "PC=" + hex32(cpu.pc) + " • " + (cpu.totalInsns / 1e6).toFixed(2) + "M insns • " + mipsStr + " MIPS";
+            }
+
+            async function loadIsoAutonomous(file) {
+              pauseEmulator();
+              dom.statusBanner.className = "status-banner";
+              dom.btnPlay.disabled = true; dom.btnReset.disabled = true;
+              state.reader = new DiscStreamReader(file);
+
+              try {
+                if (file.size < APPLOADER_OFFSET + 0x20) throw new Error("Archivo demasiado pequeño para ser ISO de GameCube.");
+                const bootBytes = await state.reader.readBytes(0, BOOT_HEADER_SIZE);
+                const head4 = String.fromCharCode(bootBytes[0], bootBytes[1], bootBytes[2], bootBytes[3]);
+                if (["RVZ\x01", "CISO", "WIA\x01", "GCZ\x01"].includes(head4)) {
+                  throw new Error("Formato comprimido (" + head4 + ") no compatible. Usa .ISO / .GCM sin comprimir.");
+                }
+                const boot = parseBootHeader(new DataView(bootBytes.buffer));
+                if (boot.magicWord !== GC_MAGIC_WORD) {
+                  throw new Error(boot.magicWord === WII_MAGIC_WORD ? "Es un disco de Wii (no GameCube)." : "Firma inválida: " + hex32(boot.magicWord));
+                }
+                state.boot = boot;
+                await mcStore.loadForGame(boot.gameId);
+                if (saveDirHandle) await loadMcFromFolder(boot.gameId);
+                dom.mSaveState.textContent = "IndexedDB (" + boot.gameId + ")";
+
+                const bi2View = await state.reader.readView(BI2_OFFSET, 0x20);
+                const bi2 = { simMemSize: bi2View.getUint32(4, false) >>> 0 };
+                const dol = parseDolHeader(await state.reader.readView(boot.dolOffset, DOL_HEADER_SIZE), boot.dolOffset);
+                state.dol = dol;
+
+                const fstBytes = await state.reader.readBytes(boot.fstOffset, boot.fstSize);
+                state.fstBytes = fstBytes;
+                state.fst = parseFst(new DataView(fstBytes.buffer), boot.regionInfo.encoding);
+                state.filteredFst = state.fst.entries; state.fstPage = 1;
+
+                const ctx = dom.bnrCanvas.getContext("2d"); ctx.clearRect(0, 0, 96, 32);
+                const bnrEntry = state.fst.entries.find(e => !e.isDir && e.fullPath.toLowerCase() === "/opening.bnr");
+                let bnrInfo = null;
+                if (bnrEntry && bnrEntry.size >= 0x1960) {
+                  bnrInfo = decodeOpeningBanner(await state.reader.readView(bnrEntry.offset, Math.min(bnrEntry.size, 0x2000)), dom.bnrCanvas, boot.regionInfo.encoding);
+                }
+
+                const compat = evaluateCompatibility(boot, dol, file.size, !!gfx.gl);
+                dom.heroTitle.textContent = (bnrInfo && bnrInfo.title) || boot.internalTitle || boot.gameId;
+                dom.heroSub.textContent = boot.gameId + " • " + boot.regionInfo.name + " • " + (MAKER_CODES[boot.makerCode] || ("Maker " + boot.makerCode)) + " • " + formatBytes(file.size);
+                dom.pillCompat.textContent = compat.compatible ? "COMPATIBLE — Listo para jugar" : "NO COMPATIBLE";
+                dom.pillCompat.className = "pill " + (compat.compatible ? "ok" : "err");
+                dom.compatChecklist.innerHTML = compat.checks.map(c => "<span class=\"" + (c.ok ? "chk-ok" : "chk-err") + "\">" + (c.ok ? "✓ " : "✗ ") + c.label + "</span>").join("");
+
+                if (compat.compatible) {
+                  await bus.init(state.reader);
+                  const bi2Full = await state.reader.readBytes(BI2_OFFSET, BI2_FULL_SIZE);
+                  state.boot = boot; state.bi2 = bi2;
+                  bus.initOsLowMem(bootBytes, bi2Full, fstBytes, boot, bi2);
+                  if (dol.bssSize > 0 && dol.bssAddr >= MEM1_BASE && dol.bssAddr + dol.bssSize <= MEM1_END) {
+                    bus.mem8.fill(0, dol.bssAddr - MEM1_BASE, dol.bssAddr - MEM1_BASE + dol.bssSize);
+                  }
+                  for (const sec of dol.sections) {
+                    let rem = sec.size, src = sec.discOffset, dst = sec.ramAddr - MEM1_BASE;
+                    while (rem > 0) {
+                      const len = Math.min(STREAM_CHUNK_SIZE, rem);
+                      bus.mem8.set(await state.reader.readBytes(src, len), dst);
+                      src += len; dst += len; rem -= len;
+                    }
+                    sec.loaded = true;
+                  }
+                  cpu.reset(dol.entryPoint);
+                  if (gfx) { gfx._xfbSeeded = false; gfx.vertices.length = 0; gfx.clearColor = [0.04, 0.05, 0.09, 1.0]; if (gfx.clearEfb) gfx.clearEfb(); }
+                  dom.btnPlay.disabled = false; dom.btnReset.disabled = false;
+                  dom.busAddrInput.value = hex32(dol.entryPoint);
+                  gfx.renderFrame(false);
+                  dom.bootScreen.classList.remove("hidden"); dom.bootSpinner.classList.add("paused");
+                  dom.bootProgressBar.style.width = "18%";
+                  dom.bootStageTxt.textContent = "Listo para arrancar — Pulsa ▶ PLAY";
+                  dom.bootSubTxt.textContent = "Entry Point " + hex32(dol.entryPoint) + " cargado en WebAssembly.Memory";
+                }
+                renderDetailedTechUI(boot, bi2, dol);
+                dom.mainArea.classList.remove("hidden");
+                updateTelemetry();
+              } catch (err) {
+                dom.mainArea.classList.add("hidden");
+                dom.statusBanner.className = "status-banner err";
+                dom.statusBanner.innerHTML = "<strong>Imagen no compatible:</strong> " + escapeHtml(err.message);
+              }
+            }
+
+            function renderDetailedTechUI(boot, bi2, dol) {
+              dom.bootMetaGrid.innerHTML = [
+                ["Título Interno", boot.internalTitle], ["Game ID", boot.gameId],
+                ["Región", boot.regionInfo.name], ["Magic Word", hex32(boot.magicWord)],
+                ["Offset .DOL", hex32(boot.dolOffset)], ["FST Offset", hex32(boot.fstOffset) + " (" + formatBytes(boot.fstSize) + ")"]
+              ].map(([k, v]) => "<div class=\"k\">" + k + "</div><div class=\"v\">" + escapeHtml(v) + "</div>").join("");
+
+              dom.dolSummaryGrid.innerHTML = [
+                ["Entry Point", hex32(dol.entryPoint)], ["Tamaño .DOL", formatBytes(dol.totalPayloadSize)],
+                ["Secciones", dol.sections.length + " activas"], [".BSS", hex32(dol.bssAddr) + " (" + formatBytes(dol.bssSize) + ")"],
+                ["MEM1 + ARAM", "24 MB + 16 MB"]
+              ].map(([k, v]) => "<div class=\"k\">" + k + "</div><div class=\"v\">" + escapeHtml(v) + "</div>").join("");
+
+              dom.dolSectionsBody.innerHTML = dol.sections.map(s =>
+                "<tr><td>" + s.name + "</td><td>" + hex32(s.discOffset) + "</td><td>" + hex32(s.ramAddr) + "</td><td>" + formatBytes(s.size) + "</td><td style=\"color:var(--ok)\">" + (s.loaded ? "Cargado" : "Pendiente") + "</td></tr>"
+              ).join("");
+              renderCpuDetails(); renderBusHex(); renderFst();
+            }
+
+            function renderCpuDetails() {
+              const dis = [];
+              for (let i = 0; i < 6; i++) dis.push((i === 0 ? "> " : "  ") + cpu.disassembleOne((cpu.pc + i * 4) >>> 0));
+              dom.cpuDisasm.textContent = dis.join("\n");
+              const dc = bus.devCounts;
+              dom.cpuSpecialRegs.textContent = [
+                "PC : " + hex32(cpu.pc) + "   LR : " + hex32(cpu.lr),
+                "INTMR: " + hex32(bus.regs.pi_intmr) + " INTSR: " + hex32(bus.regs.pi_intsr),
+                "Insns: " + cpu.totalInsns.toLocaleString() + " | IRQs: " + cpu.irqCount,
+                "MMIO VI:" + dc.vi + " PE:" + dc.pe + " GX:" + dc.gx + " DSP:" + dc.dsp + " AI:" + dc.ai + " EXI:" + dc.exi + " SI:" + dc.si + " DI:" + dc.di,
+                "--- Último MMIO ---",
+                ...(bus.mmioTrace.length ? bus.mmioTrace : ["(sin eventos)"])
+              ].join("\n");
+              let gHtml = "";
+              for (let i = 0; i < 32; i++) gHtml += "<div class=\"gpr-cell\"><span class=\"gpr-name\">r" + i + "</span><span>" + hex32(cpu.gpr[i]) + "</span></div>";
+              dom.cpuGprGrid.innerHTML = gHtml;
+            }
+
+            function renderBusHex() {
+              if (!bus.wasm) return;
+              const addr = (parseInt(dom.busAddrInput.value, 16) >>> 0) & ~3, lines = [];
+              for (let r = 0; r < 48; r += 16) {
+                const w = []; for (let c = 0; c < 16; c += 4) w.push(bus.read32(addr + r + c).toString(16).toUpperCase().padStart(8, "0"));
+                lines.push(hex32(addr + r) + ": " + w.join(" "));
+              }
+              dom.busHexDump.textContent = lines.join("\n");
+            }
+
+            function renderFst() {
+              const tot = state.filteredFst.length, pages = Math.max(1, Math.ceil(tot / FST_PAGE_SIZE));
+              if (state.fstPage > pages) state.fstPage = pages;
+              const slice = state.filteredFst.slice((state.fstPage - 1) * FST_PAGE_SIZE, state.fstPage * FST_PAGE_SIZE);
+              dom.lblFstTotal.textContent = state.fst.totalEntries;
+              dom.lblPageInfo.textContent = state.fstPage + "/" + pages;
+              dom.btnPrevPage.disabled = state.fstPage <= 1; dom.btnNextPage.disabled = state.fstPage >= pages;
+              dom.fstTableBody.innerHTML = slice.map(e =>
+                "<tr><td>" + e.index + "</td><td>" + (e.isDir ? "DIR" : "FILE") + "</td><td>" + escapeHtml(e.fullPath) + "</td><td>" + (e.isDir ? "-" : hex32(e.offset)) + "</td><td>" + (e.isDir ? "-" : formatBytes(e.size)) + "</td></tr>"
+              ).join("");
+            }
+
+            function emuLoop(now) {
+              if (!state.running) return;
+              try {
+                const dtFrame = now - state.lastFrameTime;
+                state.lastFrameTime = now;
+                state.emaFrameMs = state.emaFrameMs * 0.85 + Math.min(Math.max(dtFrame, 1), 100) * 0.15;
+
+                // VI vblank status only (pollable). Do NOT raise PI VI IRQ every frame:
+                // the exception path at 0x80000500 was re-entering forever (0.04 MIPS).
+                // Status bit still set so games that poll VI work; full IRQ can return later.
+                state._viFrame = (state._viFrame | 0) + 1;
+                for (const off of [0x18, 0x1A, 0x1C, 0x1E]) {
+                  if ((bus.regs.vi[off] & 0x1000) !== 0) bus.regs.vi[off] |= 0x8000;
+                }
+                // Clear any pending VI PI bit so we don't stay stuck in the vector
+                if ((bus.regs.pi_intsr & (1 << 8)) !== 0 && (cpu.pc >>> 0) === 0x80000500) {
+                  bus.regs.pi_intsr &= ~(1 << 8);
+                  for (const off of [0x18, 0x1A, 0x1C, 0x1E]) bus.regs.vi[off] &= ~0x8000;
+                }
+                bus.tickPeripherals();
+
+                const budgetMs = dom.selPerfMode.value === "turbo" ? 24 : Math.max(5, Math.min(13, state.emaFrameMs * 0.72));
+                cpu.runTimeBudget(budgetMs);
+
+                let hasVideoFrame = false;
+                const skipCfg = dom.selFrameSkip.value;
+                const maxSkip = skipCfg === "auto" ? (state.emaFrameMs > 24 ? 2 : 0) : parseInt(skipCfg, 10);
+                if (state.skipCounter >= maxSkip) {
+                  hasVideoFrame = gfx.renderFrame(true);
+                  state.skipCounter = 0; state.framesDrawn++;
+                } else {
+                  state.skipCounter++;
+                }
+
+                if (hasVideoFrame) {
+                  dom.bootScreen.classList.add("hidden");
+                  dom.hudOverlay.classList.remove("hidden");
+                } else {
+                  dom.bootScreen.classList.remove("hidden");
+                }
+
+                if (now - state.lastStatTime >= 250) {
+                  const dt = Math.max(0.001, (now - state.lastStatTime) / 1000);
+                  const mips = ((cpu.totalInsns - state.lastInsns) / 1e6 / dt).toFixed(2);
+                  const fps = Math.round(state.framesDrawn / dt);
+                  dom.pillFps.textContent = fps + " FPS • " + mips + " MIPS";
+                  dom.pillVideoMode.textContent = gfx.modeLabel;
+                  if (hasVideoFrame) dom.hudOverlay.textContent = "WebGL2 • " + fps + " FPS (" + mips + " MIPS)";
+                  else updateBootProgressUI(mips);
+                  // Spin DVD: enable EE + pulse DI IRQ only (no RAM flag poke — that jumps to NULL).
+                  if ((cpu.pc >>> 0) === 0x80340A70 || (cpu.pc >>> 0) === 0x80340A80) {
+                    state._spin80340 = (state._spin80340 | 0) + 1;
+                    cpu.msr = (cpu.msr | 0x8000) >>> 0;
+                    bus.regs.di_cr &= ~1;
+                    bus.regs.di_sr |= 0x4;
+                    bus.regs.pi_intsr |= 4;
+                  } else {
+                    state._spin80340 = 0;
+                  }
+                  state.lastStatTime = now; state.lastInsns = cpu.totalInsns; state.framesDrawn = 0;
+                  updateTelemetry();
+                  if (document.querySelector("details.tech-panel").open) renderCpuDetails();
+                }
+
+                if (cpu.halted) {
+                  dom.statusBanner.className = "status-banner warn";
+                  dom.statusBanner.innerHTML = "<strong>Ejecución detenida:</strong> " + escapeHtml(cpu.haltReason);
+                  dom.bootStageTxt.textContent = "Detenido: " + cpu.haltReason;
+                  pauseEmulator();
+                  return;
+                }
+                state.rafId = requestAnimationFrame(emuLoop);
+              } catch (err) {
+                dom.statusBanner.className = "status-banner err";
+                dom.statusBanner.innerHTML = "<strong>Error en tiempo de ejecución (" + hex32(cpu.pc) + "):</strong> " + escapeHtml(err.message);
+                dom.bootStageTxt.textContent = "Error: " + err.message;
+                pauseEmulator();
+              }
+            }
+
+            function setTransportUi(mode) {
+              // mode: idle | playing | paused
+              const playing = mode === "playing", paused = mode === "paused";
+              dom.btnPlay.classList.toggle("hidden", playing);
+              dom.btnPause.classList.toggle("hidden", !playing);
+              if (dom.btnStop) dom.btnStop.classList.toggle("hidden", !(playing || paused));
+              dom.btnPlay.disabled = !state.dol;
+              dom.btnReset.disabled = !state.dol;
+            }
+
+            function playEmulator() {
+              if (state.running || !state.dol) return;
+              if (cpu.halted) {
+                // Soft resume from entry without full disc reload
+                cpu.halted = false; cpu.haltReason = "";
+                cpu.pc = state.dol.entryPoint >>> 0;
+                cpu.npc = (cpu.pc + 4) >>> 0;
+              }
+              dom.statusBanner.className = "status-banner";
+              dom.statusBanner.innerHTML = "";
+              cpu.unlockHleAudio();
+              state.running = true;
+              state.lastStatTime = state.lastFrameTime = performance.now();
+              state.lastInsns = cpu.totalInsns; state.framesDrawn = 0;
+              state._spin80340 = 0; state._spinFlagPoked = false;
+              if (dom.bootSpinner) dom.bootSpinner.classList.remove("paused");
+              setTransportUi("playing");
+              state.rafId = requestAnimationFrame(emuLoop);
+            }
+
+            function pauseEmulator() {
+              state.running = false;
+              if (state.rafId) { cancelAnimationFrame(state.rafId); state.rafId = 0; }
+              if (dom.bootSpinner) dom.bootSpinner.classList.add("paused");
+              setTransportUi(state.dol ? "paused" : "idle");
+              if (state.dol) { try { gfx.renderFrame(false); renderCpuDetails(); } catch (_) {} }
+            }
+
+            function stopEmulator() {
+              pauseEmulator();
+              if (!state.dol) return;
+              cpu.halted = false; cpu.haltReason = "";
+              cpu.pc = state.dol.entryPoint >>> 0;
+              cpu.npc = (cpu.pc + 4) >>> 0;
+              dom.statusBanner.className = "status-banner";
+              dom.statusBanner.innerHTML = "";
+              if (dom.bootScreen) {
+                dom.bootScreen.classList.remove("hidden");
+                dom.bootProgressBar.style.width = "10%";
+                dom.bootStageTxt.textContent = "Detenido — pulsa ▶ PLAY";
+              }
+              setTransportUi("idle");
+              try { gfx.renderFrame(false); renderCpuDetails(); } catch (_) {}
+            }
+
+            const KEY_MAP = { "KeyZ": 0x0100, "KeyX": 0x0200, "KeyC": 0x0400, "KeyV": 0x0800, "Enter": 0x1000, "KeyQ": 0x0040, "KeyE": 0x0020 };
+            window.addEventListener("keydown", e => {
+              if (KEY_MAP[e.code]) bus.padState.buttons |= KEY_MAP[e.code];
+              if (e.code === "ArrowUp" || e.code === "KeyW") bus.padState.stickY = 230;
+              if (e.code === "ArrowDown" || e.code === "KeyS") bus.padState.stickY = 26;
+              if (e.code === "ArrowLeft" || e.code === "KeyA") bus.padState.stickX = 26;
+              if (e.code === "ArrowRight" || e.code === "KeyD") bus.padState.stickX = 230;
+            });
+            window.addEventListener("keyup", e => {
+              if (KEY_MAP[e.code]) bus.padState.buttons &= ~KEY_MAP[e.code];
+              if (["ArrowUp","ArrowDown","KeyW","KeyS"].includes(e.code)) bus.padState.stickY = 128;
+              if (["ArrowLeft","ArrowRight","KeyA","KeyD"].includes(e.code)) bus.padState.stickX = 128;
+            });
+
+            const btnSaveDir = $("btnSaveDir");
+            if (btnSaveDir) btnSaveDir.addEventListener("click", async () => {
+              try {
+                if (!window.showDirectoryPicker) {
+                  alert("Tu navegador no soporta elegir carpeta (usa Chrome/Brave). Los saves siguen en IndexedDB.");
+                  return;
+                }
+                saveDirHandle = await window.showDirectoryPicker({ id: "cubewasm-saves", mode: "readwrite" });
+                saveSettings({ saveDirName: saveDirHandle.name || "saves" });
+                $("mSaveState").textContent = "Carpeta: " + (saveDirHandle.name || "saves");
+                if (state.boot && state.boot.gameId) {
+                  await loadMcFromFolder(state.boot.gameId) || await persistMcToFolder(state.boot.gameId);
+                }
+              } catch (e) {
+                if (e && e.name !== "AbortError") console.warn(e);
+              }
+            });
+
+            dom.btnExportSave.addEventListener("click", async () => {
+              const gid = state.boot ? state.boot.gameId : "GC";
+              if (saveDirHandle) {
+                const ok = await persistMcToFolder(gid);
+                if (ok) { $("mSaveState").textContent = "Guardado en /" + gid + "/card_A.raw"; return; }
+              }
+              const blob = new Blob([mcStore.data], { type: "application/octet-stream" });
+              const url = URL.createObjectURL(blob), a = document.createElement("a");
+              a.href = url; a.download = gid + "_MemoryCardA.raw";
+              document.body.appendChild(a); a.click(); a.remove();
+              setTimeout(() => URL.revokeObjectURL(url), 1500);
+            });
+            dom.btnImportSave.addEventListener("click", () => dom.saveImportInput.click());
+            dom.saveImportInput.addEventListener("change", async e => {
+              const f = e.target.files?.[0]; if (!f) return;
+              const buf = new Uint8Array(await f.arrayBuffer());
+              mcStore.data.set(buf.subarray(0, Math.min(buf.length, MC_SIZE)));
+              await mcStore.save();
+              dom.mSaveState.textContent = "Importado (" + f.name + ")";
+            });
+
+            dom.btnDownloadZip.addEventListener("click", () => {
+              const htmlData = CLEAN_INDEX_HTML || ("<!DOCTYPE html>\n" + document.documentElement.outerHTML);
+              const zipBlob = createZipBlob([{ name: "index.html", content: htmlData }, ...CPP_ZIP_SOURCES]);
+              const url = URL.createObjectURL(zipBlob), a = document.createElement("a");
+              a.href = url; a.download = "CubeWasm_Proyecto_Completo.zip";
+              document.body.appendChild(a); a.click(); a.remove();
+              setTimeout(() => URL.revokeObjectURL(url), 1500);
+            });
+
+            dom.btnSelect.addEventListener("click", () => dom.fileInput.click());
+
+            // Restaurar ajustes del emulador
+            (function applySettings() {
+              const s = loadSettings();
+              if (dom.selPerfMode) dom.selPerfMode.value = s.perfMode || "auto";
+              if (dom.selFrameSkip) dom.selFrameSkip.value = s.frameSkip || "auto";
+              if (s.saveDirName) $("mSaveState").textContent = "Carpeta: " + s.saveDirName + " (re-elige al cargar)";
+            })();
+            if (dom.selPerfMode) dom.selPerfMode.addEventListener("change", () => saveSettings({ perfMode: dom.selPerfMode.value }));
+            if (dom.selFrameSkip) dom.selFrameSkip.addEventListener("change", () => saveSettings({ frameSkip: dom.selFrameSkip.value }));
+
+dom.fileInput.addEventListener("change", e => { if (e.target.files?.[0]) loadIsoAutonomous(e.target.files[0]); });
+dom.btnPlay.addEventListener("click", playEmulator);
+            dom.btnPause.addEventListener("click", pauseEmulator);
+            if (dom.btnStop) dom.btnStop.addEventListener("click", stopEmulator);
+            dom.btnReset.addEventListener("click", async () => {
+              if (!state.dol || !state.reader) {
+                dom.statusBanner.className = "status-banner err";
+                dom.statusBanner.innerHTML = "<strong>Reset:</strong> no hay ISO cargada.";
+                return;
+              }
+              pauseEmulator();
+              dom.btnReset.disabled = true;
+              dom.bootStageTxt.textContent = "Reiniciando…";
+              try {
+                // Full hardware + memory reset, reload DOL from ISO
+                bus.resetRegs();
+                bus.mem8.fill(0);
+                bus.gxWgpPos = 0;
+                const boot = state.boot, dol = state.dol, bi2 = state.bi2;
+                if (boot && bi2) {
+                  const bootBytes = await state.reader.readBytes(0, BOOT_HEADER_SIZE);
+                  const bi2Full = await state.reader.readBytes(BI2_OFFSET, BI2_FULL_SIZE);
+                  const fstBytes = state.fstBytes || new Uint8Array(0);
+                  bus.initOsLowMem(bootBytes, bi2Full, fstBytes, boot, bi2);
+                }
+                if (dol.bssSize > 0 && dol.bssAddr >= MEM1_BASE && dol.bssAddr + dol.bssSize <= MEM1_END) {
+                  bus.mem8.fill(0, dol.bssAddr - MEM1_BASE, dol.bssAddr - MEM1_BASE + dol.bssSize);
+                }
+                for (const sec of dol.sections) {
+                  let rem = sec.size, src = sec.discOffset, dst = sec.ramAddr - MEM1_BASE;
+                  while (rem > 0) {
+                    const len = Math.min(STREAM_CHUNK_SIZE, rem);
+                    bus.mem8.set(await state.reader.readBytes(src, len), dst);
+                    src += len; dst += len; rem -= len;
+                  }
+                }
+                cpu.reset(dol.entryPoint);
+                cpu.halted = false; cpu.haltReason = "";
+                state._spin80340 = 0; state._spinFlagPoked = false;
+                if (gfx) {
+                  gfx._xfbSeeded = false; gfx.vertices.length = 0; gfx.gxDrawCount = 0;
+                  gfx.clearColor = [0.04, 0.05, 0.09, 1.0];
+                  if (gfx.clearEfb) gfx.clearEfb();
+                }
+                gfx.renderFrame(false); renderCpuDetails();
+                dom.statusBanner.className = "status-banner";
+                dom.bootScreen.classList.remove("hidden");
+                dom.bootProgressBar.style.width = "18%";
+                dom.bootStageTxt.textContent = "Reiniciado en " + hex32(dol.entryPoint);
+                setTransportUi("idle");
+                dom.btnPlay.disabled = false;
+                dom.btnReset.disabled = false;
+                dom.bootStageTxt.textContent = "Reiniciado en " + hex32(dol.entryPoint) + " — arrancando…";
+                // Auto-PLAY tras reinicio completo
+                setTimeout(() => { try { playEmulator(); } catch (e) { console.warn(e); } }, 50);
+              } catch (err) {
+                dom.statusBanner.className = "status-banner err";
+                dom.statusBanner.innerHTML = "<strong>Reset falló:</strong> " + escapeHtml(err.message || String(err));
+                dom.btnReset.disabled = false;
+                setTransportUi("idle");
+              }
+            });
+            dom.btnFullscreen.addEventListener("click", () => {
+              if (document.fullscreenElement) document.exitFullscreen();
+              else if (dom.screenStage.requestFullscreen) dom.screenStage.requestFullscreen();
+            });
+
+            dom.btnCpuStep.addEventListener("click", () => { pauseEmulator(); cpu.stepInstruction(); renderCpuDetails(); });
+            dom.btnCpuBlock.addEventListener("click", () => { pauseEmulator(); cpu.stepBlock(); renderCpuDetails(); });
+            dom.btnBusRead.addEventListener("click", renderBusHex);
+            dom.fstSearch.addEventListener("input", () => {
+              if (!state.fst) return;
+              const q = dom.fstSearch.value.trim().toLowerCase();
+              state.filteredFst = q ? state.fst.entries.filter(e => e.fullPath.toLowerCase().includes(q)) : state.fst.entries;
+              state.fstPage = 1; renderFst();
+            });
+            dom.btnPrevPage.addEventListener("click", () => { if (state.fstPage > 1) { state.fstPage--; renderFst(); } });
+            dom.btnNextPage.addEventListener("click", () => { if (state.fstPage < Math.ceil(state.filteredFst.length / FST_PAGE_SIZE)) { state.fstPage++; renderFst(); } });
+    </script>
+
+
+</body></html>

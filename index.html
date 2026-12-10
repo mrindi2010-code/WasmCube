@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <title>CubeWasm — Emulador GameCube</title>
+  <link rel="stylesheet" href="css/launcher.css">
+</head>
+<body>
+  <div class="app">
+
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">GC</div>
+        <div>
+          <h1>CubeWasm</h1>
+          <p class="muted" id="hwLine">Detectando equipo…</p>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <span class="chip" id="chipSelfTest">Auto-test…</span>
+        <span class="chip" id="chipPreset">Perfil: —</span>
+      </div>
+    </header>
+
+    <div class="banner hidden" id="statusBanner" role="status"></div>
+
+    <!-- =========================== USUARIO =========================== -->
+    <main class="player">
+
+      <section class="card game-card" id="gameCard">
+        <input type="file" id="fileInput" accept=".iso,.gcm" hidden>
+        <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Cargar juego">
+          <div class="drop-icon" aria-hidden="true">💿</div>
+          <div><strong>Arrastra aquí tu juego</strong> o haz clic para elegirlo</div>
+          <div class="muted small">Imagen de GameCube sin comprimir: .iso o .gcm</div>
+        </div>
+
+        <div class="game-info hidden" id="gameInfo">
+          <canvas id="bnrCanvas" width="96" height="32" aria-label="Banner del juego"></canvas>
+          <div class="game-text">
+            <div class="game-title-row">
+              <strong id="gameTitle">—</strong>
+              <span class="chip" id="chipCompat">—</span>
+            </div>
+            <div class="muted small" id="gameSub">—</div>
+            <div class="checks" id="compatChecks"></div>
+          </div>
+          <div class="transport">
+            <button class="btn btn-play" id="btnPlay" type="button" disabled>▶ Jugar</button>
+            <button class="btn btn-ghost hidden" id="btnPause" type="button">⏸ Pausa</button>
+            <button class="btn btn-ghost" id="btnReset" type="button" disabled title="Reiniciar el juego desde el principio">↺ Reiniciar</button>
+            <button class="btn btn-ghost" id="btnChange" type="button" title="Cargar otro juego">⏏ Cambiar</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="stage-wrap">
+        <div class="stage" id="stage">
+          <canvas id="glCanvas" width="640" height="480"></canvas>
+          <div class="overlay" id="overlay">
+            <div class="spinner paused" id="spinner"></div>
+            <div class="overlay-title" id="overlayTitle">Carga un juego para empezar</div>
+            <div class="progress"><div class="progress-bar" id="progressBar"></div></div>
+            <div class="overlay-sub mono" id="overlaySub">&nbsp;</div>
+          </div>
+          <div class="hud mono hidden" id="hud"></div>
+          <button class="stage-fs" id="btnFullscreen" type="button" title="Pantalla completa (doble clic en la imagen)">⛶</button>
+        </div>
+
+        <div class="quickbar">
+          <label class="field">
+            <span>Rendimiento</span>
+            <select id="selPreset">
+              <option value="auto">Automático</option>
+              <option value="low">Chromebook / equipo modesto</option>
+              <option value="balanced">Equilibrado</option>
+              <option value="high">PC potente</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Gráficos</span>
+            <select id="selRenderer" title="Dónde se dibuja la imagen del juego">
+              <option value="gpu">GPU (WebGL, rápido)</option>
+              <option value="soft">Software (CPU, referencia)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Imagen</span>
+            <select id="selScale">
+              <option value="fit">Ajustar (suave)</option>
+              <option value="pixel">Píxeles nítidos</option>
+              <option value="stretch">Estirar 16:9</option>
+            </select>
+          </label>
+          <label class="toggle"><input type="checkbox" id="chkHud" checked> <span>Mostrar FPS</span></label>
+          <span class="state-btns">
+            <button class="btn btn-ghost btn-sm" id="btnStateSave" type="button" disabled title="Guardar el estado exacto de la partida (F2)">💾 Guardar estado</button>
+            <button class="btn btn-ghost btn-sm" id="btnStateLoad" type="button" disabled title="Volver al último estado guardado (F4)">↩ Cargar estado</button>
+            <button class="btn btn-ghost btn-sm" id="btnStateExport" type="button" disabled title="Descargar el último estado guardado como archivo">⬇</button>
+            <button class="btn btn-ghost btn-sm" id="btnStateImport" type="button" disabled title="Cargar un estado desde un archivo .cwss">⬆</button>
+            <input type="file" id="stateInput" accept=".cwss" hidden>
+          </span>
+          <span class="chip" id="chipSpeed" title="Velocidad emulada respecto a una GameCube real">Velocidad: —</span>
+          <span class="chip" id="chipPad" title="Mando detectado">⌨ Teclado</span>
+        </div>
+
+        <p class="muted small controls-help" id="controlsHelp"></p>
+      </section>
+
+      <p class="notice small">
+        <strong>Estado del emulador:</strong> experimental. La CPU, el DVD y las interrupciones están emulados;
+        el vídeo tiene texturas, TEV e iluminación (faltan texturas indirectas y niebla) y todavía no hay sonido.
+        Algunos juegos ya arrancan y se juegan, aunque por debajo de la velocidad real.
+      </p>
+    </main>
+
+    <!-- =========================== AVANZADO =========================== -->
+    <details class="advanced" id="advanced">
+      <summary>⚙ Avanzado <span class="muted small">— ajustes finos, Memory Card, depurador e información del disco</span></summary>
+
+      <div class="adv-grid">
+
+        <section class="card">
+          <h2>Rendimiento y emulación</h2>
+          <label class="field-row">
+            <span>Frameskip</span>
+            <select id="selFrameSkip">
+              <option value="auto">Automático (según perfil)</option>
+              <option value="0">0 — pintar todos los frames</option>
+              <option value="1">1 — pintar 1 de cada 2</option>
+              <option value="2">2 — pintar 1 de cada 3</option>
+              <option value="3">3 — pintar 1 de cada 4</option>
+            </select>
+          </label>
+          <label class="field-row">
+            <span>Triángulos por frame</span>
+            <select id="selTriCap">
+              <option value="0">Según perfil</option>
+              <option value="800">800 (mínimo)</option>
+              <option value="2000">2 000</option>
+              <option value="6000">6 000</option>
+              <option value="20000">20 000</option>
+              <option value="100000">Sin límite práctico</option>
+            </select>
+          </label>
+          <label class="toggle"><input type="checkbox" id="chkViIrq" checked> <span>Interrupciones de retrazado VI (recomendado)</span></label>
+          <label class="toggle"><input type="checkbox" id="chkRecover" checked> <span>Recuperar saltos a direcciones inválidas (heurística)</span></label>
+          <div class="kv small" id="perfInfo"></div>
+        </section>
+
+        <section class="card">
+          <h2>Memory Card (ranura A)</h2>
+          <p class="muted small">Se guarda por juego en el navegador (IndexedDB). La emulación EXI de la tarjeta aún no está
+            implementada, así que el juego todavía no puede guardar partidas en ella.</p>
+          <input type="file" id="cardInput" accept=".raw,.mcr,.gci" hidden>
+          <div class="row">
+            <button class="btn btn-ghost" id="btnCardImport" type="button">📥 Importar .raw</button>
+            <button class="btn btn-ghost" id="btnCardExport" type="button">💾 Exportar .raw</button>
+            <button class="btn btn-ghost" id="btnSaveDir" type="button">📁 Carpeta de guardado…</button>
+          </div>
+          <div class="muted small" id="cardState">—</div>
+        </section>
+
+        <section class="card wide">
+          <div class="row spread">
+            <h2>CPU Gekko — desensamblador y registros</h2>
+            <div class="row">
+              <button class="btn btn-ghost" id="btnStep" type="button">1 instrucción</button>
+              <button class="btn btn-ghost" id="btnBlock" type="button">1 bloque</button>
+            </div>
+          </div>
+          <div class="two-col">
+            <pre class="dump" id="cpuDisasm">—</pre>
+            <pre class="dump" id="cpuSpecial">—</pre>
+          </div>
+          <div class="gpr" id="cpuGpr"></div>
+        </section>
+
+        <section class="card wide">
+          <div class="row">
+            <h2>Inspector de RAM</h2>
+            <input type="text" id="memAddr" value="0x80000000" spellcheck="false" aria-label="Dirección">
+            <button class="btn btn-ghost" id="btnMemRead" type="button">Leer 64 B</button>
+          </div>
+          <pre class="dump" id="memDump">—</pre>
+        </section>
+
+        <section class="card">
+          <h2>Cabecera del disco</h2>
+          <div class="kv" id="bootMeta">—</div>
+        </section>
+
+        <section class="card">
+          <h2>Ejecutable .DOL</h2>
+          <div class="kv" id="dolMeta">—</div>
+          <div class="table-wrap short">
+            <table><thead><tr><th>Sección</th><th>Disco</th><th>RAM</th><th>Tamaño</th></tr></thead><tbody id="dolSections"></tbody></table>
+          </div>
+        </section>
+
+        <section class="card wide">
+          <div class="row spread">
+            <h2>Sistema de archivos (FST) — <span id="fstTotal">0</span> entradas</h2>
+            <div class="row">
+              <input type="search" id="fstSearch" placeholder="Filtrar…" aria-label="Filtrar archivos">
+              <button class="btn btn-ghost" id="btnFstPrev" type="button" disabled>‹</button>
+              <span class="chip" id="fstPage">1/1</span>
+              <button class="btn btn-ghost" id="btnFstNext" type="button" disabled>›</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table><thead><tr><th>#</th><th>Tipo</th><th>Ruta</th><th>Offset</th><th>Tamaño</th></tr></thead><tbody id="fstBody"></tbody></table>
+          </div>
+        </section>
+
+        <section class="card wide">
+          <h2>Telemetría</h2>
+          <div class="metrics" id="metrics"></div>
+        </section>
+      </div>
+    </details>
+
+    <footer class="muted small footer">
+      CubeWasm funciona sin instalar nada: abre <code>index.html</code> en Chrome, Brave o Edge. Las imágenes de disco nunca salen de tu equipo.
+    </footer>
+  </div>
+
+  <!-- Núcleo del emulador (independiente del launcher) -->
+  <script defer src="js/core/constants.js"></script>
+  <script defer src="js/core/storage.js"></script>
+  <script defer src="js/core/disc.js"></script>
+  <script defer src="js/core/dsp.js"></script>
+  <script defer src="js/core/audio.js"></script>
+  <script defer src="js/core/exi.js"></script>
+  <script defer src="js/core/bus.js"></script>
+  <script defer src="js/core/cpu.js"></script>
+  <script defer src="js/core/jit.js"></script>
+  <script defer src="js/core/texture.js"></script>
+  <script defer src="js/core/gxgl.js"></script>
+  <script defer src="js/core/gpu.js"></script>
+  <script defer src="js/core/input.js"></script>
+  <script defer src="js/core/savestate.js"></script>
+  <script defer src="js/core/emulator.js"></script>
+  <!-- Launcher -->
+  <script defer src="js/ui/launcher.js"></script>
+</body>
+</html>

@@ -1,0 +1,97 @@
+# CubeWasm: estado y plan de acción
+
+Rama de trabajo: `claude/project-thread-twtf50` (todo subido). Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documentación del hardware.
+
+## Estado actual (diciembre de 2026)
+
+- CPU: intérprete y JIT de bloques a JavaScript (`js/core/jit.js`), con caché por página e invalidación.
+- Gráficos: renderizador por GPU con WebGL2 (`js/core/gxgl.js`), activo por defecto. Incluye:
+  - TEV → GLSL y transformación e iluminación de vértices en la GPU.
+  - Copias al XFB y de EFB a textura que se quedan en la GPU.
+  - Renderizador por software como referencia (`?gx=soft`) y modo de comparación (`?gx=compare`).
+- Estados guardados: F2 / F4, exportar e importar `.cwss` (`js/core/savestate.js`). Llevan dentro la Memory Card: al cargar uno, la tarjeta vuelve a como estaba. Si la tarjeta actual tenía partidas más nuevas, se descarga una copia `.raw`.
+- Memory Card: se crea ya formateada y con el flash ID en la SRAM. Probada con RE4: crea su archivo de datos y, al recargar, lo encuentra.
+- Mandos, vídeos THP.
+- Velocidad (Brave sin ventana, mismo portátil con la RTX 3050 y con la Intel UHD integrada):
+  - Sunshine, aeropuerto: 95-103 % en las dos gráficas.
+  - RE4, en juego (pueblo): 60-70 % con la RTX y 45-72 % con la Intel, tras unos segundos de calentar el JIT.
+- RE4: llega al juego. El DSP (HLE de AX) avanza las voces para que el juego vea que el audio corre, y la FIFO
+  redirigida de `GXBeginDisplayList` va a la RAM (antes se iba a la GPU y la lista quedaba vacía: cuelgue al "Retry").
+
+## Pendiente, por prioridad
+
+### 1. Errores de imagen (Sunshine)
+- **Mario "bajo el suelo" y suelo de la plaza Delfino sobreexpuesto.** Hace falta un `.cwss` del usuario en la plaza.
+  1. Cargarlo con `?gx=compare` (compara la GPU con el software).
+  2. Si los dos fallan igual, el problema está en los datos (TEV o iluminación), no en el dibujo.
+  3. Revisar la prueba Z temprana (`zEarly`, BP 0x43) y el bit de escritura de Z. También el orden de las pasadas de sombra (Sunshine dibuja la sombra de Mario con volúmenes y alfa de destino).
+- **Ruido blanco en el mar del menú.**
+  - Pasa igual con GPU y con software.
+  - Revisar la escala, el sesgo y el recorte (clamp) de la alfa del TEV entre etapas: el alfa de la etapa 1 llega a 510 y se envuelve con `&255`.
+  - Revisar también `ras` con la alfa del canal cuando la iluminación está apagada.
+- **Texturas indirectas:** implementadas en la GPU (`gxgl.js`), sin probar todavía en una escena que las use; el software no las tiene.
+- Hecho: mipmaps en la GPU (niveles reales de la memoria), que quitan la "nieve" del mar del menú.
+- Hecho: el especular ya no normaliza K cuando la función difusa es "None" (antes salía hasta 10 veces más brillante).
+- Hecho: los "rayos" en gaviotas y Mario con gráficas Intel. Las matrices por vértice se leían de una textura y el
+  driver de Intel lo hacía mal; ahora van como uniforms y la GPU transforma los vértices en todas las gráficas.
+- **Niebla** (BP 0xEE-0xF2): no implementada.
+- **Mipmaps / LOD:** el software solo usa el nivel 0; falta el sesgo de LOD en la GPU.
+- **Líneas y puntos:** no se dibujan.
+
+### 2. Rendimiento
+- La CPU emulada ya es lo más caro (`runTimeBudget` con más del 20 % del perfil).
+  - Hecho: limitador a velocidad real (`?speed=max` lo quita) y shaders enlazados en segundo plano (`KHR_parallel_shader_compile`). Los tirones al cambiar de escena venían de ahí: unos 250 ms por shader.
+  - Hecho: el despachador encadena los bloques ya compilados sin pasar por la recuperación de PC ni la compilación.
+    Tabla de funciones por ranura que borra `bus.invalidatePage`, y el reloj se adelanta una vez por cadena.
+  - Hecho: en monitores de 120-144 Hz la CPU se trocea como a 60 Hz (rodajas de ~5 ms gastaban mucho en cada frame).
+  - Hecho: Brave falsea núcleos y RAM al azar; ya no se usan para elegir el perfil ni la caché de bloques.
+  - Hecho: superbloques en el JIT. Un salto condicional sin enlace ya no corta el bloque, y los saltos a una
+    instrucción del propio bloque (bucles con varias salidas, atajos) se resuelven dentro de la función.
+  - Hecho: el despachador mira el reloj 8 veces menos (performance.now era ~10 % del tiempo).
+  - Hecho: más instrucciones en el JIT (fcmpu/fcmpo, fctiw(z), ps_cmp, sraw, operaciones de CR, mcrf, mfmsr,
+    lmw/stmw, mfspr/mtspr de GQR/SPRG/SRR/HID2) y lectura rápida de psq_l cuantizado.
+  - Hecho: RE4 copia el EFB a 256×196 y lo lee como 256×168; ahora se recorta en la GPU en vez de leerlo a la CPU
+    cada frame (era el 13 % del tiempo).
+  - Los "12-18 fps" en partida: Sunshine PAL va a 25 fps reales como máximo y RE4 a 30; además, tras cargar
+    un estado el JIT tarda unos segundos en calentar. Con los cambios: Sunshine ~100 % estable (24-26 fps).
+  - JIT: enlace directo dentro del código compilado, quitar comprobaciones por instrucción y registrar las variables locales de los registros.
+  - Revisar `bus.checkEvents` y la temporización.
+- WebGL: menos cambios de estado y de `bufferData` por lote; agrupar dibujos con el mismo programa.
+- Probar `cpuShare` más alto (0,92) en el perfil "PC potente".
+- Estados guardados: guardar también la EFB de la GPU para que el primer frame tras cargar no salga vacío.
+
+### 3. Audio
+- Sonido (activo por defecto; `?audio=0` lo quita). Juegos con AX (RE4) y con JAudio (Sunshine):
+  - Hecho: el DMA de audio (AI) es un evento temporizado: AIDINT al terminar cada bloque (5 ms con AX) en vez de una
+    vez por campo, y la CPU no se salta ese evento al saltar bucles ociosos.
+  - Hecho: mezclador AX (dsp.js): ADPCM del DSP, PCM16 y PCM8 desde la ARAM, remuestreo lineal con el ratio de la PB,
+    envolvente y volúmenes L/R; escribe la salida en el búfer del comando 0x000E y el DMA la manda al AudioWorklet
+    (js/core/audio.js). Si la emulación va lenta, el audio baja de tono en vez de cortarse.
+  - Hecho: excepción "FPU no disponible" (0x800) y MSR[FP] apagado al entrar en excepciones. El sistema de GameCube
+    guarda los registros FP de cada hilo de forma perezosa en esa excepción; sin ella todos los hilos compartían los
+    registros FP y una interrupción a mitad de un cálculo lo estropeaba. En RE4 eso daba infinitos (cosf con el
+    argumento sin reducir) y un hilo girando en `while (a >= π) a -= 2π`: la mitad de velocidad, y con el audio a su
+    ritmo real pasaba en segundos. También acorta el negro de "Retry" de ~15 s a ~5 s.
+  - Hecho: HLE de JAudio (ucode "familia Zelda", deducido trazando el buzón y la RAM de Sunshine). Lotes: 0x01
+    preparación (nº de voces, tabla de voces de 0x180 bytes, tabla de coeficientes AFC del juego…), 0x02 búferes de
+    salida L/R del bloque (7 frames), y cada frame de 80 muestras llega como un lote de cuenta 0 + 2 palabras
+    (máscaras 0x80…0xFF) que se contesta con DSP_SYNC + 0xF355FF00. El mezclador decodifica AFC (9 y 5 bytes) y
+    PCM8/16 desde la ARAM con bucle, paso de remuestreo y volúmenes por búfer (o volumen + ángulo).
+  - Estados de Sunshine guardados antes de esto no tienen sonido (el driver se quedó esperando otra respuesta):
+    hay que arrancar el juego de cero y guardar de nuevo.
+  - Pendiente (JAudio): reverberación real (los envíos 0x0DC0/0x0E20 se suman en seco), rampas de volumen,
+    otros formatos (sintetizados), y confirmar los campos de la voz con más juegos (Zelda WW, Pikmin).
+  - Pendiente: envíos AUX (reverb), surround, actualizaciones de parámetros a mitad de frame (AXPBUPDATE).
+
+### 4. Compatibilidad y calidad
+- RE4: al elegir "Retry" hay ~5 s en negro y un tirón de ~2 s al aparecer la escena (probablemente shaders). Alguna vez
+  se quedaba esperando el "draw done" del PE; puede que fuera el mismo fallo de la FPU: vigilar.
+- Sunshine: el cuadro negro sobre la cabeza de Mario ya no aparece (Intel y RTX, escena y partida).
+- Resolución interna mayor que 640×528 (escalar la EFB en la GPU).
+- Pruebas: ampliar `tests/` con estados guardados de escenas conocidas para comparar imágenes en CI.
+
+## Cómo probar
+- Servidor: `python -m http.server 8765` en la raíz.
+- Abrir `index.html?iso=ISO/<archivo>.iso&gx=gpu|soft|compare` (y `&vtx=cpu` para transformar en la CPU).
+- Pruebas: `node tests/core.test.js`, `gpu.test.js`, `vtx.test.js`, `jit.test.js` (unos 8 s), `memcard.test.js`, `savestate.test.js` y `launcher.smoke.js`.
+- Sin ventana: `tests/run-iso.js` prepara la tarjeta igual que la app (formateada y con el flash ID). `CARD=<ruta.raw>` la carga y la guarda al terminar.

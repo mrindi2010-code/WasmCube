@@ -1,0 +1,12 @@
+# Imágenes de disco de prueba: nunca se suben al repositorio
+ISO/
+*.iso
+*.gcm
+*.rvz
+*.gcz
+*.wia
+*.ciso
+.claude/
+
+# Caché local de graphify (grafo del código): no forma parte del emulador
+graphify-out/

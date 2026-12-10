@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<!-- Prueba manual de la presentación WebGL2: abre esta página (con un servidor local o file://).
+     Dibuja un triángulo texturizado por el pipeline GX completo, lo copia al XFB y lo muestra en el canvas. -->
+<html lang="es">
+<head><meta charset="utf-8"><title>CubeWasm · prueba WebGL2</title></head>
+<body style="background:#111;color:#ddd;font:14px sans-serif">
+<canvas id="c" width="640" height="480" style="border:1px solid #444"></canvas>
+<pre id="out">Ejecutando…</pre>
+<script src="../js/core/constants.js"></script>
+<script src="../js/core/dsp.js"></script>
+<script src="../js/core/exi.js"></script>
+<script src="../js/core/bus.js"></script>
+<script src="../js/core/cpu.js"></script>
+<script src="../js/core/texture.js"></script>
+<script src="../js/core/gpu.js"></script>
+<script>
+(async () => {
+  const out = document.getElementById("out");
+  try {
+    const bus = new GcBusBridge(); await bus.init(null);
+    const gx = new FlipperWebGL2(document.getElementById("c"), bus);
+    if (!gx.shadersOk) throw new Error("los shaders no enlazan");
+    // Textura de tablero 8×8 RGB565 en 0x00100000
+    for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) {
+      const blk = ((y >> 2) * 2 + (x >> 2)) * 32, o = 0x100000 + blk + ((y & 3) * 4 + (x & 3)) * 2;
+      const v = ((x ^ y) & 1) ? 0xF800 : 0x07E0; bus.mem8[o] = v >> 8; bus.mem8[o + 1] = v & 255;
+    }
+    const b = [], u8 = v => b.push(v & 255), u16 = v => { u8(v >> 8); u8(v); }, u32 = v => { u8(v >>> 24); u8(v >>> 16); u8(v >>> 8); u8(v); };
+    const f32 = v => { const d = new DataView(new ArrayBuffer(4)); d.setFloat32(0, v); u32(d.getUint32(0)); };
+    const cp = (r, v) => { u8(0x08); u8(r); u32(v); }, bp = v => { u8(0x61); u32(v); };
+    const xf = (a, vals, raw) => { u8(0x10); u32(((vals.length - 1) << 16) | a); vals.forEach(raw ? u32 : f32); };
+    cp(0x50, (1 << 9)); cp(0x60, 1); cp(0x70, 1 | (4 << 1) | (1 << 21) | (4 << 22)); cp(0x30, 0);
+    xf(0x0000, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]); xf(0x0078, [1, 0, 0, 0, 0, 1, 0, 0]);
+    xf(0x101A, [320, -240, 16777215, 662, 582, 16777215]);
+    xf(0x1020, [1, 0, 1, 0, -1, 0]); xf(0x1026, [1], true);
+    xf(0x1009, [0], true); xf(0x103F, [1], true); xf(0x1040, [5 << 7], true);
+    bp((0x80 << 24) | 0x10 | 5); bp((0x88 << 24) | (4 << 20) | (7 << 10) | 7); bp((0x94 << 24) | (0x100000 >> 5));
+    bp((0x28 << 24) | 0x40 | (7 << 7)); bp((0xC0 << 24) | 0xFFF8); bp((0xC1 << 24) | 0xFFF0 & 0xFFFF);
+    bp((0xF6 << 24) | 4); bp((0xF7 << 24) | 14); bp((0xF3 << 24) | (7 << 16) | (7 << 19)); bp((0x41 << 24) | 0x18);
+    u8(0x90); u16(3);
+    for (const [x, y, s, t] of [[-0.8, -0.8, 0, 0], [0.8, -0.8, 4, 0], [0, 0.8, 2, 4]]) { f32(x); f32(y); f32(0); f32(s); f32(t); }
+    bp((0x49 << 24) | 0); bp((0x4A << 24) | (479 << 10) | 639); bp((0x4B << 24) | (0x400000 >>> 5)); bp((0x4D << 24) | 40);
+    bp((0x52 << 24) | (1 << 14) | (1 << 11));
+    for (const v of b) bus.write8(0xCC008000, v);
+    gx.processWgpFifo();
+    const ok = gx.renderFrame(true);
+    out.textContent = (ok ? "OK" : "FALLO") + " · " + gx.modeLabel + " · GPU: " + gx.gpuName;
+    document.title = ok ? "OK" : "FALLO";
+  } catch (e) { out.textContent = "FALLO: " + e.message; document.title = "FALLO"; }
+})();
+</script>
+</body>
+</html>

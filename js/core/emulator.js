@@ -1,0 +1,376 @@
+/* CubeWasm — controlador del emulador (sin DOM). El launcher solo llama a estos métodos
+ * y escucha eventos: "state", "stats", "status", "error". */
+"use strict";
+
+/* Presets de rendimiento.
+ *  cpuShare: fracción del intervalo entre frames del monitor dedicada a la CPU emulada.
+ *  triBudget: triángulos por frame del juego en el rasterizador por software.
+ *  skip: frames del juego que no se rasterizan entre dos que sí (frameskip real). */
+const PERF_PRESETS = {
+  low:      { label: "Chromebook / equipo modesto", cpuShare: 0.80, triBudget: 50000, skip: 1, discCache: 24 },
+  balanced: { label: "Equilibrado",                 cpuShare: 0.80, triBudget: 200000, skip: 0, discCache: 48 },
+  high:     { label: "PC potente",                  cpuShare: 0.86, triBudget: Infinity, skip: 0, discCache: 96 }
+};
+function detectPerfPreset() {
+  // Brave (y otros con anti-huellas) falsean núcleos y RAM al azar: una GPU dedicada es mejor pista
+  if (typeof HOST_DISCRETE_GPU !== "undefined" && HOST_DISCRETE_GPU) return "high";
+  if (typeof HOST_MOBILE !== "undefined" && HOST_MOBILE) return "low";
+  if (typeof HOST_FARBLED !== "undefined" && HOST_FARBLED) return "high";   // datos falsos: equipo de escritorio
+  if (HOST_CORES <= 4 && HOST_RAM_GB <= 4) return "low";
+  if (HOST_CORES >= 8 && HOST_RAM_GB >= 8) return "high";
+  return "balanced";
+}
+
+class CubeEmulator {
+  constructor(canvas) {
+    this.bus = new GcBusBridge();
+    // Sonido: DMA de audio a su ritmo real + mezcla de voces AX + AudioWorklet (?audio=0 lo quita y vuelve al ritmo
+    // antiguo de un AIDINT por campo)
+    this.audio = typeof AudioOut === "function" ? new AudioOut() : null;
+    const wantAudio = typeof location === "undefined" || new URLSearchParams(location.search).get("audio") !== "0";
+    if (this.audio) this.audio.enabled = wantAudio;
+    this.bus.aiRealTime = wantAudio;
+    this.bus.audioOut = this.audio;
+    this.cpu = new GekkoCPU(this.bus);
+    this.gfx = new FlipperWebGL2(canvas, this.bus);
+    this.input = new InputManager(this.bus);
+    this.mcStore = new MemoryCardStore();
+    this.listeners = {};
+    this.disc = null;        // { reader, boot, bi2, dol, fst, fstBytes, bootBytes, compat, banner }
+    this.running = false; this.rafId = 0;
+    this.settings = loadSettings();
+    this.applySettings(this.settings);
+    this.stats = { fps: 0, gameFps: 0, mips: 0, speedPct: 0 };
+    this._t = { lastFrame: 0, lastStat: 0, lastInsns: 0, frames: 0, copies: 0, emaFrame: 16.7, emaRender: 1 };
+    this._loop = this._loop.bind(this);
+  }
+
+  on(ev, fn) { (this.listeners[ev] || (this.listeners[ev] = [])).push(fn); }
+  emit(ev, data) { for (const fn of this.listeners[ev] || []) { try { fn(data); } catch (e) { console.error(e); } } }
+
+  get presetName() { return this.settings.perfPreset === "auto" ? detectPerfPreset() : this.settings.perfPreset; }
+  get preset() { return PERF_PRESETS[this.presetName] || PERF_PRESETS.balanced; }
+
+  applySettings(patch) {
+    this.settings = saveSettings(patch);
+    const p = this.preset;
+    this.gfx.triBudget = this.settings.triCap > 0 ? this.settings.triCap : p.triBudget;
+    // ?gx=soft|gpu|compare en la URL tiene prioridad (depuración)
+    const urlGx = typeof location !== "undefined" ? new URLSearchParams(location.search).get("gx") : null;
+    const wantGx = urlGx || this.settings.renderer || "gpu";
+    if (wantGx !== this.gfx.renderMode) this.gfx.setRenderer(wantGx);
+    // ?vtx=cpu: transformación de vértices en la CPU (depuración)
+    if (typeof location !== "undefined") this.gfx.gpuVertices = new URLSearchParams(location.search).get("vtx") !== "cpu";
+    // ?speed=max quita el limitador de velocidad (pruebas de rendimiento)
+    this.speedLimit = typeof location === "undefined" || new URLSearchParams(location.search).get("speed") !== "max";
+    this.bus.viIrqEnabled = this.settings.viIrq !== false;
+    this.frameSkip = this.settings.frameSkip === "auto" ? p.skip : (parseInt(this.settings.frameSkip, 10) || 0);
+    return this.settings;
+  }
+
+  /* ---------------- Carga de disco ---------------- */
+  async loadIso(file, bannerCanvas) {
+    this.pause();
+    const reader = new DiscStreamReader(file, this.preset.discCache);
+    if (file.size < APPLOADER_OFFSET + 0x20) throw new Error("El archivo es demasiado pequeño para ser una ISO de GameCube.");
+    const bootBytes = await reader.readBytes(0, BOOT_HEADER_SIZE);
+    const head4 = String.fromCharCode(bootBytes[0], bootBytes[1], bootBytes[2], bootBytes[3]);
+    if (["RVZ\x01", "CISO", "WIA\x01", "WBFS"].includes(head4) || (bootBytes[0] === 0x01 && bootBytes[1] === 0xC0 && bootBytes[2] === 0x0B && bootBytes[3] === 0xB1)) {
+      throw new Error("Formato comprimido (" + head4.replace(/[^\x20-\x7E]/g, "") + "). Convierte a .ISO/.GCM sin comprimir (Dolphin → clic derecho → Convertir).");
+    }
+    const boot = parseBootHeader(new DataView(bootBytes.buffer));
+    if (boot.magicWord !== GC_MAGIC_WORD) {
+      throw new Error(boot.magicWord === WII_MAGIC_WORD ? "Es un disco de Wii, no de GameCube." : "No es una imagen de GameCube (firma " + hex32(boot.magicWord) + ").");
+    }
+    const bi2View = await reader.readView(BI2_OFFSET, 0x20);
+    const bi2 = { simMemSize: bi2View.getUint32(4, false) >>> 0 };
+    const dol = parseDolHeader(await reader.readView(boot.dolOffset, DOL_HEADER_SIZE), boot.dolOffset);
+    const fstBytes = await reader.readBytes(boot.fstOffset, boot.fstSize);
+    const fst = parseFst(new DataView(fstBytes.buffer), boot.regionInfo.encoding);
+
+    let banner = null;
+    const bnr = fst.entries.find(e => !e.isDir && e.fullPath.toLowerCase() === "/opening.bnr");
+    if (bnr && bnr.size >= 0x1960 && bannerCanvas) {
+      banner = decodeOpeningBanner(await reader.readView(bnr.offset, Math.min(bnr.size, 0x2000)), bannerCanvas, boot.regionInfo.encoding);
+    }
+    const compat = evaluateCompatibility(boot, dol, file.size, !!this.gfx.gl);
+    this.disc = { file, reader, boot, bi2, dol, fst, fstBytes, bootBytes, compat, banner };
+
+    await this.loadCardForGame(boot.gameId);
+    if (compat.compatible) await this.bootFromDisc();
+    this.emit("state", this.stateName());
+    return this.disc;
+  }
+
+  /* Prepara RAM como lo deja el IPL: low memory del OS, FST/BI2 al final de MEM1, DOL cargado. */
+  async bootFromDisc() {
+    const d = this.disc, bus = this.bus;
+    await bus.init(d.reader);
+    bus.setVideoStandard(d.boot.regionInfo.tvMode);
+    bus.viIrqEnabled = this.settings.viIrq !== false;
+    const bi2Full = await d.reader.readBytes(BI2_OFFSET, BI2_FULL_SIZE);
+    bus.initOsLowMem(d.bootBytes, bi2Full, d.fstBytes, d.boot, d.bi2);
+    const { dol } = d;
+    if (dol.bssSize > 0 && dol.bssAddr >= MEM1_BASE && dol.bssAddr + dol.bssSize <= MEM1_END) {
+      bus.mem8.fill(0, dol.bssAddr - MEM1_BASE, dol.bssAddr - MEM1_BASE + dol.bssSize);
+    }
+    for (const sec of dol.sections) {
+      bus.mem8.set(await d.reader.readBytes(sec.discOffset, sec.size), sec.ramAddr - MEM1_BASE);
+      sec.loaded = true;
+    }
+    this.cpu.reset(dol.entryPoint);
+    this.cpu.recoverBadJumps = true;
+    this.gfx.resetState();
+    this._t.lastInsns = 0;
+  }
+
+  /* ---------------- Estados guardados (savestates) ---------------- */
+  stateKey() { return "SS_" + (this.disc ? this.disc.boot.gameId : "none"); }
+  async saveState() {
+    if (!this.disc || !this.bus.wasm) throw new Error("No hay ningún juego en marcha.");
+    const bytes = await createSavestate(this);
+    await idbPut("states", this.stateKey(), bytes);
+    return bytes;
+  }
+  async lastState() { const b = await idbGet("states", this.stateKey()); return b instanceof Uint8Array ? b : null; }
+  async loadState(bytes) {
+    if (!this.disc || !this.bus.wasm) throw new Error("Carga primero el juego.");
+    bytes = bytes || await this.lastState();
+    if (!bytes) throw new Error("Todavía no hay ningún estado guardado para este juego.");
+    const head = await loadSavestate(this, bytes);
+    await this.restoreStateCard(head);
+    if (bytes !== (await this.lastState())) await idbPut("states", this.stateKey(), bytes);
+    this._t.lastInsns = this.cpu.totalInsns;
+    return head;
+  }
+
+  /* La tarjeta vuelve a como estaba al guardar el estado. Si la actual tenía partidas posteriores al estado,
+   * se devuelve una copia (head.newerCard) para que la interfaz la descargue y no se pierdan. */
+  async restoreStateCard(head) {
+    const st = this.mcStore, b = head.cardBytes;
+    head.cardBytes = null;
+    if (!st || !st.data || !b || b.length !== st.data.length) return;
+    let same = true;
+    for (let i = 0; i < b.length; i++) if (b[i] !== st.data[i]) { same = false; break; }
+    if (same) return;
+    if (!mcIsBlank(st.data) && st.time > head.time)
+      head.newerCard = { blob: new Blob([st.data.slice()], { type: "application/octet-stream" }),
+        name: this.disc.boot.gameId + "_MemoryCardA_" + new Date(st.time).toISOString().replace(/[:.]/g, "-") + ".raw" };
+    st.data.set(b);
+    this.attachCard();
+    clearTimeout(this._cardTimer);
+    st.time = Date.now();
+    await this.flushCard();
+  }
+
+  stateName() { return !this.disc ? "empty" : (this.running ? "playing" : (this.cpu.halted ? "halted" : "ready")); }
+
+  /* ---------------- Control ---------------- */
+  play() {
+    if (this.running || !this.disc || !this.disc.compat.compatible) return;
+    if (this.cpu.halted) return this.reset(true);
+    if (this.audio) this.audio.start();
+    this.running = true;
+    const now = performance.now();
+    Object.assign(this._t, { lastFrame: now, lastStat: now, lastInsns: this.cpu.totalInsns, frames: 0, copies: this.gfx.efbCopies, credit: 0 });
+    this.emit("state", "playing");
+    this.rafId = requestAnimationFrame(this._loop);
+  }
+  pause() {
+    if (!this.running) return;
+    this.running = false;
+    if (this.audio) this.audio.suspend();
+    if (this.rafId) cancelAnimationFrame(this.rafId);
+    this.rafId = 0;
+    this.emit("state", this.stateName());
+  }
+  async reset(autoPlay = true) {
+    if (!this.disc) return;
+    this.pause();
+    await this.bootFromDisc();
+    this.gfx.renderFrame(false);
+    this.emit("state", "ready");
+    this.emit("status", { level: "info", text: "Reiniciado en " + hex32(this.disc.dol.entryPoint) });
+    if (autoPlay) this.play();
+  }
+
+  /* ---------------- Bucle principal ---------------- */
+  _loop(now) {
+    if (!this.running) return;
+    const t = this._t, cpu = this.cpu, gfx = this.gfx;
+    try {
+      const dt = now - t.lastFrame; t.lastFrame = now;
+      t.emaFrame = t.emaFrame * 0.9 + Math.min(Math.max(dt, 4), 50) * 0.1;
+      this.input.poll();
+
+      // Presupuesto de CPU = parte del intervalo de refresco menos lo que cuesta presentar. En monitores de 120-144 Hz
+      // se trocea como si fuera de 60 Hz: con rodajas de ~5 ms el coste fijo de cada frame (presentar, componer)
+      // se comía buena parte del tiempo. Si la emulación va por delante, el limitador corta antes y no se pierde nada.
+      const budget = Math.max(2, Math.max(t.emaFrame, 1000 / 60) * this.preset.cpuShare - t.emaRender);
+      gfx.skipEvery = this.frameSkip;
+      if (this.speedLimit) {
+        // Limitador a velocidad real: como mucho las instrucciones que la consola ejecuta en el tiempo transcurrido.
+        // Sin él, las escenas ligeras iban por encima del 100 % y la velocidad del juego subía y bajaba.
+        const lim = CPU_CLOCK_HZ * 0.05;
+        t.credit = Math.max(-lim, Math.min(lim, (t.credit || 0) + CPU_CLOCK_HZ * Math.min(dt, 50) / 1000));
+        if (t.credit > 0) { const i0 = cpu.totalInsns; cpu.runTimeBudget(budget, t.credit); t.credit -= cpu.totalInsns - i0; }
+      } else cpu.runTimeBudget(budget);
+
+      if (this.audio) this.audio.flush();
+      const r0 = performance.now();
+      const hasVideo = gfx.renderFrame(true);
+      t.emaRender = t.emaRender * 0.9 + (performance.now() - r0) * 0.1;
+      t.frames++;
+
+      if (now - t.lastStat >= 500) {
+        const sec = (now - t.lastStat) / 1000;
+        const insns = cpu.totalInsns - t.lastInsns;
+        this.stats = {
+          fps: Math.round(t.frames / sec),
+          gameFps: Math.round((gfx.efbCopies - (t.copies || 0)) / sec),
+          mips: insns / sec / 1e6,
+          speedPct: insns / sec / CPU_CLOCK_HZ * 100,
+          hasVideo, mode: gfx.modeLabel, tris: gfx.trisThisFrame, dropped: gfx.trisDropped,
+          irqs: cpu.irqCount, fields: this.bus.fieldCount,
+          cacheRate: (cpu.cacheHits + cpu.cacheMisses) ? cpu.cacheHits / (cpu.cacheHits + cpu.cacheMisses) : 0,
+          boot: this.bootStage()
+        };
+        t.copies = gfx.efbCopies;
+        t.lastStat = now; t.lastInsns = cpu.totalInsns; t.frames = 0;
+        this.emit("stats", this.stats);
+      }
+
+      if (cpu.halted) {
+        this.running = false;
+        this.emit("status", { level: "warn", text: "Ejecución detenida: " + cpu.haltReason });
+        this.emit("state", "halted");
+        return;
+      }
+      this.rafId = requestAnimationFrame(this._loop);
+    } catch (err) {
+      this.running = false;
+      console.error(err);
+      this.emit("status", { level: "err", text: "Error interno en " + hex32(cpu.pc) + ": " + err.message });
+      this.emit("state", this.stateName());
+    }
+  }
+
+  bootStage() {
+    const a = this.bus.bootActivity;
+    if (this.gfx.efbCopies > 0) return { pct: 100, text: "Renderizando" };
+    if (a.viSet) return { pct: 92, text: "Vídeo configurado, esperando el primer frame…" };
+    if (a.dvdUsed) return { pct: 75, text: "Leyendo DVD (" + this.bus.dvdReads + " lecturas)" };
+    if (a.dspReady || a.aramReady) return { pct: 55, text: "DSP y ARAM inicializados" };
+    if (a.vectorsSet) return { pct: 35, text: "OS inicializado, vectores de interrupción listos" };
+    return { pct: 15, text: "Ejecutando __start" };
+  }
+
+  /* ---------------- Memory Card ---------------- */
+  /* Elige la copia más reciente (navegador o carpeta), formatea si está en blanco y la conecta a la ranura A. */
+  async loadCardForGame(gameId) {
+    const st = this.mcStore;
+    await st.loadForGame(gameId);
+    this._cardPendingFolder = false; this._cardFolderChecked = !SaveFolder.handle;
+    if (SaveFolder.handle) {
+      const f = await this.readFolderCard(gameId, true);
+      // Antes la copia de la carpeta pisaba siempre a la del navegador, aunque fuera vieja (o la tarjeta en
+      // blanco que se escribió al elegir la carpeta) → el juego veía la tarjeta "dañada" y pedía formatear.
+      if (f && !mcIsBlank(f.data) && (mcIsBlank(st.data) || f.time > st.time)) await st.importBytes(f.data, f.time);
+      else if (!mcIsBlank(st.data) && (!f || st.time > f.time)) this._cardPendingFolder = true;
+    }
+    // Recién formateada = hora 0: cualquier partida real (de la carpeta, al dar permiso) es más nueva y gana.
+    if (st.ensureFormatted(0)) { st.time = 0; await st.save(); this._cardPendingFolder = !!SaveFolder.handle; }
+    this.attachCard();
+    if (this._cardPendingFolder) this.flushCardToFolder(false);
+  }
+  /* El juego lee y escribe directamente en mcStore.data. La SRAM recibe el flash ID que corresponde a la
+   * tarjeta: si no coincide, el SDK la da por dañada aunque el formato sea correcto (p. ej. tarjetas de Dolphin). */
+  attachCard() {
+    const d = this.mcStore.data;
+    this.bus.attachMemoryCard(d, () => this.scheduleCardSave());
+    if (mcHeaderOk(d)) this.bus.ipl.setCardFlashId(0, mcFlashIdFor(d));
+  }
+  /* Guarda la tarjeta (IndexedDB y, si hay, la carpeta elegida) un momento después de la última escritura del juego. */
+  scheduleCardSave() {
+    this.mcStore.touch();
+    clearTimeout(this._cardTimer);
+    this._cardTimer = setTimeout(() => this.flushCard(), 1500);
+  }
+  async flushCard() {
+    clearTimeout(this._cardTimer); this._cardTimer = 0;
+    await this.mcStore.save();
+    this._cardPendingFolder = !!SaveFolder.handle;
+    const toFolder = await this.flushCardToFolder(false);
+    this.emit("status", { level: "info", text: "Partida guardada en la Memory Card" + (toFolder ? " (carpeta)" : "") });
+  }
+  /* Lee la tarjeta de la carpeta; null si no hay permiso todavía (entonces no se escribe nada en la carpeta
+   * hasta poder leerla, para no pisar una partida que solo esté allí). */
+  async readFolderCard(gameId, interactive) {
+    const f = await SaveFolder.readCard(gameId, interactive);
+    if (f && f.denied) return null;
+    this._cardFolderChecked = true;
+    return f;
+  }
+  /* Escribe en la carpeta. Sin un clic del usuario el navegador no deja pedir permiso: entonces queda pendiente
+   * y la interfaz lo reintenta con el siguiente clic o tecla (interactive=true). */
+  async flushCardToFolder(interactive) {
+    if (!this._cardPendingFolder || !SaveFolder.handle || !this.disc) return false;
+    if (!this._cardFolderChecked) {
+      if (!interactive) { this.emit("cardPermission", true); return false; }
+      const f = await this.readFolderCard(this.disc.boot.gameId, true);
+      if (!this._cardFolderChecked) return false;
+      if (f && !mcIsBlank(f.data) && f.time > this.mcStore.time) {
+        this._cardPendingFolder = false;
+        this.emit("status", { level: "warn", text: "La carpeta tiene una partida más reciente de este juego. Vuelve a cargar el juego para usarla." });
+        return false;
+      }
+    }
+    const ok = await SaveFolder.writeCard(this.disc.boot.gameId, this.mcStore.data, interactive);
+    if (ok) this._cardPendingFolder = false;
+    else if (!interactive) this.emit("cardPermission", true);
+    return ok;
+  }
+  get cardPendingFolder() { return !!this._cardPendingFolder; }
+  async exportCard() {
+    const gid = this.disc ? this.disc.boot.gameId : "GC";
+    if (SaveFolder.handle && await SaveFolder.writeCard(gid, this.mcStore.data, true)) return { savedTo: "/" + gid + "/card_A.raw" };
+    return { blob: new Blob([this.mcStore.data], { type: "application/octet-stream" }), name: gid + "_MemoryCardA.raw" };
+  }
+  async importCard(buf) {
+    await this.mcStore.importBytes(buf);
+    this.attachCard();
+    if (this.disc && SaveFolder.handle) await SaveFolder.writeCard(this.disc.boot.gameId, this.mcStore.data, true);
+  }
+  /* Al elegir carpeta: si ya tiene la tarjeta del juego y es más nueva se usa; si no, se copia la actual. */
+  async adoptSaveFolder() {
+    if (!this.disc) return;
+    const gid = this.disc.boot.gameId, f = await this.readFolderCard(gid, true);
+    if (f && !mcIsBlank(f.data) && f.time > this.mcStore.time) { await this.mcStore.importBytes(f.data, f.time); this.attachCard(); }
+    else { this._cardPendingFolder = true; await this.flushCardToFolder(true); }
+  }
+}
+
+/* Auto-test del núcleo al arrancar el launcher (memoria, MMIO, CPU, FPU, paired singles, WebGL2). */
+async function runCoreSelfTest(gfx) {
+  const bus = new GcBusBridge();
+  await bus.init(null);
+  bus.write32(0x80001000, 0xDEADBEEF);
+  if (bus.read32(0x80001000) !== 0xDEADBEEF) throw new Error("MEM1 big-endian");
+  bus.write16(0xCC004010, 0x1234);
+  if (bus.read16(0xCC004010) !== 0x1234) throw new Error("MMIO");
+  const cpu = new GekkoCPU(bus);
+  cpu.reset(0x80002000);
+  bus.write32(0x80002000, 0x3860002A); bus.write32(0x80002004, 0x5464043E);
+  cpu.stepInstruction(); cpu.stepInstruction();
+  if (cpu.gpr[4] !== 42) throw new Error("CPU enteros");
+  cpu.fpr[1] = 123.75;
+  cpu.execDecoded(cpu.decode(0x80002008, 0xFC40081E));
+  cpu.execDecoded(cpu.decode(0x8000200C, 0xD8410000));
+  if (bus.read32(cpu.gpr[1] + 4) !== 123) throw new Error("FPU fctiwz");
+  cpu.fpr[2] = 1; cpu.ps1[2] = 2; cpu.fpr[3] = 10; cpu.ps1[3] = 20;
+  cpu.execDecoded(cpu.decode(0x80002010, 0x1082182A));
+  if (cpu.fpr[4] !== 11 || cpu.ps1[4] !== 22) throw new Error("Paired singles");
+  if (gfx && !gfx.gl) throw new Error("WebGL2 no disponible");
+  if (gfx && !gfx.shadersOk) throw new Error("Shaders WebGL2");
+  return true;
+}

@@ -1,0 +1,1289 @@
+/* CubeWasm — Flipper GX: procesador de comandos (FIFO + display lists), decodificador de vértices
+ * (VCD/VAT, directo e indexado), XF (matrices, proyección, viewport, iluminación por vértice y generación
+ * de coordenadas de textura), rasterizador por software con texturas, TEV, prueba alfa, Z y mezcla,
+ * copias EFB→XFB y EFB→textura, y presentación del XFB por WebGL2.
+ *
+ * El rasterizador compila una función JavaScript por cada configuración distinta de TEV/mezcla/Z
+ * (caché por clave), así el bucle por píxel no interpreta registros.
+ *
+ * Texturas indirectas solo en la GPU (gxgl.js). Pendiente: niebla, mipmaps (se usa siempre el nivel 0), líneas y puntos. */
+"use strict";
+
+const _f32 = new Float32Array(1), _u32 = new Uint32Array(_f32.buffer);
+const COMP_SIZE = [1, 1, 2, 2, 4, 4, 4, 4];
+const COL_SIZE = [2, 3, 4, 2, 3, 4, 4, 4];
+/* Vértice transformado: 0 sx, 1 sy, 2 sz, 3 1/w, 4-7 color0 RGBA, 8-11 color1 RGBA, 12-35 (s,t,q)×8, 36-39 clip x,y,z,w */
+const VS = 40, V_CLIP = 36, V_TEX = 12;
+const ZMAX = 16777215;
+
+function rdU16(m, o) { return (m[o] << 8) | m[o + 1]; }
+function rdU32(m, o) { return ((m[o] << 24) | (m[o + 1] << 16) | (m[o + 2] << 8) | m[o + 3]) >>> 0; }
+function rdComp(m, o, fmt) {
+  switch (fmt) {
+    case 0: return m[o];
+    case 1: return (m[o] << 24) >> 24;
+    case 2: return rdU16(m, o);
+    case 3: return (rdU16(m, o) << 16) >> 16;
+    default: _u32[0] = rdU32(m, o); return _f32[0];
+  }
+}
+/* Color de vértice → out[k..k+3] = R,G,B,A (0-255) */
+function rdColorTo(m, o, fmt, out, k) {
+  let r, g, b, a = 255;
+  switch (fmt) {
+    case 0: { const v = rdU16(m, o); r = ((v >> 11) & 31) * 255 / 31; g = ((v >> 5) & 63) * 255 / 63; b = (v & 31) * 255 / 31; break; }
+    case 1: case 2: r = m[o]; g = m[o + 1]; b = m[o + 2]; break;
+    case 3: { const v = rdU16(m, o); r = ((v >> 12) & 15) * 17; g = ((v >> 8) & 15) * 17; b = ((v >> 4) & 15) * 17; a = (v & 15) * 17; break; }
+    case 4: { const v = (m[o] << 16) | (m[o + 1] << 8) | m[o + 2]; r = ((v >> 18) & 63) * 255 / 63; g = ((v >> 12) & 63) * 255 / 63; b = ((v >> 6) & 63) * 255 / 63; a = (v & 63) * 255 / 63; break; }
+    default: r = m[o]; g = m[o + 1]; b = m[o + 2]; a = m[o + 3];
+  }
+  out[k] = r; out[k + 1] = g; out[k + 2] = b; out[k + 3] = a;
+}
+function s11(v) { return ((v & 0x7FF) << 21) >> 21; }
+
+/* ---- Muestreo de texturas (global: lo llaman las funciones de rasterizado generadas) ---- */
+function gxWrap(x, n, mode) {
+  if (mode === 1) { x %= n; return x < 0 ? x + n : x; }
+  if (mode === 2) { const p = n * 2; x %= p; if (x < 0) x += p; return x < n ? x : p - 1 - x; }
+  return x < 0 ? 0 : (x >= n ? n - 1 : x);
+}
+function gxSample(tx, s, t, T) {
+  if (!tx) { T[0] = T[1] = T[2] = T[3] = 255; return; }
+  const w = tx.w, h = tx.h, d = tx.data, mw = tx.mw, mh = tx.mh;
+  if (!(s === s)) s = 0; if (!(t === t)) t = 0;                  // NaN
+  if (tx.lin) {
+    const fx = s * w - 0.5, fy = t * h - 0.5, x0 = Math.floor(fx), y0 = Math.floor(fy);
+    const ax = ((fx - x0) * 256) | 0, ay = ((fy - y0) * 256) | 0;
+    let xa, xb, ya, yb;
+    if (mw >= 0) { xa = x0 & mw; xb = (x0 + 1) & mw; }
+    else if (tx.ws === 0) { xa = x0 < 0 ? 0 : (x0 >= w ? w - 1 : x0); xb = x0 + 1 < 0 ? 0 : (x0 + 1 >= w ? w - 1 : x0 + 1); }
+    else { xa = gxWrap(x0, w, tx.ws); xb = gxWrap(x0 + 1, w, tx.ws); }
+    if (mh >= 0) { ya = (y0 & mh) * w; yb = ((y0 + 1) & mh) * w; }
+    else if (tx.wt === 0) { ya = (y0 < 0 ? 0 : (y0 >= h ? h - 1 : y0)) * w; yb = (y0 + 1 < 0 ? 0 : (y0 + 1 >= h ? h - 1 : y0 + 1)) * w; }
+    else { ya = gxWrap(y0, h, tx.wt) * w; yb = gxWrap(y0 + 1, h, tx.wt) * w; }
+    const c00 = d[ya + xa], c10 = d[ya + xb], c01 = d[yb + xa], c11 = d[yb + xb];
+    if (c00 === c10 && c00 === c01 && c00 === c11) {              // zona uniforme: sin mezcla
+      T[0] = c00 & 255; T[1] = (c00 >>> 8) & 255; T[2] = (c00 >>> 16) & 255; T[3] = c00 >>> 24; return;
+    }
+    const w00 = (256 - ax) * (256 - ay), w10 = ax * (256 - ay), w01 = (256 - ax) * ay, w11 = ax * ay;
+    T[0] = ((c00 & 255) * w00 + (c10 & 255) * w10 + (c01 & 255) * w01 + (c11 & 255) * w11) >>> 16;
+    T[1] = (((c00 >>> 8) & 255) * w00 + ((c10 >>> 8) & 255) * w10 + ((c01 >>> 8) & 255) * w01 + ((c11 >>> 8) & 255) * w11) >>> 16;
+    T[2] = (((c00 >>> 16) & 255) * w00 + ((c10 >>> 16) & 255) * w10 + ((c01 >>> 16) & 255) * w01 + ((c11 >>> 16) & 255) * w11) >>> 16;
+    T[3] = ((c00 >>> 24) * w00 + (c10 >>> 24) * w10 + (c01 >>> 24) * w01 + (c11 >>> 24) * w11) >>> 16;
+  } else {
+    const xi = Math.floor(s * w), yi = Math.floor(t * h);
+    const yy = mh >= 0 ? (yi & mh) : (tx.wt === 0 ? (yi < 0 ? 0 : (yi >= h ? h - 1 : yi)) : gxWrap(yi, h, tx.wt));
+    const xx = mw >= 0 ? (xi & mw) : (tx.ws === 0 ? (xi < 0 ? 0 : (xi >= w ? w - 1 : xi)) : gxWrap(xi, w, tx.ws));
+    const c = d[yy * w + xx];
+    T[0] = c & 255; T[1] = (c >>> 8) & 255; T[2] = (c >>> 16) & 255; T[3] = c >>> 24;
+  }
+}
+
+class FlipperWebGL2 {
+  constructor(canvas, bus) {
+    this.canvas = canvas; this.bus = bus; this.bus.gx = this;
+    this.gl = canvas ? canvas.getContext("webgl2", {
+      alpha: false, antialias: false, depth: false, stencil: false,
+      preserveDrawingBuffer: false, desynchronized: true, powerPreference: "high-performance"
+    }) : null;
+    this.shadersOk = false;
+    this.efbW = 640; this.efbH = 528;
+    this.efb = new Uint8ClampedArray(this.efbW * this.efbH * 4);
+    this.efb32 = new Uint32Array(this.efb.buffer);
+    this.zbuf = new Float32Array(this.efbW * this.efbH);
+    this.xf = new Uint32Array(0x1100); this.xfF = new Float32Array(this.xf.buffer);
+    this.tmem = new Uint8Array(1024 * 1024);
+    this.rasterCache = new Map();
+    this.triBudget = Infinity; // triángulos por frame (tope de seguridad del preset; al superarlo faltan objetos)
+    this.hw = null; this.renderMode = "soft"; this.cmp = null; this.xfbSig = 0;
+    this.resetState();
+    if (this.gl) this.initShaders();
+    this.gpuName = this.detectGpuName();
+  }
+
+  /* Tras cargar un estado guardado: descarta todo lo derivado de los registros y de la RAM. */
+  afterStateLoad() {
+    this.layoutCache = new Map(); this.layoutByVat = new Array(8).fill(null); this.texCache = new Map(); this.texCacheBytes = 0;
+    this.stateDirty = true; this.drawState = null; this.xfbInfo = null; this.dlDepth = 0;
+    if (this.hw) { this.hw.nv = this.hw.nr = this.hw.ni = 0; this.hw.cur = null; this.hw.xfDirty = 0x1FFFF; this.hw.xfWords = this.xf; for (const d of [...this.hw.copies.keys()]) this.hw.dropCopy(d); }
+  }
+
+  resetState() {
+    this.cp = new Uint32Array(256); this.bp = new Uint32Array(256); this.bpMask = 0xFFFFFF;
+    this.xf.fill(0); this.tmem.fill(0);
+    this.tevReg = new Int32Array(16); this.konst = new Int32Array(16);
+    this.cmdLog = new Array(16); this.cmdLogI = 0; this.badOps = 0; this.firstBad = null;
+    this.layoutCache = new Map(); this.layoutByVat = new Array(8).fill(null); this.texCache = new Map(); this.texCacheBytes = 0;
+    this.clearColor = 0xFF170D0A >>> 0; this.clearZ = ZMAX;
+    this.efb32.fill(this.clearColor); this.zbuf.fill(ZMAX);
+    this.gxDrawCount = 0; this.gxPrimCount = 0; this.trisThisFrame = 0; this.trisDropped = 0; this.trisTotal = 0;
+    this.lastCopyAddr = 0; this.copiesSinceShow = 0; this.framesSinceUpload = 99; this.texCopies = 0;
+    this.xfbInfo = null; this.frameNo = 1;
+    this.efbCopies = 0; this.skipEvery = this.skipEvery || 0; this.skipRaster = false;
+    this.modeLabel = "WebGL2 640×480 (Listo)";
+    this.dlDepth = 0;
+    this.stateDirty = true; this.drawState = null; this.scOffX = 0; this.scOffY = 0;
+    if (this.gpuVertices === undefined) this.gpuVertices = true;  // transformación e iluminación de vértices en la GPU (modo gpu)
+    this.texUnits = Array.from({ length: 8 }, () => ({ w: 1, h: 1, data: new Uint32Array([0xFFFFFFFF]), ws: 0, wt: 0, lin: 0, mw: 0, mh: 0, minF: 0, minLod: 0, maxLod: 0, levels: null }));
+    this._va = new Float64Array(64); this._lit = new Float64Array(4);
+  }
+
+  /* Renderizador del EFB: "gpu" (WebGL2, gxgl.js), "soft" (JavaScript) o "compare" (los dos a la vez;
+   * manda el software y en cada frame se mide cuánto difiere la imagen de la GPU). */
+  setRenderer(mode) {
+    if (mode !== "gpu" && mode !== "compare") mode = "soft";
+    if (mode !== "soft" && !this.hw && this.gl && typeof GxHardware === "function") {
+      const hw = new GxHardware(this.gl, this.efbW, this.efbH);
+      if (hw.ok) { this.hw = hw; hw.xfWords = this.xf; } else this.hwError = hw.error;
+    }
+    if (!this.hw) mode = "soft";
+    if (this.hw) {
+      this.hw.flush();
+      if (mode !== "gpu") for (const [dst, c] of [...this.hw.copies]) this.materializeCopy(dst, c);
+      if (mode !== "soft") this.hw.uploadColor(this.efb);       // conserva lo que ya hay pintado
+      if (this.renderMode === "gpu" && mode === "soft") this.hw.readColor(this.efb, 0, this.efbH);
+      this.hw.restoreDefault();
+    }
+    this.renderMode = mode; this.stateDirty = true;
+    this.cmp = mode === "compare" ? { frames: 0, bad: 0, last: 0, worst: 0, buf: new Uint8ClampedArray(this.efb.length) } : null;
+    return mode;
+  }
+  get useHw() { return this.renderMode !== "soft" && this.hw !== null; }
+
+  detectGpuName() {
+    if (!this.gl) return "Sin WebGL2";
+    try {
+      const dbg = this.gl.getExtension("WEBGL_debug_renderer_info");
+      if (dbg) return String(this.gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)).replace(/ANGLE \((.+)\)/, "$1").slice(0, 60);
+    } catch { /* algunos navegadores lo bloquean */ }
+    return this.gl.getParameter(this.gl.RENDERER) || "WebGL2";
+  }
+
+  compileProgram(vsSrc, fsSrc) {
+    const gl = this.gl, comp = (t, s) => { const sh = gl.createShader(t); gl.shaderSource(sh, s); gl.compileShader(sh); return sh; };
+    const p = gl.createProgram(); gl.attachShader(p, comp(gl.VERTEX_SHADER, vsSrc)); gl.attachShader(p, comp(gl.FRAGMENT_SHADER, fsSrc)); gl.linkProgram(p);
+    return p;
+  }
+
+  /* El XFB está en RAM como YUYV (2 píxeles = 4 bytes). Se sube como textura RGBA (un texel = 2 píxeles)
+   * y el shader reconstruye RGB con texelFetch, usando el tamaño real de la última copia al XFB. */
+  initShaders() {
+    const gl = this.gl;
+    this.xfbProg = this.compileProgram(
+      "#version 300 es\nconst vec2 P[4]=vec2[](vec2(-1,-1),vec2(1,-1),vec2(-1,1),vec2(1,1));const vec2 U[4]=vec2[](vec2(0,1),vec2(1,1),vec2(0,0),vec2(1,0));out vec2 vUv;void main(){gl_Position=vec4(P[gl_VertexID],0.0,1.0);vUv=U[gl_VertexID];}",
+      "#version 300 es\nprecision highp float;uniform highp sampler2D uTex;uniform vec2 uSize;in vec2 vUv;out vec4 o;void main(){vec2 p=min(floor(vUv*uSize),uSize-1.0);vec4 t=texelFetch(uTex,ivec2(int(p.x)/2,int(p.y)),0);float Y=(mod(p.x,2.0)<0.5)?t.r:t.b;float y=(Y-0.0625)*1.16438356;float u=t.g-0.5;float v=t.a-0.5;o=vec4(clamp(vec3(y+1.596*v,y-0.3917*u-0.8129*v,y+2.0172*u),0.0,1.0),1.0);}"
+    );
+    this.uSize = gl.getUniformLocation(this.xfbProg, "uSize");
+    this.rgbProg = this.compileProgram(
+      "#version 300 es\nconst vec2 P[4]=vec2[](vec2(-1,-1),vec2(1,-1),vec2(-1,1),vec2(1,1));const vec2 U[4]=vec2[](vec2(0,1),vec2(1,1),vec2(0,0),vec2(1,0));out vec2 vUv;void main(){gl_Position=vec4(P[gl_VertexID],0.0,1.0);vUv=U[gl_VertexID];}",
+      "#version 300 es\nprecision highp float;uniform highp sampler2D uTex;uniform vec2 uSize;in vec2 vUv;out vec4 o;void main(){vec2 p=min(floor(vUv*uSize),uSize-1.0);o=vec4(texelFetch(uTex,ivec2(p),0).rgb,1.0);}"
+    );
+    if (!gl.getProgramParameter(this.rgbProg, gl.LINK_STATUS)) this.rgbProg = null;
+    this.uSizeRgb = this.rgbProg && gl.getUniformLocation(this.rgbProg, "uSize");
+    this.xfbTex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, this.xfbTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    this.texW = 360; this.texH = 576;
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, this.texW, this.texH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    this.shadersOk = !!gl.getProgramParameter(this.xfbProg, gl.LINK_STATUS);
+  }
+
+  /* ---------------- VI: framebuffer externo activo ---------------- */
+  getActiveXfbPhys() {
+    const vi = this.bus.regs.vi;
+    const decode = (hi, lo) => {
+      const reg = (((hi & 0xFFFF) << 16) | (lo & 0xFFFF)) >>> 0;
+      // Bit 28 (POFF): dirección en páginas de 32 bytes; si no, dirección directa de 24 bits
+      let addr = (reg & 0x10000000) ? ((reg & 0x00FFFFFF) << 5) : (reg & 0x00FFFFFF);
+      addr = (addr & 0x01FFFFFF) >>> 0;
+      return (addr > 0 && addr + 640 * 480 * 2 <= MEM1_SIZE) ? addr : 0;
+    };
+    return decode(vi[0x1C >> 1], vi[0x1E >> 1]) || decode(vi[0x24 >> 1], vi[0x26 >> 1]) || this.lastCopyAddr;
+  }
+  /* Geometría del XFB en `addr`: la de la última copia EFB→XFB si coincide; si no, 640×480. */
+  xfbGeometry(addr) {
+    const i = this.xfbInfo;
+    if (i && i.addr === addr) return i;
+    return { addr, w: 640, h: 480, stride: 1280 };
+  }
+
+  /* ---------------- Procesador de comandos ---------------- */
+  /* Llamado por la CPU: consume el write-gather pipe y conserva un comando incompleto para la próxima vez. */
+  processWgpFifo() {
+    const bus = this.bus, end = bus.gxWgpPos;
+    if (end === 0) return;
+    const used = this.runCommands(bus.gxWgp, 0, end);
+    if (used >= end) bus.gxWgpPos = 0;
+    else if (used > 0) { bus.gxWgp.copyWithin(0, used, end); bus.gxWgpPos = end - used; }
+    else if (end >= bus.gxWgp.length - 64) bus.gxWgpPos = 0; // basura que no avanza: descartar
+  }
+
+  /* Devuelve la posición del primer byte no consumido (inicio de un comando incompleto o `end`). */
+  runCommands(m, pos, end) {
+    while (pos < end) {
+      const start = pos, cmd = m[pos++];
+      if (cmd === 0x00 || cmd === 0x44 || cmd === 0x48) continue;           // NOP / métricas / invalidar caché de vértices
+      if (cmd === 0x08) {                                                   // CP
+        if (pos + 5 > end) return start;
+        this.writeCp(m[pos], rdU32(m, pos + 1)); pos += 5; continue;
+      }
+      if (cmd === 0x10) {                                                   // XF
+        if (pos + 4 > end) return start;
+        const hdr = rdU32(m, pos), n = ((hdr >>> 16) & 0xF) + 1, addr = hdr & 0xFFFF;
+        if (pos + 4 + n * 4 > end) return start;
+        for (let i = 0; i < n; i++) this.writeXf(addr + i, rdU32(m, pos + 4 + i * 4));
+        pos += 4 + n * 4; continue;
+      }
+      if (cmd === 0x20 || cmd === 0x28 || cmd === 0x30 || cmd === 0x38) {   // XF indexado (matrices/luces)
+        if (pos + 4 > end) return start;
+        this.loadIndexedXf((cmd - 0x20) >> 3, rdU32(m, pos)); pos += 4; continue;
+      }
+      if (cmd === 0x40) {                                                   // llamar display list
+        if (pos + 8 > end) return start;
+        this.callDisplayList(rdU32(m, pos), rdU32(m, pos + 4)); pos += 8; continue;
+      }
+      if (cmd === 0x61) {                                                   // BP
+        if (pos + 4 > end) return start;
+        this.writeBp(rdU32(m, pos)); pos += 4; continue;
+      }
+      if (cmd >= 0x80 && cmd < 0xC0) {                                      // primitivas
+        if (pos + 2 > end) return start;
+        const count = rdU16(m, pos), L = this.vertexLayout(cmd & 7);
+        if (pos + 2 + count * L.size > end) return start;
+        this.drawPrimitive((cmd >> 3) & 7, m, pos + 2, count, L);
+        this.cmdLog[this.cmdLogI++ & 15] = start | (cmd << 24) >>> 0;
+        pos += 2 + count * L.size; continue;
+      }
+      // opcode desconocido: se salta 1 byte para resincronizar (y se guarda un diagnóstico)
+      this.badOps++;
+      if (!this.firstBad) {
+        const log = []; for (let k = 0; k < 16; k++) { const e = this.cmdLog[(this.cmdLogI + k) & 15]; if (e !== undefined) log.push(e); }
+        this.firstBad = { cmd, at: start, inDl: m !== this.bus.gxWgp, prims: log.map(e => ({ op: (e >>> 24).toString(16), off: e & 0xFFFFFF })),
+          bytes: Array.from(m.slice(Math.max(0, start - 48), start + 8), b => b.toString(16).padStart(2, "0")).join(" ") };
+      }
+    }
+    return pos;
+  }
+
+  callDisplayList(addr, size) {
+    const p = (addr & 0x01FFFFFF) >>> 0;
+    if (this.dlDepth > 3 || size === 0 || p + size > MEM1_SIZE) return;
+    this.dlDepth++;
+    try { this.runCommands(this.bus.mem8, p, p + size); } finally { this.dlDepth--; }
+  }
+
+  writeCp(reg, val) {
+    this.cp[reg] = val >>> 0;
+    if (reg >= 0x50 && reg < 0xA0) this.layoutByVat.fill(null);  // VCD / VAT (layoutCache va por clave: se conserva)
+  }
+  writeXf(addr, val) {
+    if (this.hw !== null && addr < 0x1100) {
+      if (this.hw.nr) this.hw.flush();                                    // el lote crudo pendiente usa la XF de antes
+      this.hw.xfDirty |= 1 << (addr >>> 8);
+    }
+    if (addr < this.xf.length) this.xf[addr] = val >>> 0;
+    if (addr >= 0x1000) this.stateDirty = true;
+  }
+  loadIndexedXf(n, v) {
+    const idx = v >>> 16, size = ((v >>> 12) & 0xF) + 1, addr = v & 0xFFF;
+    const base = (this.cp[0xAC + n] & 0x01FFFFFF) >>> 0, stride = this.cp[0xBC + n] & 0xFFFF;
+    const src = base + idx * stride, mem = this.bus.mem8;
+    if (src + size * 4 > MEM1_SIZE) return;
+    for (let i = 0; i < size; i++) this.writeXf(addr + i, rdU32(mem, src + i * 4));
+  }
+
+  writeBp(v) {
+    if (this.hw !== null && (this.hw.nv || this.hw.ni)) this.hw.flush();                       // el lote pendiente usa el estado de antes
+    const reg = v >>> 24; let val = v & 0xFFFFFF;
+    if (reg === 0xFE) { this.bpMask = val; return; }                          // máscara para la siguiente escritura
+    if (this.bpMask !== 0xFFFFFF) { val = (this.bp[reg] & ~this.bpMask) | (val & this.bpMask); this.bpMask = 0xFFFFFF; }
+    this.bp[reg] = val;
+    switch (reg) {
+      case 0x45: if ((val & 0xFF) === 2) this.bus.peSignalFinish(); return;   // draw done
+      case 0x47: this.bus.peSignalToken(val & 0xFFFF, false); return;          // token
+      case 0x48: this.bus.peSignalToken(val & 0xFFFF, true); return;           // token + interrupción
+      case 0x4F: this.clearColor = ((this.clearColor & 0x00FFFF00) | ((val & 0xFF00) << 16) | (val & 0xFF)) >>> 0; return; // A,R
+      case 0x50: this.clearColor = ((this.clearColor & 0xFF0000FF) | ((val & 0xFF) << 16) | (val & 0xFF00)) >>> 0; return; // G,B
+      case 0x51: this.clearZ = val & ZMAX; return;
+      case 0x52: this.efbCopy(val); return;
+      case 0x65: this.loadTlut(); break;
+    }
+    if (reg >= 0xE0 && reg <= 0xE7) {                                          // registros de color del TEV / constantes
+      const i = ((reg - 0xE0) >> 1) * 4, konst = (val >>> 23) & 1, lo = s11(val), hi = s11(val >>> 12);
+      const dst = konst ? this.konst : this.tevReg;
+      if (konst) { if (reg & 1) { dst[i + 2] = val & 255; dst[i + 1] = (val >>> 12) & 255; } else { dst[i] = val & 255; dst[i + 3] = (val >>> 12) & 255; } }
+      else if (reg & 1) { dst[i + 2] = lo; dst[i + 1] = hi; } else { dst[i] = lo; dst[i + 3] = hi; }
+      return;                                                                   // valores leídos en vivo: no recompila
+    }
+    this.stateDirty = true;
+  }
+
+  /* BP 0x64/0x65: copia una paleta de RAM a la TMEM. */
+  loadTlut() {
+    const src = ((this.bp[0x64] & 0x1FFFFF) << 5) & 0x01FFFFFF, dst = (this.bp[0x65] & 0x3FF) << 9;
+    const len = ((this.bp[0x65] >>> 10) & 0x7FF) * 32, mem = this.bus.mem8;
+    if (!mem || !len) return;
+    const n = Math.min(len, MEM1_SIZE - src, this.tmem.length - dst);
+    if (n > 0) this.tmem.set(mem.subarray(src, src + n), dst);
+  }
+
+  /* ---------------- Vértices ---------------- */
+  vertexLayout(vat) {
+    const cached = this.layoutByVat[vat];
+    if (cached !== null) return cached;
+    return (this.layoutByVat[vat] = this.buildLayout(vat));
+  }
+  buildLayout(vat) {
+    const lo = this.cp[0x50], hi = this.cp[0x60], A = this.cp[0x70 + vat], B = this.cp[0x80 + vat], C = this.cp[0x90 + vat];
+    const key = vat + ":" + lo + ":" + hi + ":" + A + ":" + B + ":" + C;
+    let L = this.layoutCache.get(key);
+    if (L) return L;
+    let off = 0;
+    L = { size: 0, pmidx: -1, tmidx: [-1, -1, -1, -1, -1, -1, -1, -1], posMode: 0, posOff: 0, posCnt: 3, posFmt: 0, posScale: 1,
+          nrmMode: 0, nrmOff: 0, nrmFmt: 0, nrmScale: 1, nrmNbt: 0, nrmIdx3: 0,
+          colMode: [0, 0], colOff: [0, 0], colFmt: [5, 5], tex: [] };
+    if (lo & 1) { L.pmidx = off; off++; }
+    for (let t = 0; t < 8; t++) if (lo & (2 << t)) { L.tmidx[t] = off; off++; }   // índices de matriz de textura
+    L.posMode = (lo >>> 9) & 3; L.posOff = off;
+    L.posCnt = (A & 1) ? 3 : 2; L.posFmt = (A >>> 1) & 7;
+    L.posScale = L.posFmt >= 4 ? 1 : 1 / (1 << ((A >>> 4) & 31));
+    off += L.posMode === 1 ? L.posCnt * COMP_SIZE[L.posFmt] : (L.posMode === 2 ? 1 : (L.posMode === 3 ? 2 : 0));
+    const nm = (lo >>> 11) & 3, nbt = (A >>> 9) & 1, nfmt = (A >>> 10) & 7, idx3 = (A >>> 31) & 1;
+    L.nrmMode = nm; L.nrmOff = off; L.nrmFmt = nfmt; L.nrmNbt = nbt; L.nrmIdx3 = idx3;
+    L.nrmScale = nfmt === 1 || nfmt === 0 ? 1 / 64 : (nfmt === 3 || nfmt === 2 ? 1 / 16384 : 1);
+    if (nm === 1) off += (nbt ? 9 : 3) * COMP_SIZE[nfmt];
+    else if (nm >= 2) off += (nbt && idx3 ? 3 : 1) * (nm === 2 ? 1 : 2);
+    for (let c = 0; c < 2; c++) {
+      const cm = (lo >>> (13 + c * 2)) & 3, cfmt = (A >>> (14 + c * 4)) & 7;
+      L.colMode[c] = cm; L.colOff[c] = off; L.colFmt[c] = cfmt;
+      off += cm === 1 ? COL_SIZE[cfmt] : (cm === 2 ? 1 : (cm === 3 ? 2 : 0));
+    }
+    const texFmt = [
+      [(A >>> 21) & 1, (A >>> 22) & 7, (A >>> 25) & 31], [B & 1, (B >>> 1) & 7, (B >>> 4) & 31], [(B >>> 9) & 1, (B >>> 10) & 7, (B >>> 13) & 31],
+      [(B >>> 18) & 1, (B >>> 19) & 7, (B >>> 22) & 31], [(B >>> 27) & 1, (B >>> 28) & 7, C & 31], [(C >>> 5) & 1, (C >>> 6) & 7, (C >>> 9) & 31],
+      [(C >>> 14) & 1, (C >>> 15) & 7, (C >>> 18) & 31], [(C >>> 23) & 1, (C >>> 24) & 7, (C >>> 27) & 31]
+    ];
+    for (let t = 0; t < 8; t++) {
+      const tm = (hi >>> (t * 2)) & 3, [cnt, fmt, sh] = texFmt[t];
+      L.tex.push({ mode: tm, off, cnt: cnt ? 2 : 1, fmt, scale: fmt >= 4 ? 1 : 1 / (1 << sh) });
+      off += tm === 1 ? (cnt ? 2 : 1) * COMP_SIZE[fmt] : (tm === 2 ? 1 : (tm === 3 ? 2 : 0));
+    }
+    L.size = off;
+    L.decode = this.compileDecoder(L);
+    if (this.layoutCache.size > 4096) this.layoutCache.clear();
+    this.layoutCache.set(key, L);
+    return L;
+  }
+
+  /* Genera un decodificador especializado para este formato de vértice (mismo resultado que decodeVertex). */
+  compileDecoder(L) {
+    const S = [];
+    const rd = (src, p, fmt) => {
+      switch (fmt) {
+        case 0: return `${src}[${p}]`;
+        case 1: return `(${src}[${p}]<<24>>24)`;
+        case 2: return `(${src}[${p}]<<8|${src}[${p}+1])`;
+        case 3: return `((${src}[${p}]<<24|${src}[${p}+1]<<16)>>16)`;
+        default: return `rdComp(${src},${p},4)`;
+      }
+    };
+    const idxExpr = (mode, off) => mode === 2 ? `m[o+${off}]` : `(m[o+${off}]<<8|m[o+${off + 1}])`;
+    const arr = (n, mode, off) => `((g.cp[${0xA0 + n}]&0x01FFFFFF)+${idxExpr(mode, off)}*(g.cp[${0xB0 + n}]&0xFFFF))>>>0`;
+    const sc = v => v === 1 ? "" : "*" + v;
+    S.push("let a=0,p=0;");
+    // posición
+    S.push("va[b+0]=va[b+1]=va[b+2]=0;");
+    if (L.posMode) {
+      const cs = COMP_SIZE[L.posFmt], ps = sc(L.posScale);
+      if (L.posMode === 1) {
+        S.push(`va[b+0]=${rd("m", `o+${L.posOff}`, L.posFmt)}${ps};va[b+1]=${rd("m", `o+${L.posOff + cs}`, L.posFmt)}${ps};`);
+        if (L.posCnt === 3) S.push(`va[b+2]=${rd("m", `o+${L.posOff + 2 * cs}`, L.posFmt)}${ps};`);
+      } else {
+        S.push(`a=${arr(0, L.posMode, L.posOff)};if(a+${cs * 3}<=${MEM1_SIZE}){va[b+0]=${rd("mem", "a", L.posFmt)}${ps};va[b+1]=${rd("mem", `a+${cs}`, L.posFmt)}${ps};` +
+          (L.posCnt === 3 ? `va[b+2]=${rd("mem", `a+${2 * cs}`, L.posFmt)}${ps};` : "") + "}");
+      }
+    }
+    // normal
+    S.push("va[b+39]=0;");
+    if (L.nrmMode) {
+      const cs = COMP_SIZE[L.nrmFmt], ns = sc(L.nrmScale);
+      if (L.nrmMode === 1) S.push(`va[b+3]=${rd("m", `o+${L.nrmOff}`, L.nrmFmt)}${ns};va[b+4]=${rd("m", `o+${L.nrmOff + cs}`, L.nrmFmt)}${ns};va[b+5]=${rd("m", `o+${L.nrmOff + 2 * cs}`, L.nrmFmt)}${ns};va[b+39]=1;`);
+      else S.push(`a=${arr(1, L.nrmMode, L.nrmOff)};if(a+${cs * 3}<=${MEM1_SIZE}){va[b+3]=${rd("mem", "a", L.nrmFmt)}${ns};va[b+4]=${rd("mem", `a+${cs}`, L.nrmFmt)}${ns};va[b+5]=${rd("mem", `a+${2 * cs}`, L.nrmFmt)}${ns};va[b+39]=1;}`);
+    }
+    // colores
+    for (let c = 0; c < 2; c++) {
+      const k = 6 + c * 4, mode = L.colMode[c];
+      S.push(`va[b+${40 + c}]=${mode ? 1 : 0};`);
+      if (mode === 1) S.push(`rdColorTo(m,o+${L.colOff[c]},${L.colFmt[c]},va,b+${k});`);
+      else if (mode >= 2) S.push(`a=${arr(2 + c, mode, L.colOff[c])};if(a+4<=${MEM1_SIZE})rdColorTo(mem,a,${L.colFmt[c]},va,b+${k});else va[b+${k}]=va[b+${k + 1}]=va[b+${k + 2}]=va[b+${k + 3}]=255;`);
+      else S.push(`va[b+${k}]=va[b+${k + 1}]=va[b+${k + 2}]=va[b+${k + 3}]=255;`);
+    }
+    // coordenadas de textura
+    for (let t = 0; t < 8; t++) {
+      const T = L.tex[t], k = 14 + t * 2;
+      if (!T.mode) { S.push(`va[b+${k}]=va[b+${k + 1}]=0;`); continue; }
+      const cs = COMP_SIZE[T.fmt], ts = sc(T.scale);
+      if (T.mode === 1) S.push(`va[b+${k}]=${rd("m", `o+${T.off}`, T.fmt)}${ts};va[b+${k + 1}]=${T.cnt === 2 ? rd("m", `o+${T.off + cs}`, T.fmt) + ts : "0"};`);
+      else S.push(`va[b+${k}]=va[b+${k + 1}]=0;a=${arr(4 + t, T.mode, T.off)};if(a+${cs * T.cnt}<=${MEM1_SIZE}){va[b+${k}]=${rd("mem", "a", T.fmt)}${ts};` +
+        (T.cnt === 2 ? `va[b+${k + 1}]=${rd("mem", `a+${cs}`, T.fmt)}${ts};` : "") + "}");
+    }
+    // índices de matriz
+    S.push("const mA=g.cp[0x30],mB=g.cp[0x40];");
+    S.push(`va[b+30]=${L.pmidx >= 0 ? `m[o+${L.pmidx}]` : "(mA&0x3F)"};`);
+    for (let t = 0; t < 8; t++) S.push(`va[b+${31 + t}]=${L.tmidx[t] >= 0 ? `m[o+${L.tmidx[t]}]` : (t < 4 ? `(mA>>>${6 + t * 6})&0x3F` : `(mB>>>${(t - 4) * 6})&0x3F`)};`);
+    try { return new Function("g", "m", "o", "va", "mem", "b", S.join("\n")); }
+    catch (e) { console.warn("GX: decodificador de vértices", e); return null; }
+  }
+
+  arrayAddr(n, idx) { return ((this.cp[0xA0 + n] & 0x01FFFFFF) + idx * (this.cp[0xB0 + n] & 0xFFFF)) >>> 0; }
+
+  /* Lee los atributos crudos de un vértice en this._va:
+   * 0-2 posición, 3-5 normal, 6-9 color0, 10-13 color1, 14-29 (s,t)×8, 30 índice de matriz de posición,
+   * 31-38 índices de matriz de textura, 39 hay normal, 40 hay color0, 41 hay color1 */
+  decodeVertex(m, o, L) {
+    const va = this._va, mem = this.bus.mem8;
+    va[0] = va[1] = va[2] = 0;
+    if (L.posMode === 1) {
+      const cs = COMP_SIZE[L.posFmt], p = o + L.posOff;
+      va[0] = rdComp(m, p, L.posFmt) * L.posScale; va[1] = rdComp(m, p + cs, L.posFmt) * L.posScale;
+      if (L.posCnt === 3) va[2] = rdComp(m, p + cs * 2, L.posFmt) * L.posScale;
+    } else if (L.posMode >= 2) {
+      const idx = L.posMode === 2 ? m[o + L.posOff] : rdU16(m, o + L.posOff);
+      const a = this.arrayAddr(0, idx), cs = COMP_SIZE[L.posFmt];
+      if (a + cs * 3 <= MEM1_SIZE) {
+        va[0] = rdComp(mem, a, L.posFmt) * L.posScale; va[1] = rdComp(mem, a + cs, L.posFmt) * L.posScale;
+        if (L.posCnt === 3) va[2] = rdComp(mem, a + cs * 2, L.posFmt) * L.posScale;
+      }
+    }
+    va[39] = 0;
+    if (L.nrmMode) {
+      const cs = COMP_SIZE[L.nrmFmt];
+      let src = m, p = o + L.nrmOff;
+      if (L.nrmMode >= 2) { const idx = L.nrmMode === 2 ? m[p] : rdU16(m, p); src = mem; p = this.arrayAddr(1, idx); }
+      if (p + cs * 3 <= src.length) {
+        va[3] = rdComp(src, p, L.nrmFmt) * L.nrmScale; va[4] = rdComp(src, p + cs, L.nrmFmt) * L.nrmScale; va[5] = rdComp(src, p + cs * 2, L.nrmFmt) * L.nrmScale;
+        va[39] = 1;
+      }
+    }
+    for (let c = 0; c < 2; c++) {
+      const k = 6 + c * 4, mode = L.colMode[c];
+      va[40 + c] = mode ? 1 : 0;
+      if (mode === 1) rdColorTo(m, o + L.colOff[c], L.colFmt[c], va, k);
+      else if (mode >= 2) {
+        const idx = mode === 2 ? m[o + L.colOff[c]] : rdU16(m, o + L.colOff[c]), a = this.arrayAddr(2 + c, idx);
+        if (a + 4 <= MEM1_SIZE) rdColorTo(mem, a, L.colFmt[c], va, k); else va[k] = va[k + 1] = va[k + 2] = va[k + 3] = 255;
+      } else va[k] = va[k + 1] = va[k + 2] = va[k + 3] = 255;
+    }
+    for (let t = 0; t < 8; t++) {
+      const T = L.tex[t], k = 14 + t * 2;
+      va[k] = va[k + 1] = 0;
+      if (!T.mode) continue;
+      const cs = COMP_SIZE[T.fmt];
+      let src = m, p = o + T.off;
+      if (T.mode >= 2) { const idx = T.mode === 2 ? m[p] : rdU16(m, p); src = mem; p = this.arrayAddr(4 + t, idx); }
+      if (p + cs * T.cnt > src.length) continue;
+      va[k] = rdComp(src, p, T.fmt) * T.scale;
+      if (T.cnt === 2) va[k + 1] = rdComp(src, p + cs, T.fmt) * T.scale;
+    }
+    const mA = this.cp[0x30], mB = this.cp[0x40];
+    va[30] = L.pmidx >= 0 ? m[o + L.pmidx] : (mA & 0x3F);
+    for (let t = 0; t < 8; t++) {
+      va[31 + t] = L.tmidx[t] >= 0 ? m[o + L.tmidx[t]] : (t < 4 ? (mA >>> (6 + t * 6)) & 0x3F : (mB >>> ((t - 4) * 6)) & 0x3F);
+    }
+  }
+
+  /* Transforma el vértice decodificado: posición, proyección, canales de color (iluminación) y texgen. */
+  transformVertex(V, base) {
+    const va = this._va, xf = this.xfF, xr = this.xf;
+    const x = va[0], y = va[1], z = va[2], pm = va[30];
+    const b = Math.min(pm, 63) * 4;
+    const vx = xf[b] * x + xf[b + 1] * y + xf[b + 2] * z + xf[b + 3];
+    const vy = xf[b + 4] * x + xf[b + 5] * y + xf[b + 6] * z + xf[b + 7];
+    const vz = xf[b + 8] * x + xf[b + 9] * y + xf[b + 10] * z + xf[b + 11];
+    const P = 0x1020;
+    let cx, cy, cz, w;
+    if (xr[0x1026] === 1) { cx = xf[P] * vx + xf[P + 1]; cy = xf[P + 2] * vy + xf[P + 3]; cz = xf[P + 4] * vz + xf[P + 5]; w = 1; }
+    else { cx = xf[P] * vx + xf[P + 1] * vz; cy = xf[P + 2] * vy + xf[P + 3] * vz; cz = xf[P + 4] * vz + xf[P + 5]; w = -vz; }
+    V[base + V_CLIP] = cx; V[base + V_CLIP + 1] = cy; V[base + V_CLIP + 2] = cz; V[base + V_CLIP + 3] = w;
+    this.projectVertex(V, base);
+
+    // Normal en espacio de vista (para iluminación)
+    let nx = 0, ny = 0, nz = 0;
+    const hasN = va[39] === 1;
+    const st = this.drawState;
+    if (hasN && st.anyLighting) {
+      const n = 0x400 + (pm & 31) * 3;
+      nx = xf[n] * va[3] + xf[n + 1] * va[4] + xf[n + 2] * va[5];
+      ny = xf[n + 3] * va[3] + xf[n + 4] * va[4] + xf[n + 5] * va[5];
+      nz = xf[n + 6] * va[3] + xf[n + 7] * va[4] + xf[n + 8] * va[5];
+      const l = Math.sqrt(nx * nx + ny * ny + nz * nz);
+      if (l > 0) { nx /= l; ny /= l; nz /= l; }
+    }
+    // Canales de color
+    for (let ch = 0; ch < 2; ch++) {
+      const k = base + 4 + ch * 4;
+      if (ch >= st.numColorChans) { V[k] = V[k + 1] = V[k + 2] = V[k + 3] = 0; continue; }
+      this.lightChannel(xr[0x100E + ch], xr[0x100C + ch], xr[0x100A + ch], va, 6 + ch * 4, vx, vy, vz, nx, ny, nz, hasN, V, k, false);
+      this.lightChannel(xr[0x1010 + ch], xr[0x100C + ch], xr[0x100A + ch], va, 6 + ch * 4, vx, vy, vz, nx, ny, nz, hasN, V, k, true);
+    }
+    // Generación de coordenadas de textura
+    const nt = st.numTexGens, dual = xr[0x1012] & 1;
+    for (let i = 0; i < nt; i++) {
+      const info = xr[0x1040 + i], proj = (info >>> 1) & 1, ab11 = !((info >>> 2) & 1), type = (info >>> 4) & 7, row = (info >>> 7) & 31;
+      const o = base + V_TEX + i * 3;
+      let s = 0, t = 0, q = 1;
+      if (type === 0) {
+        let a = 0, bb = 0, c = 1;
+        if (row === 0) { a = x; bb = y; c = z; }
+        else if (row === 1) { a = va[3]; bb = va[4]; c = va[5]; }
+        else if (row >= 5 && row <= 12) { a = va[14 + (row - 5) * 2]; bb = va[15 + (row - 5) * 2]; c = 1; }
+        if (ab11) c = 1;
+        const mtx = Math.min(va[31 + i], 63) * 4;
+        s = xf[mtx] * a + xf[mtx + 1] * bb + xf[mtx + 2] * c + xf[mtx + 3];
+        t = xf[mtx + 4] * a + xf[mtx + 5] * bb + xf[mtx + 6] * c + xf[mtx + 7];
+        if (proj) q = xf[mtx + 8] * a + xf[mtx + 9] * bb + xf[mtx + 10] * c + xf[mtx + 11];
+      } else if (type === 1) {                                     // emboss: copia de otra coordenada
+        const src = base + V_TEX + ((info >>> 12) & 7) * 3;
+        s = V[src]; t = V[src + 1]; q = V[src + 2] || 1;
+      } else {                                                     // color0/color1 → (r, g)
+        const c = base + 4 + (type === 3 ? 4 : 0);
+        s = V[c] / 255; t = V[c + 1] / 255;
+      }
+      if (dual && type === 0) {
+        const post = xr[0x1050 + i];
+        if ((post >>> 8) & 1) { const l = Math.sqrt(s * s + t * t + q * q) || 1; s /= l; t /= l; q /= l; }
+        const pmx = 0x500 + (post & 63) * 4;
+        const s2 = xf[pmx] * s + xf[pmx + 1] * t + xf[pmx + 2] * q + xf[pmx + 3];
+        const t2 = xf[pmx + 4] * s + xf[pmx + 5] * t + xf[pmx + 6] * q + xf[pmx + 7];
+        const q2 = xf[pmx + 8] * s + xf[pmx + 9] * t + xf[pmx + 10] * q + xf[pmx + 11];
+        s = s2; t = t2; q = proj ? q2 : 1;
+      }
+      V[o] = s; V[o + 1] = t; V[o + 2] = q;
+    }
+  }
+
+  /* Viewport: coordenadas de clip → pantalla (EFB) y profundidad de 24 bits. */
+  projectVertex(V, base) {
+    const xf = this.xfF, w = V[base + V_CLIP + 3], iw = w !== 0 ? 1 / w : 0;
+    V[base] = xf[0x101D] - 342 - this.scOffX + V[base + V_CLIP] * iw * xf[0x101A];
+    V[base + 1] = xf[0x101E] - 342 - this.scOffY + V[base + V_CLIP + 1] * iw * xf[0x101B];
+    V[base + 2] = xf[0x101F] + V[base + V_CLIP + 2] * iw * xf[0x101C];
+    V[base + 3] = iw;
+  }
+
+  /* Un canal de color (RGB o alfa) con material, ambiente y luces difusas/spot. */
+  lightChannel(ctrl, matReg, ambReg, va, vk, vx, vy, vz, nx, ny, nz, hasN, V, k, alpha) {
+    const c0 = alpha ? 3 : 0, c1 = alpha ? 4 : 3, matV = ctrl & 1;
+    if (!(ctrl & 2)) { for (let i = c0; i < c1; i++) V[k + i] = matV ? va[vk + i] : (matReg >>> (24 - i * 8)) & 255; return; }
+    const lit = this._lit, ambV = ctrl & 0x40;
+    for (let i = c0; i < c1; i++) lit[i] = ambV ? va[vk + i] : (ambReg >>> (24 - i * 8)) & 255;
+    // Atenuación (bits 9-10): 1 = especular, 3 = foco, 0/2 = ninguna
+    const mask = ((ctrl >>> 2) & 15) | (((ctrl >>> 11) & 15) << 4), diffFn = (ctrl >>> 7) & 3, attnFn = (ctrl >>> 9) & 3;
+    const xf = this.xfF, xr = this.xf;
+    for (let li = 0; li < 8; li++) {
+      if (!(mask & (1 << li))) continue;
+      const L = 0x600 + li * 16, col = xr[L + 3];
+      let lx = xf[L + 10] - vx, ly = xf[L + 11] - vy, lz = xf[L + 12] - vz;
+      const dist2 = lx * lx + ly * ly + lz * lz, dist = Math.sqrt(dist2) || 1;
+      lx /= dist; ly /= dist; lz /= dist;
+      let attn = 1;
+      if (attnFn === 3) {                                             // foco: ángulo y distancia
+        const cs = Math.max(0, lx * xf[L + 13] + ly * xf[L + 14] + lz * xf[L + 15]);
+        const ca = Math.max(0, xf[L + 4] + xf[L + 5] * cs + xf[L + 6] * cs * cs);
+        const da = xf[L + 7] + xf[L + 8] * dist + xf[L + 9] * dist2;
+        attn = da > 0 ? ca / da : 0;
+      } else if (attnFn === 1) {                                      // especular: vector medio en "dirección"
+        const nd = hasN ? nx * lx + ny * ly + nz * lz : 1;
+        const ndh = nd >= 0 ? Math.max(0, hasN ? nx * xf[L + 13] + ny * xf[L + 14] + nz * xf[L + 15] : 1) : 0;
+        // K solo se normaliza si hay función difusa; el SDK pone "None" en las luces especulares
+        // (GXInitLightShininess: K = (s/2, 0, 1-s/2)) y normalizar multiplicaba el brillo por |K|
+        const k0 = xf[L + 7], k1 = xf[L + 8], k2 = xf[L + 9], kl = diffFn ? (Math.sqrt(k0 * k0 + k1 * k1 + k2 * k2) || 1) : 1;
+        const ca = Math.max(0, xf[L + 4] + xf[L + 5] * ndh + xf[L + 6] * ndh * ndh);
+        const da = (k0 + k1 * ndh + k2 * ndh * ndh) / kl;
+        attn = da > 0 ? ca / da : 0;
+      }
+      let diff = 1;
+      if (diffFn && hasN) { const d = nx * lx + ny * ly + nz * lz; diff = diffFn === 2 ? Math.max(0, d) : d; }
+      const f = diff * attn;
+      for (let i = c0; i < c1; i++) lit[i] += f * ((col >>> (24 - i * 8)) & 255);
+    }
+    for (let i = c0; i < c1; i++) {
+      const m = matV ? va[vk + i] : (matReg >>> (24 - i * 8)) & 255, l = lit[i];
+      V[k + i] = m * (l < 0 ? 0 : l > 255 ? 255 : l) / 255;
+    }
+  }
+
+
+  /* ---------------- Estado de dibujo (TEV, texturas, PE) ---------------- */
+  prepareDrawState() {
+    this.stateDirty = false;
+    const bp = this.bp, xr = this.xf;
+    const nStages = ((bp[0x00] >>> 10) & 15) + 1;
+    const numTexGens = xr[0x103F] & 15, numColorChans = Math.min(2, xr[0x1009] & 3);
+    const stages = [], usedMaps = new Set(), usedCoords = new Set();
+    let usesC = [false, false];
+    for (let s = 0; s < nStages; s++) {
+      const tref = (bp[0x28 + (s >> 1)] >>> ((s & 1) * 12)) & 0xFFF;
+      const ksel = bp[0xF6 + (s >> 1)];
+      const st = {
+        cenv: bp[0xC0 + s * 2], aenv: bp[0xC1 + s * 2],
+        map: tref & 7, coord: (tref >>> 3) & 7, texEn: (tref >>> 6) & 1, chan: (tref >>> 7) & 7,
+        kc: (ksel >>> (4 + (s & 1) * 10)) & 31, ka: (ksel >>> (9 + (s & 1) * 10)) & 31
+      };
+      const cIn = [(st.cenv >>> 12) & 15, (st.cenv >>> 8) & 15, (st.cenv >>> 4) & 15, st.cenv & 15];
+      const aIn = [(st.aenv >>> 13) & 7, (st.aenv >>> 10) & 7, (st.aenv >>> 7) & 7, (st.aenv >>> 4) & 7];
+      st.usesTex = st.texEn && (cIn.some(v => v === 8 || v === 9) || aIn.includes(4));
+      st.usesRas = cIn.some(v => v === 10 || v === 11) || aIn.includes(5);
+      if (st.usesTex) { usedMaps.add(st.map); usedCoords.add(st.coord); }
+      if (st.usesRas && st.chan < 2) usesC[st.chan] = true;
+      stages.push(st);
+    }
+    const coordProj = [];
+    for (const c of usedCoords) coordProj[c] = c < numTexGens ? (xr[0x1040 + c] >>> 1) & 1 : 0;
+    let anyLighting = false;
+    for (let ch = 0; ch < numColorChans; ch++) if ((xr[0x100E + ch] | xr[0x1010 + ch]) & 2) anyLighting = true;
+    const swaps = [];
+    for (let t = 0; t < 4; t++) {
+      const a = bp[0xF6 + t * 2], b2 = bp[0xF7 + t * 2];
+      swaps.push([a & 3, (a >>> 2) & 3, b2 & 3, (b2 >>> 2) & 3]);
+    }
+    const pe = {
+      alpha: bp[0xF3] & 0xFFFFFF, zmode: bp[0x40] & 0x1F, blend: bp[0x41] & 0xFFFF, dstAlpha: bp[0x42] & 0x1FF,
+      pixFmt: bp[0x43] & 7, zEarly: (bp[0x43] >>> 6) & 1
+    };
+    // Texturas indirectas (agua, calor, distorsión): solo en la GPU. GENMODE[16:18] = etapas indirectas;
+    // RAS1_IREF (0x27) = textura y coordenada de cada una; RAS1_SS0/1 (0x25/0x26) = escala de sus coordenadas;
+    // IND_CMD (0x10+etapa) = cómo desplaza cada etapa TEV sus coordenadas.
+    const nInd = (bp[0x00] >>> 16) & 7;
+    let anyInd = false;
+    const indCmd = stages.map((st, s) => { const c = bp[0x10 + s] & 0x1FFFFF; if (c && st.usesTex) anyInd = true; return st.usesTex ? c : 0; });
+    if (anyInd || stages.some(st => st.usesRas && (st.chan === 5 || st.chan === 6))) {
+      const iref = bp[0x27], ind = { n: nInd, st: [], cmd: indCmd };
+      for (let i = 0; i < nInd && i < 4; i++) {
+        const ssr = bp[0x25 + (i >> 1)] >>> ((i & 1) * 8), map = (iref >>> (i * 6)) & 7, coord = (iref >>> (i * 6 + 3)) & 7;
+        ind.st.push({ map, coord, ss: ssr & 15, ts: (ssr >>> 4) & 15 });
+        usedMaps.add(map); usedCoords.add(coord);
+        if (coordProj[coord] === undefined) coordProj[coord] = coord < numTexGens ? (xr[0x1040 + coord] >>> 1) & 1 : 0;
+      }
+      pe.ind = ind;
+    }
+    const key = JSON.stringify([stages.map(s => [s.cenv, s.aenv, s.usesTex ? s.map : -1, s.usesTex ? s.coord : -1, s.usesRas ? s.chan : -1, s.kc, s.ka]),
+      coordProj, swaps, pe]);
+    const hw = this.useHw ? this.hw : null, soft = !hw || this.renderMode === "compare";
+    let raster = null;
+    if (soft) {
+      raster = this.rasterCache.get(key);
+      if (raster === undefined) {
+        if (this.rasterCache.size > 4000) this.rasterCache.clear();
+        raster = this.compileRaster(stages, coordProj, swaps, pe);
+        this.rasterCache.set(key, raster);
+      }
+    }
+    if (hw) hw.flush();
+    for (const m of usedMaps) this.bindTexture(m);
+    // Scissor (con el desplazamiento de 342 del hardware) y su offset
+    const sc0 = bp[0x20], sc1 = bp[0x21], off = bp[0x59];
+    this.scOffX = off ? (off & 0x3FF) * 2 - 342 : 0; this.scOffY = off ? ((off >>> 10) & 0x3FF) * 2 - 342 : 0;
+    let sx0 = 0, sy0 = 0, sx1 = this.efbW - 1, sy1 = this.efbH - 1;
+    if (sc0 || sc1) {
+      sx0 = Math.max(0, ((sc0 >>> 12) & 0x7FF) - 342 - this.scOffX); sy0 = Math.max(0, (sc0 & 0x7FF) - 342 - this.scOffY);
+      sx1 = Math.min(this.efbW - 1, ((sc1 >>> 12) & 0x7FF) - 342 - this.scOffX); sy1 = Math.min(this.efbH - 1, (sc1 & 0x7FF) - 342 - this.scOffY);
+    }
+    const S = { efb: this.efb32, zb: this.zbuf, W: this.efbW, R: this.tevReg, K: this.konst, tex: this.texUnits, T: new Int32Array(4),
+      x0: sx0, y0: sy0, x1: sx1, y1: sy1, pixels: 0 };
+    let hwOk = false;
+    if (hw) {
+      const blend = pe.blend, zEn = pe.zmode & 1;
+      const writes = ((blend >>> 3) & 1) || ((blend >>> 4) & 1) || (zEn && ((pe.zmode >>> 4) & 1));
+      hwOk = !!writes && hw.setState(key, stages, coordProj, swaps, pe, this.texUnits, S, this.tevReg, this.konst,
+        this.gpuVertices && this.renderMode === "gpu", (bp[0x00] >>> 14) & 3, this.scOffX, this.scOffY);
+      if (hwOk && pe.ind) hw.cur.IM = this.indMatrices();
+    }
+    this.drawState = {
+      raster, hwOk, hwRaw: hwOk && hw.cur.raw, drawable: hw ? hwOk : !!raster, numTexGens, numColorChans, anyLighting, cull: (bp[0x00] >>> 14) & 3, S
+    };
+  }
+
+  /* Matrices indirectas (BP 0x06-0x0E) → 3 × [fila0 (3), fila1 (3)] ya escaladas, y 3 escalas para las dinámicas.
+   * Cada elemento es un entero con signo de 11 bits (1024 = 1,0); la escala es 2^(s-17), con s repartido en 3 registros. */
+  indMatrices() {
+    const bp = this.bp, out = new Float32Array(21), sx = v => ((v << 21) >> 21) / 1024;
+    for (let m = 0; m < 3; m++) {
+      const a = bp[0x06 + m * 3], b = bp[0x07 + m * 3], c = bp[0x08 + m * 3];
+      const sc = Math.pow(2, (((a >>> 22) & 3) | (((b >>> 22) & 3) << 2) | (((c >>> 22) & 3) << 4)) - 17);
+      const ma = sx(a & 0x7FF), mb = sx((a >>> 11) & 0x7FF), mc = sx(b & 0x7FF), md = sx((b >>> 11) & 0x7FF), me = sx(c & 0x7FF), mf = sx((c >>> 11) & 0x7FF);
+      out.set([ma * sc, mc * sc, me * sc, mb * sc, md * sc, mf * sc], m * 6);
+      out[18 + m] = sc;
+    }
+    return out;
+  }
+
+  /* Prepara la unidad de textura `map` (decodifica o reutiliza la caché). */
+  bindTexture(map) {
+    const bp = this.bp, hiB = map >= 4, i = map & 3;
+    const mode0 = bp[(hiB ? 0xA0 : 0x80) + i], img0 = bp[(hiB ? 0xA8 : 0x88) + i], img3 = bp[(hiB ? 0xB4 : 0x94) + i], tl = bp[(hiB ? 0xB8 : 0x98) + i];
+    const w = (img0 & 0x3FF) + 1, h = ((img0 >>> 10) & 0x3FF) + 1, fmt = (img0 >>> 20) & 15;
+    const addr = ((img3 & 0xFFFFFF) << 5) & 0x01FFFFFF;
+    const isCi = fmt === 8 || fmt === 9 || fmt === 10;
+    const tlutOff = (tl & 0x3FF) << 9, tlutFmt = (tl >>> 10) & 3;
+    const unit = this.texUnits[map];
+    unit.ws = mode0 & 3; unit.wt = (mode0 >>> 2) & 3; unit.lin = (mode0 >>> 4) & 1; unit.gpuTex = null;
+    // Filtro de reducción (TEX_MODE0[5:7]) y rango de LOD (TEX_MODE1, en 1/16): con mipmaps, los niveles
+    // siguen al nivel 0 en memoria. Sin ellos, el ruido fino (p. ej. el mar de Sunshine) parpadea en blanco a lo lejos.
+    const mode1 = bp[(hiB ? 0xA4 : 0x84) + i], minF = (mode0 >>> 5) & 7;
+    unit.minF = minF; unit.minLod = (mode1 & 0xFF) / 16; unit.maxLod = ((mode1 >>> 8) & 0xFF) / 16;
+    let nLev = 1;
+    if ((minF & 3) !== 0 && minF !== 3 && minF !== 7 && unit.maxLod > 0) {
+      nLev = Math.min(11, Math.floor(unit.maxLod) + 1);
+      while (nLev > 1 && ((w >>> (nLev - 1)) < 1 && (h >>> (nLev - 1)) < 1)) nLev--;
+    }
+    unit.levels = null;
+    if (this.hw !== null && this.hw.copies.size) {
+      const c = this.hw.copies.get(addr);
+      if (c) {
+        const m = this.bus.mem8, sigOk = ((m[addr] << 24 | m[addr + 1] << 16 | m[addr + 2] << 8 | m[addr + 3]) >>> 0) === c.sig;
+        if (!sigOk) this.hw.dropCopy(addr);                                // la CPU la sobrescribió
+        else if (fmt === c.layout && w === c.w && h === c.h && this.renderMode === "gpu") {
+          c.used = this.hw.frame;
+          unit.w = w; unit.h = h; unit.gpuTex = c.tex; unit.mw = unit.mh = -1; return;
+        } else if (fmt === c.layout && w === c.w && h < c.h && this.renderMode === "gpu") {
+          // Mismo ancho y formato pero menos filas: son las primeras filas de la copia (los bloques van por filas)
+          c.used = this.hw.frame;
+          unit.w = w; unit.h = h; unit.gpuTex = this.hw.cropCopy(c, w, h); unit.mw = unit.mh = -1; return;
+        } else this.materializeCopy(addr, c);                             // otro formato/tamaño: a la RAM
+      }
+    }
+    const size0 = texDataSize(w, h, fmt);
+    if (!size0 || addr + size0 > MEM1_SIZE) { unit.w = unit.h = 1; unit.mw = unit.mh = 0; unit.data = new Uint32Array([0xFFFFFFFF]); return; }
+    let size = size0;
+    for (let l = 1; l < nLev; l++) size += texDataSize(Math.max(1, w >>> l), Math.max(1, h >>> l), fmt);
+    if (addr + size > MEM1_SIZE) { nLev = 1; size = size0; }
+    const key = addr + ":" + w + ":" + h + ":" + fmt + ":" + nLev + (isCi ? ":" + tlutOff + ":" + tlutFmt : "");
+    let e = this.texCache.get(key);
+    if (!e || e.frame !== this.frameNo) {
+      const hash = this.hashRange(this.bus.mem32, addr >>> 2, (addr + size + 3) >>> 2,
+        isCi ? this.hashBytes(this.tmem, tlutOff, Math.min(this.tmem.length, tlutOff + (fmt === 8 ? 32 : fmt === 9 ? 512 : 32768))) : 0);
+      if (!e || e.hash !== hash) {
+        if (e) this.texCacheBytes -= e.data.length * 4;
+        if (this.texCacheBytes > 192 * 1024 * 1024 || this.texCache.size > 4096) { this.texCache.clear(); this.texCacheBytes = 0; }
+        const tlut = isCi ? { mem: this.tmem, off: tlutOff, fmt: tlutFmt } : null;
+        e = { addr, size, hash, frame: this.frameNo, data: decodeGxTexture(this.bus.mem8, addr, w, h, fmt, tlut), levels: null };
+        if (nLev > 1 && this.hw !== null) {
+          // Los mipmaps solo los usa la GPU (el software sigue con el nivel 0)
+          e.levels = [{ w, h, data: e.data }];
+          let a = addr + size0;
+          for (let l = 1; l < nLev; l++) {
+            const lw = Math.max(1, w >>> l), lh = Math.max(1, h >>> l);
+            e.levels.push({ w: lw, h: lh, data: decodeGxTexture(this.bus.mem8, a, lw, lh, fmt, tlut) });
+            a += texDataSize(lw, lh, fmt);
+          }
+        }
+        this.texCache.set(key, e); this.texCacheBytes += e.data.length * 4;
+      }
+      e.frame = this.frameNo;
+    }
+    unit.w = w; unit.h = h; unit.data = e.data; unit.levels = e.levels;
+    // Repetición con tamaño potencia de 2: el ajuste de coordenadas es un simple AND
+    unit.mw = (unit.ws === 1 && (w & (w - 1)) === 0) ? w - 1 : -1;
+    unit.mh = (unit.wt === 1 && (h & (h - 1)) === 0) ? h - 1 : -1;
+  }
+  hashRange(m32, a, b, seed) {
+    let h = (0x811C9DC5 ^ seed) >>> 0;
+    for (let i = a; i < b; i++) h = Math.imul(h ^ m32[i], 0x01000193);
+    return h >>> 0;
+  }
+  hashBytes(m, a, b) {
+    let h = 0x811C9DC5;
+    for (let i = a; i < b; i++) h = Math.imul(h ^ m[i], 0x01000193);
+    return h >>> 0;
+  }
+  invalidateTextures(addr, len) {
+    for (const [k, e] of this.texCache) if (e.addr < addr + len && addr < e.addr + e.size) { this.texCache.delete(k); this.texCacheBytes -= e.data.length * 4; }
+  }
+
+  /* Genera la función que rasteriza un triángulo con esta configuración de TEV/PE.
+   * Firma: (S, V, ia, ib, ic) con ia..ic = índices en V de vértices ya orientados (área > 0). */
+  compileRaster(stages, coordProj, swaps, pe) {
+    const L = [];
+    const usedCoords = Object.keys(coordProj).map(Number);
+    const usesChan = [false, false];
+    for (const s of stages) if (s.usesRas && s.chan < 2) usesChan[s.chan] = true;
+    const needPersp = usedCoords.length > 0 || usesChan[0] || usesChan[1];
+
+    const zEn = pe.zmode & 1, zFn = (pe.zmode >>> 1) & 7, zUpd = (pe.zmode >>> 4) & 1;
+    const aRef0 = pe.alpha & 255, aRef1 = (pe.alpha >>> 8) & 255, aC0 = (pe.alpha >>> 16) & 7, aC1 = (pe.alpha >>> 19) & 7, aLogic = (pe.alpha >>> 22) & 3;
+    const cmp = (fn, a, b) => ["false", `${a}<${b}`, `${a}===${b}`, `${a}<=${b}`, `${a}>${b}`, `${a}!==${b}`, `${a}>=${b}`, "true"][fn];
+    let alphaExpr = null;
+    {
+      const e0 = cmp(aC0, "fA", aRef0), e1 = cmp(aC1, "fA", aRef1);
+      const always = (aLogic === 0 && aC0 === 7 && aC1 === 7) || (aLogic === 1 && (aC0 === 7 || aC1 === 7));
+      if (!always) alphaExpr = aLogic === 0 ? `(${e0})&&(${e1})` : aLogic === 1 ? `(${e0})||(${e1})` : aLogic === 2 ? `(${e0})!==(${e1})` : `(${e0})===(${e1})`;
+    }
+    const earlyZ = zEn && (pe.zEarly || !alphaExpr);
+    const zTest = zEn ? cmp(zFn, "z", "zb[i]") : "true";
+
+    const blend = pe.blend, blendEn = blend & 1, logicEn = (blend >>> 1) & 1, colUpd = (blend >>> 3) & 1, alpUpd = (blend >>> 4) & 1;
+    const dFac = (blend >>> 5) & 7, sFac = (blend >>> 8) & 7, sub = (blend >>> 11) & 1, logicOp = (blend >>> 12) & 15;
+    const hasDstAlpha = pe.pixFmt === 1;
+    if (!colUpd && !alpUpd && !(zEn && zUpd)) return null;          // no escribe nada
+
+    // ---- prólogo ----
+    L.push("const efb=S.efb,zb=S.zb,W=S.W,R=S.R,K=S.K,T=S.T,TX=S.tex;");
+    L.push("const x0=V[ia],y0=V[ia+1],x1=V[ib],y1=V[ib+1],x2=V[ic],y2=V[ic+1];");
+    L.push("const z0=V[ia+2],z1=V[ib+2],z2=V[ic+2];");
+    if (needPersp) L.push("const w0=V[ia+3],w1=V[ib+3],w2=V[ic+3];");
+    L.push("const area=(x1-x0)*(y2-y0)-(x2-x0)*(y1-y0); if(!(area>0))return 0; const inv=1/area;");
+    L.push("let minX=Math.floor(Math.min(x0,x1,x2)),maxX=Math.ceil(Math.max(x0,x1,x2)),minY=Math.floor(Math.min(y0,y1,y2)),maxY=Math.ceil(Math.max(y0,y1,y2));");
+    L.push("if(minX<S.x0)minX=S.x0; if(maxX>S.x1)maxX=S.x1; if(minY<S.y0)minY=S.y0; if(maxY>S.y1)maxY=S.y1; if(minX>maxX||minY>maxY)return 0;");
+    L.push("const A0=-(y2-y1),B0=x2-x1,A1=-(y0-y2),B1=x0-x2,A2=-(y1-y0),B2=x1-x0;");
+    // Regla superior-izquierda: en una arista compartida solo uno de los dos triángulos pinta los píxeles exactos
+    L.push("const t0=(A0>0||(A0===0&&B0>0))?0:1e-7,t1=(A1>0||(A1===0&&B1>0))?0:1e-7,t2=(A2>0||(A2===0&&B2>0))?0:1e-7;");
+    L.push("const px0=minX+0.5,py0=minY+0.5;");
+    L.push("let e0r=B0*(py0-y1)+A0*(px0-x1)-t0,e1r=B1*(py0-y2)+A1*(px0-x2)-t1,e2r=B2*(py0-y0)+A2*(px0-x0)-t2;");
+    const attrs = [];
+    for (let ch = 0; ch < 2; ch++) if (usesChan[ch]) for (const [n, o] of [["r", 0], ["g", 1], ["b", 2], ["a", 3]]) {
+      const k = 4 + ch * 4 + o;
+      L.push(`const C${ch}${n}0=V[ia+${k}]*w0,C${ch}${n}1=V[ib+${k}]*w1,C${ch}${n}2=V[ic+${k}]*w2;`);
+      attrs.push(`let ch${ch}${n}=((b0*C${ch}${n}0+b1*C${ch}${n}1+b2*C${ch}${n}2)*qs+0.5)|0; if(ch${ch}${n}>255)ch${ch}${n}=255; else if(ch${ch}${n}<0)ch${ch}${n}=0;`);
+    }
+    for (const c of usedCoords) {
+      const k = V_TEX + c * 3;
+      for (const [n, o] of [["s", 0], ["t", 1]].concat(coordProj[c] ? [["q", 2]] : [])) {
+        L.push(`const U${c}${n}0=V[ia+${k + o}]*w0,U${c}${n}1=V[ib+${k + o}]*w1,U${c}${n}2=V[ic+${k + o}]*w2;`);
+        attrs.push(`let tc${c}${n}=(b0*U${c}${n}0+b1*U${c}${n}1+b2*U${c}${n}2)*qs;`);
+      }
+      if (coordProj[c]) attrs.push(`if(tc${c}q!==0){tc${c}s/=tc${c}q;tc${c}t/=tc${c}q;}`);
+    }
+    L.push("let n=0;");
+    L.push("for(let y=minY;y<=maxY;y++,e0r+=B0,e1r+=B1,e2r+=B2){");
+    // Tramo de la fila que puede estar dentro del triángulo (con un píxel de margen; el test por píxel decide)
+    L.push("let xs=0,xe=maxX-minX;");
+    for (const k of [0, 1, 2]) {
+      L.push(`if(A${k}>0){const q=Math.ceil(-e${k}r/A${k})-1;if(q>xs)xs=q;}else if(A${k}<0){const q=Math.floor(e${k}r/-A${k})+1;if(q<xe)xe=q;}else if(e${k}r<0)continue;`);
+    }
+    L.push("if(xs>xe)continue;");
+    L.push("let e0=e0r+A0*xs,e1=e1r+A1*xs,e2=e2r+A2*xs,i=y*W+minX+xs;");
+    L.push("for(let x=minX+xs,xm=minX+xe;x<=xm;x++,i++,e0+=A0,e1+=A1,e2+=A2){");
+    L.push("if(e0<0||e1<0||e2<0)continue;");
+    L.push("const b0=e0*inv,b1=e1*inv,b2=e2*inv;");
+    if (zEn) {
+      L.push("let z=(b0*z0+b1*z1+b2*z2)|0; if(z<0)z=0; else if(z>16777215)z=16777215;");
+      if (earlyZ) L.push(`if(!(${zTest}))continue;`);
+    }
+    if (needPersp) L.push("const qs=1/(b0*w0+b1*w1+b2*w2);");
+    L.push(...attrs);
+    // Registros del TEV (valores programados por la CPU al inicio de cada píxel)
+    L.push("let pR=R[0],pG=R[1],pB=R[2],pA=R[3],r0R=R[4],r0G=R[5],r0B=R[6],r0A=R[7],r1R=R[8],r1G=R[9],r1B=R[10],r1A=R[11],r2R=R[12],r2G=R[13],r2B=R[14],r2A=R[15];");
+    L.push("let tR=255,tG=255,tB=255,tA=255,aR=0,aG=0,aB=0,aA=0,kR=0,kG=0,kB=0,kA=0;");
+
+    const KCONST = [255, 223, 191, 159, 128, 96, 64, 32];
+    const kSel = (sel, comp) => {                     // comp 0..3 = R,G,B,A
+      if (sel < 8) return String(KCONST[sel]);
+      if (sel >= 12 && sel <= 15) return `K[${(sel - 12) * 4 + comp}]`;
+      if (sel >= 16) return `K[${((sel - 16) & 3) * 4 + ((sel - 16) >> 2)}]`;
+      return "0";
+    };
+    const RGBA = ["R", "G", "B", "A"];
+    const REG = ["p", "r0", "r1", "r2"];
+    const cIn = (sel, c) => {
+      switch (sel) {
+        case 0: return "p" + c; case 1: return "pA"; case 2: return "r0" + c; case 3: return "r0A";
+        case 4: return "r1" + c; case 5: return "r1A"; case 6: return "r2" + c; case 7: return "r2A";
+        case 8: return "t" + c; case 9: return "tA"; case 10: return "a" + c; case 11: return "aA";
+        case 12: return "255"; case 13: return "128"; case 14: return "k" + c; default: return "0";
+      }
+    };
+    const aIn = sel => ["pA", "r0A", "r1A", "r2A", "tA", "aA", "kA", "0"][sel];
+    const BIAS = ["", "+128", "-128", ""];
+    const scaleExpr = (e, sc) => sc === 1 ? `((${e})<<1)` : sc === 2 ? `((${e})<<2)` : sc === 3 ? `((${e})>>1)` : `(${e})`;
+    const clampExpr = (v, cl) => cl ? `${v}=${v}<0?0:(${v}>255?255:${v});` : `${v}=${v}<-1024?-1024:(${v}>1023?1023:${v});`;
+
+    let lastDest = 0;
+    stages.forEach((st, si) => {
+      L.push(`/* etapa ${si} */`);
+      if (st.usesTex) {
+        const sw = swaps[(st.aenv >>> 2) & 3];
+        L.push(`gxSample(TX[${st.map}],tc${st.coord}s,tc${st.coord}t,T);tR=T[${sw[0]}];tG=T[${sw[1]}];tB=T[${sw[2]}];tA=T[${sw[3]}];`);
+      }
+      if (st.usesRas) {
+        if (st.chan < 2) {
+          const sw = swaps[st.aenv & 3], src = ["ch" + st.chan + "r", "ch" + st.chan + "g", "ch" + st.chan + "b", "ch" + st.chan + "a"];
+          L.push(`aR=${src[sw[0]]};aG=${src[sw[1]]};aB=${src[sw[2]]};aA=${src[sw[3]]};`);
+        } else L.push("aR=aG=aB=aA=0;");
+      }
+      L.push(`kR=${kSel(st.kc, 0)};kG=${kSel(st.kc, 1)};kB=${kSel(st.kc, 2)};kA=${kSel(st.ka, 3)};`);
+      // --- color ---
+      const ce = st.cenv, cd = ce & 15, cc = (ce >>> 4) & 15, cb = (ce >>> 8) & 15, ca = (ce >>> 12) & 15;
+      const cBias = (ce >>> 16) & 3, cOp = (ce >>> 18) & 1, cClamp = (ce >>> 19) & 1, cScale = (ce >>> 20) & 3, cDest = (ce >>> 22) & 3;
+      const ae = st.aenv, ad = (ae >>> 4) & 7, ac = (ae >>> 7) & 7, ab = (ae >>> 10) & 7, aa = (ae >>> 13) & 7;
+      const aBias = (ae >>> 16) & 3, aOp = (ae >>> 18) & 1, aClamp = (ae >>> 19) & 1, aScale = (ae >>> 20) & 3, aDest = (ae >>> 22) & 3;
+      L.push("{");
+      if (cBias !== 3) {
+        for (const c of ["R", "G", "B"]) {
+          L.push(`const c${c}=(${cIn(cc, c)})&255,cc${c}=c${c}+(c${c}>>7);`);
+          L.push(`let v${c}=${scaleExpr(`(${cIn(cd, c)})${cOp ? "-" : "+"}(((${cIn(ca, c)})&255)*(256-cc${c})+((${cIn(cb, c)})&255)*cc${c}>>8)${BIAS[cBias]}`, cScale)};`);
+          L.push(clampExpr("v" + c, cClamp));
+        }
+      } else {
+        const mode = (cScale << 1) | cOp;
+        const a = c => `((${cIn(ca, c)})&255)`, b = c => `((${cIn(cb, c)})&255)`;
+        const pack = f => mode < 2 ? f("R") : mode < 4 ? `(${f("G")}<<8|${f("R")})` : `(${f("B")}<<16|${f("G")}<<8|${f("R")})`;
+        for (const c of ["R", "G", "B"]) {
+          let cond;
+          if (mode >= 6) cond = mode === 6 ? `${a(c)}>${b(c)}` : `${a(c)}===${b(c)}`;
+          else cond = (mode & 1) ? `${pack(a)}===${pack(b)}` : `${pack(a)}>${pack(b)}`;
+          L.push(`let v${c}=(${cIn(cd, c)})+((${cond})?((${cIn(cc, c)})&255):0);`);
+          L.push(clampExpr("v" + c, cClamp));
+        }
+      }
+      // --- alfa ---
+      if (aBias !== 3) {
+        L.push(`const cA=(${aIn(ac)})&255,ccA=cA+(cA>>7);`);
+        L.push(`let vA=${scaleExpr(`(${aIn(ad)})${aOp ? "-" : "+"}(((${aIn(aa)})&255)*(256-ccA)+((${aIn(ab)})&255)*ccA>>8)${BIAS[aBias]}`, aScale)};`);
+      } else {
+        const cond = (aOp ? "===" : ">");
+        L.push(`let vA=(${aIn(ad)})+((((${aIn(aa)})&255)${cond}((${aIn(ab)})&255))?((${aIn(ac)})&255):0);`);
+      }
+      L.push(clampExpr("vA", aClamp));
+      L.push(`${REG[cDest]}R=vR;${REG[cDest]}G=vG;${REG[cDest]}B=vB;${REG[aDest]}A=vA;`);
+      L.push("}");
+      lastDest = [cDest, aDest];
+    });
+    const [fc, fa] = lastDest;
+    L.push(`let fR=${REG[fc]}R,fG=${REG[fc]}G,fB=${REG[fc]}B,fA=${REG[fa]}A;`);
+    for (const c of RGBA) L.push(`if(f${c}<0)f${c}=0;else if(f${c}>255)f${c}=255;`);
+    if (alphaExpr) L.push(`if(!(${alphaExpr}))continue;`);
+    if (zEn && !earlyZ) L.push(`if(!(${zTest}))continue;`);
+    if (zEn && zUpd) L.push("zb[i]=z;");
+    if (colUpd || alpUpd) {
+      L.push("const d=efb[i];");
+      if (blendEn || sub) {
+        L.push(`const dR=d&255,dG=(d>>>8)&255,dB=(d>>>16)&255,dA=${hasDstAlpha ? "d>>>24" : "255"};`);
+        if (sub) {
+          for (const c of RGBA) L.push(`f${c}=d${c}-f${c}; if(f${c}<0)f${c}=0;`);
+        } else {
+          // factor fuente: 0 cero, 1 uno, 2 color destino, 3 1-color destino, 4 alfa fuente, 5 1-alfa fuente, 6 alfa destino, 7 1-alfa destino
+          const sF = c => ["0", "255", "d" + c, "(255-d" + c + ")", "fA", "(255-fA)", "dA", "(255-dA)"][sFac];
+          const dF = c => ["0", "255", "f" + c, "(255-f" + c + ")", "fA", "(255-fA)", "dA", "(255-dA)"][dFac];
+          L.push("const sA_=fA;");
+          for (const c of ["R", "G", "B", "A"]) {
+            const sf = sF(c).replace(/fA/g, "sA_"), df = dF(c).replace(/fA/g, "sA_");
+            L.push(`let o${c}=(f${c}*${sf}+d${c}*${df}+127)/255|0; if(o${c}>255)o${c}=255;`);
+          }
+          for (const c of RGBA) L.push(`f${c}=o${c};`);
+        }
+      } else if (logicEn) {
+        if (logicOp === 0) L.push("fR=fG=fB=fA=0;");
+        else if (logicOp === 5) L.push("continue;");
+        else if (logicOp === 15) L.push("fR=fG=fB=fA=255;");
+        else if (logicOp === 12) L.push("fR=255-fR;fG=255-fG;fB=255-fB;fA=255-fA;");
+      }
+      if (pe.dstAlpha & 0x100) L.push(`fA=${pe.dstAlpha & 255};`);
+      if (!hasDstAlpha) L.push("fA=255;");
+      const rgb = colUpd ? "(fB<<16)|(fG<<8)|fR" : "(d&0xFFFFFF)";
+      const alp = alpUpd ? "(fA<<24)" : "(d&0xFF000000)";
+      L.push(`efb[i]=(${alp}|${rgb})>>>0;`);
+    }
+    L.push("n++;");
+    L.push("}");
+    L.push("}");
+    L.push("return n;");
+    try {
+      return new Function("S", "V", "ia", "ib", "ic", L.join("\n"));
+    } catch (e) {
+      console.error("GX: error al compilar el rasterizador", e, L.join("\n"));
+      return null;
+    }
+  }
+
+  /* ---------------- Primitivas ---------------- */
+  drawPrimitive(prim, m, start, count, L) {
+    this.gxPrimCount++; this.gxDrawCount += count;
+    if (prim >= 5 || count < 3) return;                // líneas / puntos: no se dibujan
+    if (this.xf[0x101A] === 0 && this.xf[0x101B] === 0) return; // sin viewport configurado todavía
+    if (this.stateDirty || !this.drawState) this.prepareDrawState();
+    const st = this.drawState;
+    if (!st.drawable || st.cull === 3) { this.trisTotal += count; return; }
+    const need = (count + 64) * VS;
+    if (!this._V || this._V.length < need) this._V = new Float64Array(Math.max(need, 4096 * VS));
+    if (st.hwRaw) {
+      // Vértices transformados en la GPU: solo se decodifican los atributos al lote
+      const hw = this.hw, base = hw.reserveRaw(count), vb = hw.rawVerts, dec = L.decode || null, mem = this.bus.mem8;
+      for (let i = 0; i < count; i++) {
+        if (dec !== null) dec(this, m, start + i * L.size, vb, mem, (base + i) * hw.rawStride);
+        else { this.decodeVertex(m, start + i * L.size, L); vb.set(this._va.subarray(0, 42), (base + i) * hw.rawStride); }
+      }
+      hw.pushIndices(prim, base, count);
+      const nt = prim <= 1 ? (count >> 2) * 2 : prim === 2 ? (count / 3) | 0 : count - 2;
+      this.trisTotal += nt; this.trisThisFrame += nt;
+      return;
+    }
+    const V = this._V, dec = L.decode || null, va = this._va, mem = this.bus.mem8;
+    for (let i = 0; i < count; i++) {
+      if (dec !== null) dec(this, m, start + i * L.size, va, mem, 0); else this.decodeVertex(m, start + i * L.size, L);
+      this.transformVertex(V, i * VS);
+    }
+    this._vTop = count;                                // vértices extra del recorte van después
+    const tri = (a, b, c) => this.emitTri(a * VS, b * VS, c * VS);
+    if (prim === 0 || prim === 1) { for (let i = 0; i + 3 < count; i += 4) { tri(i, i + 1, i + 2); tri(i, i + 2, i + 3); } }
+    else if (prim === 2) { for (let i = 0; i + 2 < count; i += 3) tri(i, i + 1, i + 2); }
+    else if (prim === 3) { for (let i = 0; i + 2 < count; i++) (i & 1) ? tri(i + 1, i, i + 2) : tri(i, i + 1, i + 2); }
+    else if (prim === 4) { for (let i = 1; i + 1 < count; i++) tri(0, i, i + 1); }
+  }
+
+  /* Recorte contra el plano cercano (z >= -w) y w > 0, luego rasterizado. */
+  emitTri(a, b, c) {
+    this.trisTotal++;
+    if (this.skipRaster) return;                                 // frameskip: este frame no se pinta
+    if (this.trisThisFrame >= this.triBudget) { this.trisDropped++; return; }
+    const V = this._V, inside = o => V[o + V_CLIP + 3] > 1e-6 && V[o + V_CLIP + 2] + V[o + V_CLIP + 3] >= 0;
+    const ia = inside(a), ib = inside(b), ic = inside(c);
+    if (ia && ib && ic) { this.rasterTri(a, b, c); return; }
+    if (!ia && !ib && !ic) return;
+    let poly = [a, b, c];
+    for (const plane of [0, 1]) {
+      const d = o => plane === 0 ? V[o + V_CLIP + 3] - 1e-6 : V[o + V_CLIP + 2] + V[o + V_CLIP + 3];
+      const out = [];
+      for (let k = 0; k < poly.length; k++) {
+        const p = poly[k], q = poly[(k + 1) % poly.length], dp = d(p), dq = d(q);
+        if (dp >= 0) out.push(p);
+        if ((dp >= 0) !== (dq >= 0)) {
+          const t = dp / (dp - dq), n = this.newClipVertex();
+          for (let j = 0; j < VS; j++) V[n + j] = V[p + j] + (V[q + j] - V[p + j]) * t;
+          this.projectVertex(V, n);
+          out.push(n);
+        }
+      }
+      poly = out;
+      if (poly.length < 3) return;
+    }
+    for (let k = 1; k + 1 < poly.length; k++) this.rasterTri(poly[0], poly[k], poly[k + 1]);
+  }
+  newClipVertex() {
+    const o = this._vTop++ * VS;
+    if (o + VS > this._V.length) { const n = new Float64Array(this._V.length * 2); n.set(this._V); this._V = n; }
+    return o;
+  }
+
+  rasterTri(a, b, c) {
+    const V = this._V, st = this.drawState;
+    const area = (V[b] - V[a]) * (V[c + 1] - V[a + 1]) - (V[c] - V[a]) * (V[b + 1] - V[a + 1]);
+    if (!(Math.abs(area) > 1e-9)) return;
+    // Cara frontal = sentido horario en pantalla (área > 0 con y hacia abajo). cull 1 = traseras, 2 = frontales
+    if ((st.cull === 1 && area < 0) || (st.cull === 2 && area > 0)) return;
+    this.trisThisFrame++;
+    if (st.hwOk) { if (area > 0) this.hw.pushTri(V, a, b, c); else this.hw.pushTri(V, a, c, b); }
+    if (st.raster) { if (area > 0) st.raster(st.S, V, a, b, c); else st.raster(st.S, V, a, c, b); }
+  }
+
+  /* ---------------- Copias del EFB (BP 0x52) ---------------- */
+  efbCopy(val) {
+    const tl = this.bp[0x49], wh = this.bp[0x4A];
+    const sx = tl & 0x3FF, sy = (tl >>> 10) & 0x3FF;
+    const w = Math.min(this.efbW - sx, (wh & 0x3FF) + 1), h = Math.min(this.efbH - sy, ((wh >>> 10) & 0x3FF) + 1);
+    const dst = ((this.bp[0x4B] & 0x00FFFFFF) << 5) & 0x01FFFFFF, stride = (this.bp[0x4D] & 0x3FF) * 32;
+    if (w > 0 && h > 0 && this.useHw && !this.skipRaster) {
+      if (this.renderMode === "gpu" && (val & (1 << 14))) {
+        // Copia al XFB: se queda en la GPU; en la RAM solo se escribe una firma para detectar si la CPU lo pisa
+        const yScale = (val & (1 << 10)) && (this.bp[0x4E] & 0x1FF) ? 256 / (this.bp[0x4E] & 0x1FF) : 1;
+        const lines = Math.min(576, Math.max(1, Math.floor(1 + (h - 1) * yScale)));
+        if (dst > 0 && dst + 8 <= MEM1_SIZE) {
+          const x = this.hw.copyToXfb(dst, sx, sy, w, h, lines);
+          const m = this.bus.mem8, sig = (0x43570000 | (++this.xfbSig & 0xFFFF)) >>> 0;
+          x.sig = sig; m[dst] = 0x43; m[dst + 1] = 0x57; m[dst + 2] = (sig >>> 8) & 255; m[dst + 3] = sig & 255;
+          this.lastCopyAddr = dst; this.copiesSinceShow++;
+          this.xfbInfo = { addr: dst, w: w & ~1, h: lines, stride: (this.bp[0x4D] & 0x3FF) * 32 || w * 2, gpu: true };
+        }
+        this.trisThisFrame = 0; this.hw.endFrame();
+        this.efbCopies++; this.frameNo++; this.stateDirty = true;
+        if ((val & (1 << 11))) this.clearEfb(sx, sy, w, h);
+        return;
+      }
+      if (this.renderMode === "gpu" && this.copyEfbToGpuTexture(val, dst, sx, sy, w, h, stride)) {
+        if ((val & (1 << 11))) this.clearEfb(sx, sy, w, h);
+        return;
+      }
+      if (this.renderMode === "gpu") {
+        // Copia a textura: lee de la GPU solo las filas que copia
+        this.hw.readColor(this.efb, sy, h);
+        if ((this.bp[0x43] & 7) !== 1) { const e = this.efb32; for (let i = sy * this.efbW, n = (sy + h) * this.efbW; i < n; i++) e[i] |= 0xFF000000; }
+        if (!(val & (1 << 14)) && (this.bp[0x43] & 7) === 3) this.hw.readDepth(this.zbuf, sy, h);
+      } else if (val & (1 << 14)) this.compareFrame(sx, sy, w, h);
+    }
+    if (w > 0 && h > 0) {
+      if (val & (1 << 14)) {                       // copia al XFB (frame terminado)
+        const yScale = (val & (1 << 10)) && (this.bp[0x4E] & 0x1FF) ? 256 / (this.bp[0x4E] & 0x1FF) : 1;
+        const lines = Math.min(576, Math.max(1, Math.floor(1 + (h - 1) * yScale)));
+        const rowStride = stride || w * 2;
+        // En un frame saltado el EFB todavía tiene el último frame pintado: se copia ese.
+        if (dst > 0) {
+          this.copyEfbToXfb(dst, sx, sy, w, h, lines, yScale, rowStride);
+          this.lastCopyAddr = dst; this.copiesSinceShow++;
+          this.xfbInfo = { addr: dst, w: w & ~1, h: lines, stride: rowStride };
+        }
+        this.trisThisFrame = 0;
+        if (this.hw !== null) this.hw.endFrame();
+        this.efbCopies++; this.frameNo++; this.stateDirty = true;
+        this.skipRaster = this.skipEvery > 0 && this.renderMode !== "gpu" && (this.efbCopies % (this.skipEvery + 1)) !== 0;
+      } else if (dst > 0) {                         // copia a textura (sombras, reflejos, efectos…)
+        // También en frames saltados: si el juego alterna dos texturas de copia (agua, reflejos), saltarla
+        // dejaría una de ellas sin escribir nunca y se vería ruido de memoria sin inicializar.
+        this.copyEfbToTexture(val, dst, sx, sy, w, h, stride);
+      }
+    }
+    if ((val & (1 << 11)) && !this.skipRaster) this.clearEfb(sx, sy, w, h);
+  }
+
+  clearEfb(sx, sy, w, h) {
+    const blend = this.bp[0x41], colUpd = (blend >>> 3) & 1, alpUpd = (blend >>> 4) & 1, zUpd = (this.bp[0x40] >>> 4) & 1;
+    if (this.useHw) {
+      this.hw.clear(sx, sy, Math.min(w, this.efbW - sx), Math.min(h, this.efbH - sy), colUpd, alpUpd, zUpd, this.clearColor, this.clearZ);
+      if (this.renderMode === "gpu") return;
+    }
+    const W = this.efbW, e = this.efb32, zb = this.zbuf, z = this.clearZ;
+    const mask = ((colUpd ? 0x00FFFFFF : 0) | (alpUpd ? 0xFF000000 : 0)) >>> 0, c = this.clearColor & mask;
+    for (let y = sy; y < Math.min(this.efbH, sy + h); y++) {
+      const i0 = y * W + sx, i1 = i0 + Math.min(w, W - sx);
+      if (mask === 0xFFFFFFFF) e.fill(c, i0, i1);
+      else if (mask) for (let i = i0; i < i1; i++) e[i] = ((e[i] & ~mask) | c) >>> 0;
+      if (zUpd) zb.fill(z, i0, i1);
+    }
+  }
+
+  copyEfbToXfb(dst, sx, sy, w, h, lines, yScale, stride) {
+    const m = this.bus.mem8, e = this.efb, W = this.efbW;
+    if (!m) return;
+    lines = Math.min(lines, Math.floor((MEM1_SIZE - dst) / stride));
+    for (let y = 0; y < lines; y++) {
+      const srcY = sy + Math.min(h - 1, Math.floor(y / yScale));
+      const row = (srcY * W + sx) * 4, d0 = dst + y * stride;
+      for (let x = 0; x + 1 < w; x += 2) {
+        const i0 = row + x * 4, i1 = i0 + 4;
+        const r0 = e[i0], g0 = e[i0 + 1], b0 = e[i0 + 2], r1 = e[i1], g1 = e[i1 + 1], b1 = e[i1 + 2];
+        // BT.601 en enteros (rango limitado 16-235 / 16-240)
+        const Y0 = ((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16;
+        const Y1 = ((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16;
+        const ra = (r0 + r1) >> 1, ga = (g0 + g1) >> 1, ba = (b0 + b1) >> 1;
+        const U = ((-38 * ra - 74 * ga + 112 * ba + 128) >> 8) + 128;
+        const V = ((112 * ra - 94 * ga - 18 * ba + 128) >> 8) + 128;
+        const d = d0 + x * 2;
+        m[d] = Y0; m[d + 1] = U; m[d + 2] = Y1; m[d + 3] = V;
+      }
+    }
+    this.bus.notifyRange(dst, lines * stride);
+  }
+
+  /* Copia EFB→textura que se queda en la GPU (ver GxHardware.copyToTexture). En la RAM solo se escribe
+   * una firma en los 4 primeros bytes; bindTexture la reconoce y usa la textura de la GPU. */
+  copyEfbToGpuTexture(val, dst, sx, sy, w, h, stride) {
+    const fmt = ((val >>> 4) & 7) | (((val >>> 3) & 1) << 3), intensity = (val >>> 15) & 1, half = (val >>> 9) & 1;
+    const layout = EFB_COPY_LAYOUT[fmt], pix = this.bp[0x43] & 7, isZ = pix === 3;
+    if (layout === undefined || dst + 4 > MEM1_SIZE) return false;
+    const ow = half ? w >> 1 : w, oh = half ? h >> 1 : h;
+    const e = this.hw.copyToTexture(dst, sx, sy, ow, oh, half, isZ, pix === 1, fmt, intensity && !isZ, layout);
+    if (!e) return false;
+    const [bw, bh, bsz] = TEX_BLOCK[layout];
+    e.stride = stride; e.len = Math.min(MEM1_SIZE - dst, (stride > 0 ? stride : Math.ceil(ow / bw) * bsz) * Math.ceil(oh / bh));
+    const m = this.bus.mem8, sig = (0xC0 << 24 | (++this.xfbSig & 0xFFFFFF)) >>> 0;
+    e.sig = sig; m[dst] = sig >>> 24; m[dst + 1] = (sig >>> 16) & 255; m[dst + 2] = (sig >>> 8) & 255; m[dst + 3] = sig & 255;
+    this.texCopies++;
+    this.invalidateTextures(dst, e.len); this.bus.notifyRange(dst, e.len);
+    return true;
+  }
+  /* Escribe en la RAM una copia que se había quedado en la GPU. */
+  materializeCopy(dst, e) {
+    const px = this.hw.readCopy(e), w = e.w;
+    this.hw.dropCopy(dst);
+    encodeGxTexture(this.bus.mem8, dst, e.w, e.h, e.layout, false, e.stride, (x, y) => px[y * w + x]);
+    this.invalidateTextures(dst, e.len);
+  }
+
+  copyEfbToTexture(val, dst, sx, sy, w, h, stride) {
+    const fmt = ((val >>> 4) & 7) | (((val >>> 3) & 1) << 3), intensity = (val >>> 15) & 1, half = (val >>> 9) & 1;
+    const isZ = (this.bp[0x43] & 7) === 3;
+    const e = this.efb32, zb = this.zbuf, W = this.efbW;
+    const px = isZ
+      ? (x, y) => { const z = zb[y * W + x] | 0; return ((255 << 24) | ((z & 255) << 16) | (((z >>> 8) & 255) << 8) | ((z >>> 16) & 255)) >>> 0; }
+      : (x, y) => e[y * W + x];
+    let src, ow = w, oh = h;
+    if (half) {
+      ow = w >> 1; oh = h >> 1;
+      src = (x, y) => {
+        const X = sx + x * 2, Y = sy + y * 2, a = px(X, Y), b = px(X + 1, Y), c = px(X, Y + 1), d = px(X + 1, Y + 1);
+        let out = 0;
+        for (let s = 0; s < 32; s += 8) out |= ((((a >>> s) & 255) + ((b >>> s) & 255) + ((c >>> s) & 255) + ((d >>> s) & 255) + 2) >> 2) << s;
+        return out >>> 0;
+      };
+    } else src = (x, y) => px(sx + x, sy + y);
+    if (ow <= 0 || oh <= 0) return;
+    const len = encodeGxTexture(this.bus.mem8, dst, ow, oh, fmt, intensity && !isZ, stride, src);
+    this.texCopies++;
+    if (len > 0) { this.invalidateTextures(dst, len); this.bus.notifyRange(dst, len); }
+  }
+
+  /* ---------------- Presentación ---------------- */
+  /* Sube el XFB activo a la GPU y lo dibuja. Si no hubo copias nuevas, solo re-sube cada pocos
+   * frames (por si el juego escribe el XFB con la CPU, p. ej. vídeos). */
+  /* Modo comparación: imagen de la GPU frente a la del software en el rectángulo copiado al XFB. */
+  compareFrame(sx, sy, w, h) {
+    const c = this.cmp, a = c.buf, b = this.efb, W = this.efbW;
+    this.hw.readColor(a, sy, h);
+    let bad = 0;
+    for (let y = sy; y < sy + h; y++) for (let x = sx, i = (y * W + sx) * 4; x < sx + w; x++, i += 4) {
+      if (Math.abs(a[i] - b[i]) > 12 || Math.abs(a[i + 1] - b[i + 1]) > 12 || Math.abs(a[i + 2] - b[i + 2]) > 12) bad++;
+    }
+    c.frames++; c.last = bad / (w * h); if (c.last > c.worst) { c.worst = c.last; c.worstFrame = this.efbCopies; }
+    if (c.last > 0.01) c.bad++;
+    this.hw.uploadColor(this.efb);                                   // la GPU sigue desde la imagen buena
+  }
+
+  renderFrame(isRunning) {
+    const gl = this.gl;
+    if (!gl || !this.shadersOk) return false;
+    if (this.hw !== null) { this.hw.flush(); this.hw.restoreDefault(); }
+    const xfb = this.getActiveXfbPhys();
+    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+    // XFB que se quedó en la GPU (y la CPU no lo ha sobrescrito): se dibuja directamente
+    if (xfb > 0 && this.hw !== null && this.renderMode === "gpu" && this.rgbProg) {
+      // (el VI puede apuntar a la segunda línea del mismo XFB en modo entrelazado)
+      let x = this.hw.xfbs.get(xfb), a = xfb;
+      if (!x) for (const [k, v] of this.hw.xfbs) if (xfb > k && xfb - k <= 2 * 1440) { x = v; a = k; break; }
+      const m = this.bus.mem8;
+      if (x && m[a] === 0x43 && m[a + 1] === 0x57 && ((m[a + 2] << 8) | m[a + 3]) === (x.sig & 0xFFFF)) {
+        gl.useProgram(this.rgbProg);
+        gl.uniform2f(this.uSizeRgb, x.w, x.h);
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, x.tex);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        this.copiesSinceShow = 0;
+        this.modeLabel = "GPU " + hex32(xfb) + " " + x.w + "×" + x.h + " • " + this.trisTotal + " tri";
+        return true;
+      }
+    }
+    if (xfb > 0 && this.bus.mem8) {
+      const g = this.xfbGeometry(xfb);
+      const texels = Math.min(this.texW, g.w >> 1), rows = Math.min(this.texH, g.h), rowTexels = g.stride >> 2;
+      this.framesSinceUpload++;
+      if (this.copiesSinceShow > 0 || this.framesSinceUpload >= 4) {
+        const need = (rows - 1) * g.stride + texels * 4;
+        if (xfb + need <= MEM1_SIZE && texels > 0 && rows > 0) {
+          gl.bindTexture(gl.TEXTURE_2D, this.xfbTex);
+          gl.pixelStorei(gl.UNPACK_ROW_LENGTH, rowTexels);
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, texels, rows, gl.RGBA, gl.UNSIGNED_BYTE, this.bus.mem8.subarray(xfb, xfb + need));
+          gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+        }
+        this.copiesSinceShow = 0; this.framesSinceUpload = 0;
+      }
+      gl.useProgram(this.xfbProg);
+      gl.uniform2f(this.uSize, texels * 2, rows);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.xfbTex);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      this.modeLabel = "XFB " + hex32(xfb) + " " + (texels * 2) + "×" + rows + " • " + this.trisTotal + " tri";
+      return true;
+    }
+    gl.clearColor(0.04, 0.05, 0.09, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    this.modeLabel = isRunning ? "Arrancando… (sin XFB todavía)" : "WebGL2 640×480 (Listo)";
+    return false;
+  }
+}
