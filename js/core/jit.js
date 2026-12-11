@@ -14,7 +14,7 @@ const JIT_HOT_THRESHOLD = 3;   // ejecuciones interpretadas antes de compilar un
 const JIT_LOOP_LIMIT = 256;    // instrucciones máximas en un bucle encadenado antes de volver a mirar interrupciones
 const JIT_H = (() => {
   const f32 = new Float32Array(1), f64 = new Float64Array(1);
-  return { f32, u32: new Uint32Array(f32.buffer), f64, u64: new Uint32Array(f64.buffer), dq: GQR_DEQUANT };
+  return { f32, u32: new Uint32Array(f32.buffer), f64, u64: new Uint32Array(f64.buffer), dq: GQR_DEQUANT, qn: GQR_QUANT };
 })();
 
 function jitCompileBlock(cpu, insns) {
@@ -257,9 +257,23 @@ function jitCompileBlock(cpu, insns) {
       case OP.PSQ_ST: case OP.PSQ_STU: {
         const u = d.kind === OP.PSQ_STU, w = (d.raw >>> 15) & 1, i = (d.raw >>> 12) & 7, off = (d.raw << 20) >> 20;
         const bb = (!u && ra === 0) ? "0" : `g[${ra}]`;
-        src.push(`ea=(${bb}+${off})>>>0;p=(ea-0x80000000)>>>0;t=c.gqr[${i}]&7;if((t===0||t>7||t<4)&&p<${SZ - 7}&&(p&3)===0){H.f32[0]=f[${rd}];v=H.u32[0];m32[p>>>2]=${BS};` +
+        // Cuantizados (u8/u16/s8/s16) en MEM1 o en la caché bloqueada, en línea: los bucles de vértices de RE4
+        // guardan normales en s8 y cada store eran 3-5 llamadas (psqStore → psqWrite → bus.write8/16).
+        // Mismo resultado que psqWrite: truncar, saturar y escribir en big-endian; en la caché bloqueada los de 16 bits
+        // sin alinear, como la memoria (igual que bus.write16).
+        const qs = (X, o) => `v=Math.trunc(${X}*x);if(v!==v)v=0;` +
+          `if(s===4){v=v<0?0:v>255?255:v;if(M===m8){m8[p+${o}]=v;if(cp[(p+${o})>>>${PS}])b.codeWrite(p+${o});}else L8[(ea+${o})&0x3FFF]=v;}` +
+          `else if(s===6){v=(v<-128?-128:v>127?127:v)&255;if(M===m8){m8[p+${o}]=v;if(cp[(p+${o})>>>${PS}])b.codeWrite(p+${o});}else L8[(ea+${o})&0x3FFF]=v;}` +
+          `else{v=s===5?(v<0?0:v>65535?65535:v):((v<-32768?-32768:v>32767?32767:v)&65535);` +
+          `if(M===m8){m8[p+${2 * o}]=v>>>8;m8[p+${2 * o + 1}]=v&255;if(cp[(p+${2 * o})>>>${PS}])b.codeWrite(p+${2 * o});}` +
+          `else{const l=(ea+${2 * o})&0x3FFF;L8[l]=v>>>8;L8[(l+1)&0x3FFF]=v&255;}}`;
+        // (o = 1 es el segundo elemento: un byte más allá en u8/s8 y dos en u16/s16)
+        const qsBoth = (r, w1) => qs(`f[${r}]`, 0) + (w1 ? "" : qs(`q[${r}]`, 1));
+        src.push(`ea=(${bb}+${off})>>>0;p=(ea-0x80000000)>>>0;t=c.gqr[${i}];s=t&7;if(s<4&&p<${SZ - 7}&&(p&3)===0){H.f32[0]=f[${rd}];v=H.u32[0];m32[p>>>2]=${BS};` +
           (w ? "" : `H.f32[0]=q[${rd}];v=H.u32[0];m32[(p>>>2)+1]=${BS};`) +
-          `if(cp[p>>>${PS}])b.codeWrite(p);if(cp[(p+4)>>>${PS}])b.codeWrite(p+4);}else c.psqStore(${rd},ea,${w},${i});` + (u ? `g[${ra}]=ea;` : ""));
+          `if(cp[p>>>${PS}])b.codeWrite(p);if(cp[(p+4)>>>${PS}])b.codeWrite(p+4);}` +
+          `else if(s>=4&&(p<${SZ - 7}||(((ea&0xFFFFC000)>>>0)===0xE0000000&&(ea&0x3FFF)<=0x3FFC))){M=p<${SZ - 7}?m8:L8;x=H.qn[(t>>>8)&0x3F];` +
+          qsBoth(rd, w) + `}else c.psqStore(${rd},ea,${w},${i});` + (u ? `g[${ra}]=ea;` : ""));
         break;
       }
 

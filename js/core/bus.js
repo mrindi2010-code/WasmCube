@@ -136,7 +136,7 @@ class GcBusBridge {
   read16(a) {
     const u = a >>> 0, p = (u & 0x1FFFFFFF) >>> 0;
     if ((u >>> 29) !== 7 && p + 1 < MEM1_SIZE) return ((this.mem8[p] << 8) | this.mem8[p + 1]) >>> 0;
-    if ((u & 0xFFFFC000) >>> 0 === 0xE0000000) { const lp = u & 0x3FFE; return ((this.lc8[lp] << 8) | this.lc8[lp + 1]) >>> 0; }
+    if ((u & 0xFFFFC000) >>> 0 === 0xE0000000) { const lp = u & 0x3FFF; return ((this.lc8[lp] << 8) | this.lc8[(lp + 1) & 0x3FFF]) >>> 0; }  // caché bloqueada: sin alinear, como la memoria
     if ((p & 0xFFFF0000) >>> 0 === 0x0C000000) return this.mmioRead16(p);
     return 0;
   }
@@ -146,7 +146,11 @@ class GcBusBridge {
       if ((p & 3) === 0) return bswap32(this.mem32[p >>> 2]);
       const m = this.mem8; return ((m[p] << 24) | (m[p + 1] << 16) | (m[p + 2] << 8) | m[p + 3]) >>> 0;
     }
-    if ((u & 0xFFFFC000) >>> 0 === 0xE0000000) return bswap32(this.lc32[(u & 0x3FFC) >>> 2]);
+    if ((u & 0xFFFFC000) >>> 0 === 0xE0000000) {
+      if (!(u & 3)) return bswap32(this.lc32[(u & 0x3FFC) >>> 2]);
+      const l = this.lc8, lp = u & 0x3FFF;
+      return ((l[lp] << 24) | (l[(lp + 1) & 0x3FFF] << 16) | (l[(lp + 2) & 0x3FFF] << 8) | l[(lp + 3) & 0x3FFF]) >>> 0;
+    }
     if ((p & 0xFFFF0000) >>> 0 === 0x0C000000) return this.mmioRead32(p) >>> 0;
     return 0;
   }
@@ -167,7 +171,7 @@ class GcBusBridge {
       if (this.codePage[p >>> PAGE_SHIFT]) this.codeWrite(p);
       return;
     }
-    if ((u & 0xFFFFC000) >>> 0 === 0xE0000000) { const lp = u & 0x3FFE; this.lc8[lp] = v >>> 8; this.lc8[lp + 1] = v & 0xFF; return; }
+    if ((u & 0xFFFFC000) >>> 0 === 0xE0000000) { const lp = u & 0x3FFF; this.lc8[lp] = v >>> 8; this.lc8[(lp + 1) & 0x3FFF] = v & 0xFF; return; }
     if ((p & 0xFFFFF000) === 0x0C008000 && this.wgpRam) { this.wgpToRam(v, 2); return; }
     if ((p & 0xFFFFF000) === 0x0C008000 && this.gxWgpPos + 2 <= this.gxWgp.length) {
       this.gxWgp[this.gxWgpPos++] = v >>> 8; this.gxWgp[this.gxWgpPos++] = v & 0xFF; this.devCounts.gx++; return;
@@ -183,7 +187,11 @@ class GcBusBridge {
       if (this.codePage[p >>> PAGE_SHIFT]) this.codeWrite(p);
       return;
     }
-    if ((u & 0xFFFFC000) >>> 0 === 0xE0000000) { this.lc32[(u & 0x3FFC) >>> 2] = bswap32(v); return; }
+    if ((u & 0xFFFFC000) >>> 0 === 0xE0000000) {
+      if (!(u & 3)) { this.lc32[(u & 0x3FFC) >>> 2] = bswap32(v); return; }
+      const l = this.lc8, lp = u & 0x3FFF;
+      l[lp] = v >>> 24; l[(lp + 1) & 0x3FFF] = (v >>> 16) & 0xFF; l[(lp + 2) & 0x3FFF] = (v >>> 8) & 0xFF; l[(lp + 3) & 0x3FFF] = v & 0xFF; return;
+    }
     if ((p & 0xFFFFF000) === 0x0C008000 && this.wgpRam) { this.wgpToRam(v, 4); return; }
     if ((p & 0xFFFFF000) === 0x0C008000 && this.gxWgpPos + 4 <= this.gxWgp.length) {
       const g = this.gxWgp;

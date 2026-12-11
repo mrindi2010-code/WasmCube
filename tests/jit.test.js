@@ -79,10 +79,10 @@ const MID = [
   run(`globalThis.cpu = new GekkoCPU(bus);`);
   const CODE = 0x80200000, DATA = 0x80100000;
   run(`globalThis.__snap = () => ({ g: Array.from(cpu.gpr), f: Array.from(cpu.fpr), p: Array.from(cpu.ps1), cr: cpu.cr, xer: cpu.xer,
-    lr: cpu.lr, ctr: cpu.ctr, pc: cpu.pc, x: [cpu.srr0, cpu.srr1, cpu.hid2, cpu.msr, ...cpu.sprg, ...cpu.gqr], m: bus.mem8.slice(${DATA - 0x80000000 - 0x2000}, ${DATA - 0x80000000 + 0x2000}) });
+    lr: cpu.lr, ctr: cpu.ctr, pc: cpu.pc, x: [cpu.srr0, cpu.srr1, cpu.hid2, cpu.msr, ...cpu.sprg, ...cpu.gqr], m: bus.mem8.slice(${DATA - 0x80000000 - 0x2000}, ${DATA - 0x80000000 + 0x2000}), l: bus.lc8.slice(0, 0x800) });
     globalThis.__load = s => { cpu.gpr.set(s.g); cpu.fpr.set(s.f); cpu.ps1.set(s.p); cpu.cr = s.cr; cpu.xer = s.xer; cpu.lr = s.lr; cpu.ctr = s.ctr;
       cpu.pc = s.pc; if (s.x) { [cpu.srr0, cpu.srr1, cpu.hid2, cpu.msr] = s.x; cpu.sprg.set(s.x.slice(4, 8)); cpu.gqr.set(s.x.slice(8)); }
-      bus.mem8.set(s.m, ${DATA - 0x80000000 - 0x2000}); };`);
+      bus.mem8.set(s.m, ${DATA - 0x80000000 - 0x2000}); bus.lc8.set(s.l, 0); };`);
   const same = (a, b) => a === b || (Number.isNaN(a) && Number.isNaN(b));
   let failed = 0, blocks = 0, compiled = 0;
   const N = +(process.env.N || 3000);
@@ -94,6 +94,7 @@ const MID = [
     // Estado inicial aleatorio
     const g = Array.from({ length: 32 }, () => pick([rnd(), rnd() & 0xFF, 0, 1, 0x80000000, 0xFFFFFFFF, 31, 32]) >>> 0);
     BASES.forEach((r, i) => { g[r] = DATA + i * 64; });
+    if (ri(4) === 0) g[4] = 0xE0000100;               // a veces en la caché bloqueada (RE4 guarda ahí matrices y vértices)
     const fv = () => pick([0, -0, 1.5, -2.25, 3.0e38, 1e-40, (rnd() / 65536) - 32768, Infinity, NaN, 0.5]);
     const st = { g, f: Array.from({ length: 32 }, fv), p: Array.from({ length: 32 }, fv), cr: rnd(), xer: rnd() & 0xE000007F,
       lr: CODE + 0x100, ctr: pick([0, 1, 2, 100, CODE + 0x80]), pc: CODE,
@@ -104,7 +105,8 @@ const MID = [
       for (const k of ["f","p"]) __st[k] = __st[k].map(x => typeof x === "string" ? (x === "-0" ? -0 : Number(x)) : x);
       bus.mem8.fill(0, ${DATA - 0x80000000 - 0x2000}, ${DATA - 0x80000000 + 0x2000}); bus.mem8.set(${JSON.stringify(mem)}, ${DATA - 0x80000000 - 512});
       __st.x = [0x80001234, 0x9032, 0, 0x9032, 11, 22, 33, 44, ...cpu.gqr];
-      __st.m = bus.mem8.slice(${DATA - 0x80000000 - 0x2000}, ${DATA - 0x80000000 + 0x2000});`);
+      __st.m = bus.mem8.slice(${DATA - 0x80000000 - 0x2000}, ${DATA - 0x80000000 + 0x2000});
+      for (let i = 0; i < 0x800; i++) bus.lc8[i] = (i * 167 + ${rnd() & 0xFF}) & 0xFF; __st.l = bus.lc8.slice(0, 0x800);`);
     // Mismo decodificado que el emulador (superbloque)
     run(`globalThis.__insns = cpu.decodeBlock(${CODE});`);
     // Se compila primero: el JIT marca (d._jin) los saltos que resuelve dentro del bloque
@@ -134,6 +136,8 @@ const MID = [
       if (!same(a.p[r], b.p[r])) diffs.push(`ps1_${r}: ${a.p[r]} vs ${b.p[r]}`);
     }
     if (memDiff >= 0) diffs.push("memoria distinta en +" + memDiff);
+    const lcDiff = run(`(() => { for (let i = 0; i < __a.l.length; i++) if (__a.l[i] !== __b.l[i]) return i; return -1; })()`);
+    if (lcDiff >= 0) diffs.push("caché bloqueada distinta en +" + lcDiff);
     if (diffs.length) {
       failed++;
       console.error("FALLO bloque " + it + ":\n  " + run(`__insns.map(d => cpu.disassembleOne(d.pc)).join("\\n  ")`) + "\n  → " + diffs.slice(0, 6).join("; "));

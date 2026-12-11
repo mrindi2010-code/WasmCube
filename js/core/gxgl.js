@@ -16,6 +16,15 @@
 const HW_FLOATS = 36;                 // floats por vértice: x,y,z,1/w, color0, color1, (s,t,q)×8 (= V[0..35])
 const HW_ZMAX = 16777215;
 const RAW_MAX = 65536;
+// Factores de mezcla del GX → GL (6 y 7 = alfa del destino, dependen de si el EFB tiene alfa)
+const BLEND_SRC = [0, 1, 0x0306, 0x0307, 0x0302, 0x0303];   // ZERO ONE DST_COLOR ONE_MINUS_DST_COLOR SRC_ALPHA ONE_MINUS_SRC_ALPHA
+const BLEND_DST = [0, 1, 0x0300, 0x0301, 0x0302, 0x0303];   // ZERO ONE SRC_COLOR ONE_MINUS_SRC_COLOR SRC_ALPHA ONE_MINUS_SRC_ALPHA
+/* ¿Mismos valores? (para no repetir uniforms) */
+function sameInts(a, b) {
+  if (!a || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
 
 class GxHardware {
   constructor(gl, W, H) {
@@ -36,6 +45,7 @@ class GxHardware {
 
   /* Texturas del EFB (color, Z entera y profundidad) al tamaño de la resolución interna. */
   makeEfb() {
+    this.gsOk = false;                                  // toca el estado de GL: flush() lo vuelve a poner
     const gl = this.gl, W = this.W * this.S, H = this.H * this.S;
     const mkTex = (ifmt, fmt, type) => {
       const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
@@ -64,11 +74,12 @@ class GxHardware {
   /* Cambia la resolución interna (1 = nativa 640×528). Lo que había en el EFB se conserva escalado; los XFB
    * de la GPU se rehacen en la siguiente copia. Devuelve la escala aplicada. */
   setScale(k) {
+    this.gsOk = false;                                  // toca el estado de GL: flush() lo vuelve a poner
     k = Math.max(1, Math.min(4, k | 0));
     const gl = this.gl, max = gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) | 0;
     while (k > 1 && (this.W * k > max || this.H * k > max)) k--;
     if (k === this.S || !this.ok) return this.S;
-    this.flush();
+    this.flush(); this.gsOk = false;
     const old = { c: this.colorTex, z: this.zTex, d: this.depthRb, f: this.fbo, S: this.S };
     this.S = k;
     this.makeEfb();
@@ -89,6 +100,7 @@ class GxHardware {
 
   /* Framebuffers a resolución nativa (640×528) para leer el EFB a la RAM o subirlo desde ella con S > 1. */
   native() {
+    this.gsOk = false;                                  // toca el estado de GL: flush() lo vuelve a poner
     if (this.nat) return this.nat;
     const gl = this.gl, W = this.W, H = this.H, n = {};
     const mk = (ifmt, fmt, type) => {
@@ -107,6 +119,7 @@ class GxHardware {
   }
   /* Baja las filas [y0, y0+h) del EFB escalado al framebuffer nativo indicado (adjunto 0 = color, 1 = Z). */
   downsample(att, y0, h) {
+    this.gsOk = false;                                  // toca el estado de GL: flush() lo vuelve a poner
     const gl = this.gl, S = this.S, n = this.native();
     gl.disable(gl.SCISSOR_TEST);
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.fbo); gl.readBuffer(att ? gl.COLOR_ATTACHMENT1 : gl.COLOR_ATTACHMENT0);
@@ -117,6 +130,7 @@ class GxHardware {
   }
 
   init() {
+    this.gsOk = false;                                  // toca el estado de GL: flush() lo vuelve a poner
     const gl = this.gl;
     this.makeEfb();
 
@@ -139,7 +153,7 @@ class GxHardware {
     for (let t = 0; t < 8; t++) ra(4 + t, 2, 6 + t * 2);
     rb(12, 1, RAW_PM); rb(13, 4, RAW_PM + 1); rb(14, 4, RAW_PM + 5); rb(15, 3, RAW_FLAGS);
     gl.bindVertexArray(null);
-    this.xfTex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, this.xfTex);
+    this.xfBound = false; this.xfTex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, this.xfTex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32UI, 64, 17, 0, gl.RGBA_INTEGER, gl.UNSIGNED_INT, null);
 
@@ -608,6 +622,7 @@ void main(){
   finishProgram(key, p, force) {
     const gl = this.gl;
     if (!force && !gl.getProgramParameter(p.prog, this.parallel.COMPLETION_STATUS_KHR)) return null;
+    this.gsOk = false;                                  // enlaza el programa para sus uniforms: flush() lo vuelve a poner
     if (!force) this.pendingPrograms--;
     const prog = p.prog;
     let out = null;
@@ -683,9 +698,15 @@ void main(){
     if (d & 0x11) this.mtxVer++;                       // filas 0x000 (matrices) y 0x400 (normales): uniforms
     if (!this.xfF32 || this.xfF32.buffer !== this.xfWords.buffer)
       this.xfF32 = new Float32Array(this.xfWords.buffer, this.xfWords.byteOffset, this.xfWords.length);
+    // Las filas 0x000 (matrices) y 0x400 (normales) el shader solo las lee como uniforms: no se suben a la textura
+    // (eran casi todas las ~770 subidas por campo de RE4). Las demás, en tramos de filas seguidas.
+    const t = d & ~0x11;
+    if (!t) return;
     gl.activeTexture(gl.TEXTURE8); gl.bindTexture(gl.TEXTURE_2D, this.xfTex);
-    for (let r = 0; r < 17; r++) if (d & (1 << r)) {
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, r, 64, 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, this.xfWords, r * 256);
+    for (let r = 0; r < 17; r++) if (t & (1 << r)) {
+      let e = r; while (e + 1 < 17 && (t & (1 << (e + 1)))) e++;
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, r, 64, e - r + 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, this.xfWords, r * 256);
+      r = e;
     }
     gl.activeTexture(gl.TEXTURE0);
   }
@@ -751,6 +772,25 @@ void main(){
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
     gl.viewport(0, 0, this.W * this.S, this.H * this.S);
   }
+  /* Cambios de estado de flush() con la caché de this.gs (ver flush) */
+  glDepthFunc(f) { const gs = this.gs; if (gs.zf !== f) { this.gl.depthFunc(f); gs.zf = f; } }
+  glDepthMask(on) { const gs = this.gs; if (gs.zm !== on) { this.gl.depthMask(on); gs.zm = on; } }
+  glColorMask(rgb, a) {
+    const gs = this.gs, k = (rgb ? 1 : 0) | (a ? 2 : 0);
+    if (gs.cm !== k) { this.gl.colorMask(rgb, rgb, rgb, a); gs.cm = k; }
+  }
+  glDrawBuffers(col, z) {
+    const gs = this.gs, k = (col ? 1 : 0) | (z ? 2 : 0);
+    if (gs.db !== k) { const gl = this.gl; gl.drawBuffers([col ? gl.COLOR_ATTACHMENT0 : gl.NONE, z ? gl.COLOR_ATTACHMENT1 : gl.NONE]); gs.db = k; }
+  }
+  /* eq = 0: sin mezcla */
+  glBlend(eq, src, dst) {
+    const gs = this.gs, gl = this.gl;
+    if (!eq) { if (gs.bOn !== false) { gl.disable(gl.BLEND); gs.bOn = false; } return; }
+    if (gs.bOn !== true) { gl.enable(gl.BLEND); gs.bOn = true; }
+    if (gs.bEq !== eq) { gl.blendEquation(eq); gs.bEq = eq; }
+    if (gs.bS !== src || gs.bD !== dst) { gl.blendFunc(src, dst); gs.bS = src; gs.bD = dst; }
+  }
 
   /* Pinta el lote acumulado con el estado actual. */
   flush() {
@@ -758,11 +798,19 @@ void main(){
     this.nv = 0; this.nr = 0; this.ni = 0;
     if (!n || !cur) return;
     const gl = this.gl, pe = cur.pe, p = cur.prog;
-    this.bindEfb();
-    gl.useProgram(p.prog);
-    gl.uniform1iv(p.uR, cur.R); gl.uniform1iv(p.uK, cur.K); gl.uniform2f(p.uHalf, this.W / 2, this.H / 2);
-    if (p.uIM && cur.IM) gl.uniform1fv(p.uIM, cur.IM);
-    if (p.uFog && cur.fog) { const f = cur.fog; gl.uniform3f(p.uFog, f[0], f[1], f[2]); gl.uniform3f(p.uFogC, f[3], f[4], f[5]); }
+    // Estado de GL ya puesto por el flush anterior (RE4 hace ~440 dibujos por campo y antes eran ~29 llamadas a
+    // WebGL por dibujo, cada una con su coste fijo en el navegador). Solo se llama a GL si el valor cambia; cualquier
+    // otro método que toque el estado pone gsOk = false y aquí se vuelve a poner todo.
+    if (!this.gsOk) { this.gs = { unit: 0 }; this.gsOk = true; }
+    const gs = this.gs, S = this.S, vw = this.W * S, vh = this.H * S;
+    if (gs.fbo !== this.fbo || gs.vw !== vw || gs.vh !== vh) { this.bindEfb(); gs.fbo = this.fbo; gs.vw = vw; gs.vh = vh; }
+    if (gs.prog !== p.prog) { gl.useProgram(p.prog); gs.prog = p.prog; }
+    // Uniforms: viven en cada programa, así que se recuerdan en él (no los cambia nadie más)
+    if (!sameInts(p.lR, cur.R)) { gl.uniform1iv(p.uR, cur.R); p.lR = Array.from(cur.R); }
+    if (!sameInts(p.lK, cur.K)) { gl.uniform1iv(p.uK, cur.K); p.lK = Array.from(cur.K); }
+    if (p.lHw !== this.W || p.lHh !== this.H) { gl.uniform2f(p.uHalf, this.W / 2, this.H / 2); p.lHw = this.W; p.lHh = this.H; }
+    if (p.uIM && cur.IM && !sameInts(p.lIM, cur.IM)) { gl.uniform1fv(p.uIM, cur.IM); p.lIM = Array.from(cur.IM); }
+    if (p.uFog && cur.fog && !sameInts(p.lFog, cur.fog)) { const f = cur.fog; gl.uniform3f(p.uFog, f[0], f[1], f[2]); gl.uniform3f(p.uFogC, f[3], f[4], f[5]); p.lFog = Array.from(f); }
     const U = cur.U;
     if (U && p.uberU !== U) {
       // Configuración del TEV para el shader universal (solo cuando cambia)
@@ -776,46 +824,49 @@ void main(){
     for (let i = 0; i < cur.tex.length; i += 2) ts[i >> 1] = this.glTexture(cur.tex[i + 1]);
     for (let i = 0; i < cur.tex.length; i += 2) {
       const m = cur.tex[i], u = cur.tex[i + 1], t = ts[i >> 1], smp = this.samplerFor(u);
-      if (ut[m] !== t) { gl.activeTexture(gl.TEXTURE0 + m); gl.bindTexture(gl.TEXTURE_2D, t); ut[m] = t; }
+      if (ut[m] !== t) { if (gs.unit !== m) { gl.activeTexture(gl.TEXTURE0 + m); gs.unit = m; } gl.bindTexture(gl.TEXTURE_2D, t); ut[m] = t; }
       if (this.unitSmp[m] !== smp) { gl.bindSampler(m, smp); this.unitSmp[m] = smp; }
     }
     if (U) {
       // El shader universal declara las 8 unidades: las que no usa esta configuración, con la textura blanca
       // (así nunca queda enlazada la Z entera de una copia ni el propio EFB)
       for (let m = 0; m < 8; m++) if (!U.maps.includes(m) && ut[m] !== this.white) {
-        gl.activeTexture(gl.TEXTURE0 + m); gl.bindTexture(gl.TEXTURE_2D, this.white); ut[m] = this.white;
+        if (gs.unit !== m) { gl.activeTexture(gl.TEXTURE0 + m); gs.unit = m; }
+        gl.bindTexture(gl.TEXTURE_2D, this.white); ut[m] = this.white;
         if (this.unitSmp[m] !== null) { gl.bindSampler(m, null); this.unitSmp[m] = null; }
       }
     }
-    gl.activeTexture(gl.TEXTURE0);
+    if (gs.unit !== 0) { gl.activeTexture(gl.TEXTURE0); gs.unit = 0; }   // el resto del código cuenta con la unidad 0
     // Scissor
-    const sc = cur.sc;
-    const S = this.S;
-    gl.enable(gl.SCISSOR_TEST); gl.scissor(sc.x0 * S, sc.y0 * S, Math.max(0, sc.x1 - sc.x0 + 1) * S, Math.max(0, sc.y1 - sc.y0 + 1) * S);
+    const sc = cur.sc, sx = sc.x0 * S, sy = sc.y0 * S, sw = Math.max(0, sc.x1 - sc.x0 + 1) * S, sh = Math.max(0, sc.y1 - sc.y0 + 1) * S;
+    if (gs.scOn !== true) { gl.enable(gl.SCISSOR_TEST); gs.scOn = true; }
+    if (gs.sx !== sx || gs.sy !== sy || gs.sw !== sw || gs.sh !== sh) { gl.scissor(sx, sy, sw, sh); gs.sx = sx; gs.sy = sy; gs.sw = sw; gs.sh = sh; }
     // Profundidad
-    if (cur.zEn) { gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.NEVER + ((pe.zmode >>> 1) & 7)); gl.depthMask(!!cur.zUpd); }
-    else gl.disable(gl.DEPTH_TEST);
+    if (cur.zEn) {
+      if (gs.zOn !== true) { gl.enable(gl.DEPTH_TEST); gs.zOn = true; }
+      this.glDepthFunc(gl.NEVER + ((pe.zmode >>> 1) & 7)); this.glDepthMask(!!cur.zUpd);
+    } else if (gs.zOn !== false) { gl.disable(gl.DEPTH_TEST); gs.zOn = false; }
     // Destinos: color (si escribe color o alfa) y la copia entera de la Z (si actualiza Z)
-    gl.drawBuffers([(cur.colUpd || cur.alpUpd) ? gl.COLOR_ATTACHMENT0 : gl.NONE, cur.zUpd ? gl.COLOR_ATTACHMENT1 : gl.NONE]);
+    this.glDrawBuffers(cur.colUpd || cur.alpUpd, cur.zUpd);
     // (con el color desactivado la máscara se deja abierta: también afecta al adjunto de la Z)
-    if (cur.colUpd || cur.alpUpd) gl.colorMask(!!cur.colUpd, !!cur.colUpd, !!cur.colUpd, !!cur.alpUpd);
-    else gl.colorMask(true, true, true, true);
+    if (cur.colUpd || cur.alpUpd) this.glColorMask(!!cur.colUpd, !!cur.alpUpd); else this.glColorMask(true, true);
     // Mezcla
     const blend = pe.blend, blendEn = blend & 1, sub = (blend >>> 11) & 1;
-    if (sub) {
-      gl.enable(gl.BLEND); gl.blendEquation(gl.FUNC_REVERSE_SUBTRACT); gl.blendFunc(gl.ONE, gl.ONE);
-    } else if (blendEn) {
+    if (sub) this.glBlend(gl.FUNC_REVERSE_SUBTRACT, gl.ONE, gl.ONE);
+    else if (blendEn) {
       const dA1 = cur.hasDstAlpha ? gl.DST_ALPHA : gl.ONE, dA0 = cur.hasDstAlpha ? gl.ONE_MINUS_DST_ALPHA : gl.ZERO;
-      const S = [gl.ZERO, gl.ONE, gl.DST_COLOR, gl.ONE_MINUS_DST_COLOR, gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, dA1, dA0];
-      const D = [gl.ZERO, gl.ONE, gl.SRC_COLOR, gl.ONE_MINUS_SRC_COLOR, gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, dA1, dA0];
-      gl.enable(gl.BLEND); gl.blendEquation(gl.FUNC_ADD); gl.blendFunc(S[(blend >>> 8) & 7], D[(blend >>> 5) & 7]);
-    } else gl.disable(gl.BLEND);
+      const sf = (blend >>> 8) & 7, df = (blend >>> 5) & 7;
+      this.glBlend(gl.FUNC_ADD, sf === 6 ? dA1 : sf === 7 ? dA0 : BLEND_SRC[sf], df === 6 ? dA1 : df === 7 ? dA0 : BLEND_DST[df]);
+    } else this.glBlend(0, 0, 0);
 
     let draw;
     if (raw) {
       this.syncXf();
-      gl.activeTexture(gl.TEXTURE8); gl.bindTexture(gl.TEXTURE_2D, this.xfTex); gl.bindSampler(8, null); gl.activeTexture(gl.TEXTURE0);
-      gl.uniform2f(p.uScOff, cur.scOffX, cur.scOffY);
+      if (!this.xfBound) {                               // la unidad 8 es solo de la memoria XF: se enlaza una vez
+        gl.activeTexture(gl.TEXTURE8); gl.bindTexture(gl.TEXTURE_2D, this.xfTex); gl.bindSampler(8, null); gl.activeTexture(gl.TEXTURE0);
+        this.xfBound = true;
+      }
+      if (p.lSx !== cur.scOffX || p.lSy !== cur.scOffY) { gl.uniform2f(p.uScOff, cur.scOffX, cur.scOffY); p.lSx = cur.scOffX; p.lSy = cur.scOffY; }
       if (p.mtxVer !== this.mtxVer) {
         // Matrices de posición/textura y normales como uniforms: se indexan por vértice, y leerlas de la textura XF
         // con un índice por vértice fallaba en gráficas Intel (modelos con varias matrices salían en "rayos")
@@ -824,29 +875,32 @@ void main(){
         if (p.uNM) gl.uniform3fv(p.uNM, this.xfF32.subarray(0x400, 0x400 + 102));
       }
       // Caras: frontal = área > 0 en coordenadas del EFB = antihorario en las de ventana (y del EFB = y de ventana)
-      if (cur.cull === 1 || cur.cull === 2) { gl.enable(gl.CULL_FACE); gl.frontFace(gl.CCW); gl.cullFace(cur.cull === 1 ? gl.BACK : gl.FRONT); }
-      else gl.disable(gl.CULL_FACE);
-      gl.bindVertexArray(this.rawVao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.rawVbo);
+      if (cur.cull === 1 || cur.cull === 2) {
+        if (gs.cull !== true) { gl.enable(gl.CULL_FACE); gl.frontFace(gl.CCW); gs.cull = true; }
+        const face = cur.cull === 1 ? gl.BACK : gl.FRONT;
+        if (gs.face !== face) { gl.cullFace(face); gs.face = face; }
+      } else if (gs.cull !== false) { gl.disable(gl.CULL_FACE); gs.cull = false; }
+      if (gs.vao !== this.rawVao) { gl.bindVertexArray(this.rawVao); gs.vao = this.rawVao; }
+      if (gs.vbo !== this.rawVbo) { gl.bindBuffer(gl.ARRAY_BUFFER, this.rawVbo); gs.vbo = this.rawVbo; }
       gl.bufferData(gl.ARRAY_BUFFER, this.rawVerts.subarray(0, nr * RAW_FLOATS), gl.STREAM_DRAW);
       gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, this.rawIdx.subarray(0, n), gl.STREAM_DRAW);
       draw = () => gl.drawElements(gl.TRIANGLES, n, gl.UNSIGNED_INT, 0);
     } else {
-      gl.disable(gl.CULL_FACE);
-      gl.bindVertexArray(this.vao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+      if (gs.cull !== false) { gl.disable(gl.CULL_FACE); gs.cull = false; }
+      if (gs.vao !== this.vao) { gl.bindVertexArray(this.vao); gs.vao = this.vao; }
+      if (gs.vbo !== this.vbo) { gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo); gs.vbo = this.vbo; }
       gl.bufferData(gl.ARRAY_BUFFER, this.verts.subarray(0, n * HW_FLOATS), gl.STREAM_DRAW);
       draw = () => gl.drawArrays(gl.TRIANGLES, 0, n);
     }
-    gl.uniform1f(p.uConstA, -1);
-    if (cur.constA >= 0) gl.colorMask(!!cur.colUpd, !!cur.colUpd, !!cur.colUpd, false);
+    if (p.lCA !== -1) { gl.uniform1f(p.uConstA, -1); p.lCA = -1; }
+    if (cur.constA >= 0) this.glColorMask(!!cur.colUpd, false);
     draw();
     if (cur.constA >= 0) {
       // Misma geometría y prueba alfa; solo escribe la alfa constante donde pintó la primera pasada
-      gl.uniform1f(p.uConstA, cur.constA);
-      gl.colorMask(false, false, false, true); gl.disable(gl.BLEND); gl.depthMask(false);
-      gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.NONE]);
-      if (cur.zEn && cur.zUpd) gl.depthFunc(gl.EQUAL);
+      gl.uniform1f(p.uConstA, cur.constA); p.lCA = cur.constA;
+      this.glColorMask(false, true); this.glBlend(0, 0, 0); this.glDepthMask(false);
+      this.glDrawBuffers(true, false);
+      if (cur.zEn && cur.zUpd) this.glDepthFunc(gl.EQUAL);
       draw();
     }
     this.draws++;
@@ -855,7 +909,8 @@ void main(){
 
   /* Borrado de un rectángulo del EFB (copia con "clear"). */
   clear(sx, sy, w, h, color, alpha, z, rgba, zval) {
-    this.flush();
+    this.gsOk = false;                                  // toca el estado de GL: flush() lo vuelve a poner
+    this.flush(); this.gsOk = false;
     const gl = this.gl;
     this.bindEfb();
     gl.enable(gl.SCISSOR_TEST); gl.scissor(sx * this.S, sy * this.S, w * this.S, h * this.S);
@@ -874,7 +929,8 @@ void main(){
 
   /* Lee las filas [y0, y0+h) del EFB a `efb8` (RGBA, 640 de ancho). */
   readColor(efb8, y0, h) {
-    this.flush();
+    this.gsOk = false;                                  // toca el estado de GL: flush() lo vuelve a poner
+    this.flush(); this.gsOk = false;
     const gl = this.gl;
     if (this.S > 1) this.downsample(0, y0, h);
     else { gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo); gl.readBuffer(gl.COLOR_ATTACHMENT0); }
@@ -882,7 +938,8 @@ void main(){
     if (this.S > 1) gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
   }
   readDepth(zbuf, y0, h) {
-    this.flush();
+    this.gsOk = false;                                  // toca el estado de GL: flush() lo vuelve a poner
+    this.flush(); this.gsOk = false;
     const gl = this.gl, tmp = new Uint32Array(this.W * h * 4);
     if (this.S > 1) this.downsample(1, y0, h);
     else { gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo); gl.readBuffer(gl.COLOR_ATTACHMENT1); }
@@ -893,7 +950,8 @@ void main(){
   }
   /* Sube el EFB de la CPU (al cambiar de renderizador o en el modo de comparación). */
   uploadColor(efb8) {
-    this.flush();
+    this.gsOk = false;                                  // toca el estado de GL: flush() lo vuelve a poner
+    this.flush(); this.gsOk = false;
     const gl = this.gl;
     this.invalidateUnits();
     if (this.S > 1) {
@@ -916,7 +974,8 @@ void main(){
   /* Copia EFB→XFB sin pasar por la CPU: el rectángulo (con el escalado vertical) va a una textura
    * propia de esa dirección del XFB, que la presentación dibuja directamente. */
   copyToXfb(addr, sx, sy, w, h, lines) {
-    this.flush();
+    this.gsOk = false;                                  // toca el estado de GL: flush() lo vuelve a poner
+    this.flush(); this.gsOk = false;
     const gl = this.gl;
     let x = this.xfbs.get(addr);
     const S = this.S;
@@ -950,6 +1009,7 @@ void main(){
    * gpu.js la usa directamente si el juego la lee con el mismo formato y tamaño; si no, la "materializa"
    * en la RAM (lectura + codificación) y sigue el camino normal. */
   copyProgram() {
+    this.gsOk = false;                                  // toca el estado de GL: flush() lo vuelve a poner
     if (this.cpProg !== undefined) return this.cpProg;
     const gl = this.gl;
     const vs = "#version 300 es\nconst vec2 P[4]=vec2[](vec2(-1,-1),vec2(1,-1),vec2(-1,1),vec2(1,1));void main(){gl_Position=vec4(P[gl_VertexID],0.0,1.0);}";
@@ -993,9 +1053,10 @@ void main(){
 
   /* Copia a la textura de `dst` (ow×oh ya escalada). Devuelve la entrada o null si no se pudo. */
   copyToTexture(dst, sx, sy, ow, oh, half, isZ, hasAlpha, copyFmt, intensity, layout) {
+    this.gsOk = false;                                  // toca el estado de GL: flush() lo vuelve a poner
     const cp = this.copyProgram();
     if (!cp || ow <= 0 || oh <= 0 || ow > 1024 || oh > 1024) return null;
-    this.flush();
+    this.flush(); this.gsOk = false;
     const gl = this.gl;
     let e = this.copies.get(dst);
     if (e && (e.w !== ow || e.h !== oh)) { gl.deleteTexture(e.tex); gl.deleteFramebuffer(e.fbo); this.copies.delete(dst); e = null; }
@@ -1029,14 +1090,16 @@ void main(){
 
   /* Lee una copia pendiente como Uint32 RGBA (para escribirla en la RAM cuando hace falta). */
   readCopy(e) {
+    this.gsOk = false;                                  // toca el estado de GL: flush() lo vuelve a poner
     const gl = this.gl, out = new Uint32Array(e.w * e.h);
-    this.flush();
+    this.flush(); this.gsOk = false;
     gl.bindFramebuffer(gl.FRAMEBUFFER, e.fbo); gl.readBuffer(gl.COLOR_ATTACHMENT0);
     gl.readPixels(0, 0, e.w, e.h, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(out.buffer));
     this.bindEfb();
     return out;
   }
   dropCopy(dst) {
+    this.gsOk = false;                                  // toca el estado de GL: flush() lo vuelve a poner
     const e = this.copies.get(dst);
     if (e) {
       this.gl.deleteTexture(e.tex); this.gl.deleteFramebuffer(e.fbo); this.copies.delete(dst);
@@ -1046,6 +1109,7 @@ void main(){
   /* Las primeras `h` filas de una copia como textura propia (el juego la lee con menos alto que el copiado, p. ej.
    * RE4 copia 256×196 y la usa como 256×168). Se recorta en la GPU: leerla a la RAM costaba un readPixels por frame. */
   cropCopy(e, w, h) {
+    this.gsOk = false;                                  // toca el estado de GL: flush() lo vuelve a poner
     const gl = this.gl, k = w * 2048 + h;
     if (!e.crops) e.crops = new Map();
     let c = e.crops.get(k);
@@ -1061,7 +1125,7 @@ void main(){
       this.bindEfb();
     }
     if (c.gen !== e.gen) {
-      this.flush();
+      this.flush(); this.gsOk = false;
       gl.disable(gl.SCISSOR_TEST); gl.colorMask(true, true, true, true);
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, e.fbo); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, c.fbo);
       gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
@@ -1073,6 +1137,7 @@ void main(){
 
   /* Fin de frame del juego: libera texturas que no se usan desde hace tiempo. */
   endFrame() {
+    this.gsOk = false;                                  // toca el estado de GL: flush() lo vuelve a poner
     this.frame++;
     if ((this.frame & 63) !== 0) return;
     const gl = this.gl;
@@ -1084,6 +1149,7 @@ void main(){
 
   /* Deja WebGL como lo espera la presentación del XFB. */
   restoreDefault() {
+    this.gsOk = false;                                  // toca el estado de GL: flush() lo vuelve a poner
     const gl = this.gl;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST); gl.disable(gl.SCISSOR_TEST); gl.disable(gl.CULL_FACE);

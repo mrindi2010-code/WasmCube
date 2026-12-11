@@ -1,6 +1,6 @@
 # WasmCube: estado y plan de acción
 
-Repositorio público `mrindi2010-code/WasmCube`, rama `main`. Versión 1.2.3 (archivo único: `npm run build`; pruebas: `npm test`).
+Repositorio público `mrindi2010-code/WasmCube`, rama `main`. Versión 1.2.4 (archivo único: `npm run build`; pruebas: `npm test`).
 Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documentación del hardware.
 
 ## Estado actual (diciembre de 2026)
@@ -72,6 +72,22 @@ Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documenta
   - **Vértices compactos para la GPU**: 112 bytes por vértice en vez de 176 (colores, índices de matriz y banderas en
     bytes; constantes en escrituras de 32 y 64 bits). RE4 manda ~100 000 vértices por campo: el decodificador pasa de
     ~35 a ~25 ns por vértice y bufferData sube un 36 % menos de datos.
+- 1.2.4:
+  - **Menos llamadas a WebGL**: `flush()` recuerda el estado que dejó (programa, scissor, profundidad, máscaras,
+    mezcla, caras, VAO) y los uniforms de cada programa, y solo llama a GL si algo cambia. La memoria XF ya no sube
+    las filas de matrices (0x000 y 0x400), que el shader lee como uniforms, y las demás van en tramos de filas
+    seguidas. RE4 en juego: de ~12 800 a ~5 800 llamadas por campo (subidas de la XF: de ~770 a ~320). En el portátil
+    de pruebas el hilo principal no va más rápido (lo limita la CPU emulada), pero el proceso de la GPU del
+    navegador trabaja la mitad, y eso cuenta en equipos de pocos núcleos.
+  - **`psq_st` cuantizados en línea** en el JIT (u8/u16/s8/s16 en MEM1 y en la caché bloqueada): el bucle de
+    vértices más caliente de RE4 guarda normales en s8 y cada store eran 3-5 llamadas.
+  - **Caché bloqueada sin alinear**: los accesos de 16 y 32 bits a 0xE0000000 se alineaban (no así en el JIT); ahora
+    leen y escriben los bytes que tocan, como la memoria normal. `tests/jit.test.js` pone a veces un registro base
+    en la caché bloqueada y compara también su contenido.
+  - **JIT a WebAssembly (prototipo, no integrado)**: con un emisor de Wasm propio, un despachador en Wasm y la
+    memoria y los registros en un `WebAssembly.Memory`, en Node la CPU emulada baja un ~18 %. En Brave no gana nada
+    (RE4 en juego 70 → 68 %), y el bloque en Wasm cuesta lo mismo por instrucción que en JS: lo que se gana es solo
+    despacho.
 - Vídeos THP.
 - Velocidad (Brave sin ventana, mismo portátil con la RTX 3050 y con la Intel UHD integrada):
   - Sunshine, aeropuerto: 95-103 % en las dos gráficas.

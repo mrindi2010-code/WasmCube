@@ -77,12 +77,17 @@ con doble clic (`file://`). Licencia MIT.
   pendiente (`di_cr` con TSTART) se relanza: si no, el juego espera para siempre.
 - **El formato de vértice de la GPU (`RAW_FLOATS` en `gpu.js`) lo comparten el decodificador generado,
   `packRawVertex` y el VAO de `gxgl.js`.** Si cambias uno, cambia los tres; `tests/vtx.test.js` los compara bit a bit.
+- **`flush()` de `gxgl.js` cachea el estado de GL (`this.gs`).** Todo método nuevo que toque el estado de GL (fuera de
+  `flush`) debe poner `this.gsOk = false` al empezar y después de cada `this.flush()` interno. La unidad de textura
+  8 es solo de la memoria XF.
 - **Prueba también desde `file://`.** Ahí el AudioWorklet no carga desde `blob:`, por eso existe el respaldo `data:`.
 
-## Estado y pendientes (versión 1.2.3)
+## Estado y pendientes (versión 1.2.4)
 - En gameplay, RE4 va al 60-70 % y las cinemáticas al 100 %. El cuello de botella es la CPU emulada (el JIT a JS):
   en Brave, ~30 % del tiempo está en los bloques y ~20 % en despacharlos (una llamada cada 7-9 instrucciones).
   Seguir saltos b/bl para alargar los bloques se midió y no mejora (duplica código y V8 tarda más en optimizarlo).
+  Un JIT a WebAssembly se prototipó (ver docs/PLAN.md, 1.2.4): en Node gana ~18 % de CPU, en Brave nada.
+- Mide la velocidad con el portátil enchufado: con batería la CPU baja a ~45 % y todo va 5-10 veces más lento.
 - Faltan:
   - líneas y puntos;
   - el `zEarly` en la GPU;

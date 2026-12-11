@@ -913,7 +913,7 @@ class GekkoCPU {
     if (type >= 4) {
       let m = null, p = (ea - 0x80000000) >>> 0;
       if (p <= MEM1_SIZE - 4) m = this.bus.mem8;
-      else if (((ea & 0xFFFFC000) >>> 0) === 0xE0000000 && (ea & 0x3FFF) <= 0x3FFC && !(type & ea & 1)) { m = this.bus.lc8; p = ea & 0x3FFF; }
+      else if (((ea & 0xFFFFC000) >>> 0) === 0xE0000000 && (ea & 0x3FFF) <= 0x3FFC) { m = this.bus.lc8; p = ea & 0x3FFF; }
       if (m !== null) {
         let a, b;
         if (type === 4) { a = m[p]; b = m[p + 1]; }
