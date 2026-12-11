@@ -109,6 +109,12 @@
             </select>
           </label>
           <label class="toggle"><input type="checkbox" id="chkHud" checked> <span>Mostrar FPS</span></label>
+          <span class="vol" title="Volumen del sonido">
+            <button class="btn btn-ghost btn-sm btn-icon" id="btnMute" type="button" title="Silenciar / activar sonido">🔊</button>
+            <input type="range" id="rngVolume" min="0" max="100" step="1" value="80" aria-label="Volumen">
+            <span class="mono small" id="volVal">80</span>
+          </span>
+          <button class="btn btn-ghost btn-sm" id="btnControls" type="button" title="Asignar teclas y botones del mando">🎮 Controles</button>
           <span class="state-btns">
             <button class="btn btn-ghost btn-sm" id="btnStateSave" type="button" disabled title="Guardar el estado exacto de la partida (F2)">💾 Guardar estado</button>
             <button class="btn btn-ghost btn-sm" id="btnStateLoad" type="button" disabled title="Volver al último estado guardado (F4)">↩ Cargar estado</button>
@@ -162,6 +168,22 @@
           <label class="toggle"><input type="checkbox" id="chkViIrq" checked> <span>Interrupciones de retrazado VI (recomendado)</span></label>
           <label class="toggle"><input type="checkbox" id="chkRecover" checked> <span>Recuperar saltos a direcciones inválidas (heurística)</span></label>
           <div class="kv small" id="perfInfo"></div>
+        </section>
+
+        <section class="card">
+          <h2>Sonido</h2>
+          <label class="toggle"><input type="checkbox" id="chkSound" checked> <span>Sonido activado (emula el DSP a su ritmo real)</span></label>
+          <label class="field-row">
+            <span>Margen de audio</span>
+            <select id="selLatency" title="Más margen = menos cortes si el equipo va justo, pero más retraso">
+              <option value="low">Bajo (50 ms, menos retraso)</option>
+              <option value="normal">Normal (80 ms)</option>
+              <option value="high">Alto (150 ms, sin cortes)</option>
+            </select>
+          </label>
+          <p class="muted small">Si la emulación va por debajo del 100 %, el sonido baja un poco de tono en vez de cortarse.
+            Sin sonido algunos juegos van algo más rápido.</p>
+          <div class="kv small" id="audioInfo"></div>
         </section>
 
         <section class="card">
@@ -235,6 +257,33 @@
         </section>
       </div>
     </details>
+
+    <dialog class="dialog" id="dlgControls" aria-labelledby="ctlTitle">
+      <div class="row spread">
+        <h2 id="ctlTitle">Controles</h2>
+        <span class="chip" id="ctlPad">Sin mando</span>
+      </div>
+      <p class="muted small">Haz clic en una casilla y pulsa la tecla o el botón del mando que quieras. <b>Supr</b> borra la
+        casilla y <b>Esc</b> cancela. El mando por defecto es uno de Xbox (o compatible) en el modo estándar del navegador.</p>
+      <div class="table-wrap ctl-wrap">
+        <table class="ctl-table">
+          <thead><tr><th>GameCube</th><th>Tecla</th><th>Tecla 2</th><th>Mando</th><th>Mando 2</th></tr></thead>
+          <tbody id="ctlBody"></tbody>
+        </table>
+      </div>
+      <label class="field-row ctl-dead">
+        <span>Zona muerta de los sticks</span>
+        <input type="range" id="ctlDead" min="0" max="0.5" step="0.01" value="0.15" aria-label="Zona muerta">
+        <span class="mono small" id="ctlDeadVal">15 %</span>
+      </label>
+      <div class="row spread">
+        <span class="row">
+          <button class="btn btn-ghost btn-sm" id="ctlResetKeys" type="button">Teclado por defecto</button>
+          <button class="btn btn-ghost btn-sm" id="ctlResetPad" type="button">Mando por defecto</button>
+        </span>
+        <button class="btn" id="ctlClose" type="button">Listo</button>
+      </div>
+    </dialog>
 
     <footer class="muted small footer">
       WasmCube funciona sin instalar nada: abre el archivo en Chrome, Brave o Edge. Las imágenes de disco nunca salen de tu equipo.

@@ -201,6 +201,7 @@ void main(){
     for (const c of usedCoords) L.push(`in vec3 vT${c};`);
     for (const m of usedMaps) L.push(`uniform highp sampler2D uS${m};`);
     L.push("uniform int R[16];uniform int K[16];uniform float uConstA;");
+    if (pe.fog) L.push("uniform vec3 uFog;uniform vec3 uFogC;");
     if (ind) L.push("uniform float uIM[21];");
     L.push("layout(location=0) out vec4 oC;layout(location=1) out uint oZ;");
     L.push("void main(){");
@@ -332,6 +333,19 @@ void main(){
     }
     // Profundidad lineal en pantalla (como el hardware), truncada a 24 bits
     L.push("float zl=floor(vZw/vIw);zl=clamp(zl,0.0,16777215.0);gl_FragDepth=zl/16777215.0;oZ=uint(zl);");
+    // Niebla: factor desde la profundidad de pantalla y mezcla con el color de niebla (8 bits, como el hardware)
+    if (pe.fog) {
+      const type = pe.fog & 7, ortho = (pe.fog >>> 3) & 1;
+      L.push("float zs=zl/16777216.0;");
+      L.push(ortho ? "float ze=uFog.x*zs;" : "float den=uFog.y-zs;float ze=abs(den)>1e-9?uFog.x/den:1e9;");
+      L.push("float ff=clamp(ze-uFog.z,0.0,1.0);");
+      if (type === 4) L.push("ff=1.0-exp2(-8.0*ff);");
+      else if (type === 5) L.push("ff=1.0-exp2(-8.0*ff*ff);");
+      else if (type === 6) L.push("ff=exp2(-8.0*(1.0-ff));");
+      else if (type === 7) L.push("ff=exp2(-8.0*(1.0-ff)*(1.0-ff));");
+      L.push("int fi=int(ff*256.0+0.5);ivec3 fc=ivec3(uFogC);");
+      L.push("fR=(fR*(256-fi)+fc.x*fi)>>8;fG=(fG*(256-fi)+fc.y*fi)>>8;fB=(fB*(256-fi)+fc.z*fi)>>8;");
+    }
 
     const blend = pe.blend, blendEn = blend & 1, logicEn = (blend >>> 1) & 1, sub = (blend >>> 11) & 1, logicOp = (blend >>> 12) & 15;
     if (!blendEn && !sub && logicEn) {
@@ -383,7 +397,7 @@ void main(){
     const prog = p.prog;
     let out = null;
     if (gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-      out = { prog, uR: gl.getUniformLocation(prog, "R"), uK: gl.getUniformLocation(prog, "K"), uHalf: gl.getUniformLocation(prog, "uHalf"), uConstA: gl.getUniformLocation(prog, "uConstA"), uS: [],
+      out = { prog, uR: gl.getUniformLocation(prog, "R"), uK: gl.getUniformLocation(prog, "K"), uHalf: gl.getUniformLocation(prog, "uHalf"), uConstA: gl.getUniformLocation(prog, "uConstA"), uS: [], uFog: gl.getUniformLocation(prog, "uFog"), uFogC: gl.getUniformLocation(prog, "uFogC"),
         raw: p.raw, uScOff: gl.getUniformLocation(prog, "uScOff"), uXF: gl.getUniformLocation(prog, "uXF"), uPM: gl.getUniformLocation(prog, "uPM"), uNM: gl.getUniformLocation(prog, "uNM"), mtxVer: -1, uIM: gl.getUniformLocation(prog, "uIM") };
       gl.useProgram(prog);
       if (out.uXF) gl.uniform1i(out.uXF, 8);
@@ -517,6 +531,7 @@ void main(){
     gl.useProgram(p.prog);
     gl.uniform1iv(p.uR, cur.R); gl.uniform1iv(p.uK, cur.K); gl.uniform2f(p.uHalf, this.W / 2, this.H / 2);
     if (p.uIM && cur.IM) gl.uniform1fv(p.uIM, cur.IM);
+    if (p.uFog && cur.fog) { const f = cur.fog; gl.uniform3f(p.uFog, f[0], f[1], f[2]); gl.uniform3f(p.uFogC, f[3], f[4], f[5]); }
     for (let i = 0; i < cur.tex.length; i += 2) {
       const m = cur.tex[i], u = cur.tex[i + 1];
       gl.activeTexture(gl.TEXTURE0 + m); gl.bindTexture(gl.TEXTURE_2D, this.glTexture(u));

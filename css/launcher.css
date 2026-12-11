@@ -202,3 +202,28 @@ tbody tr:hover { background: rgba(139, 92, 246, .08); }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }
 .state-btns { display: inline-flex; gap: 6px; align-items: center; }
 .btn-sm { padding: 6px 10px; font-size: 12px; }
+
+/* ---------- volumen ---------- */
+.vol { display: inline-flex; align-items: center; gap: 6px; }
+.vol input[type="range"] { width: 110px; accent-color: var(--pink); }
+.vol #volVal { width: 24px; text-align: right; color: var(--muted); }
+.btn-icon { width: 34px; padding: 6px 0; text-align: center; }
+.btn-icon.off { border-color: rgba(255, 92, 122, .6); color: var(--err); }
+
+/* ---------- ventana de controles ---------- */
+.dialog { margin: auto; width: min(760px, 94vw); max-height: 90vh; padding: 18px 20px; color: var(--text);
+  background: linear-gradient(180deg, rgba(26, 20, 52, .97), rgba(12, 9, 26, .98)); border: 1px solid var(--line-2); border-radius: 18px;
+  box-shadow: 0 0 0 1px rgba(236, 72, 153, .15), 0 0 50px rgba(139, 92, 246, .35), 0 30px 80px rgba(0, 0, 0, .7); }
+.dialog[open] { display: flex; flex-direction: column; gap: 10px; animation: dlgin .18s ease-out; }
+.dialog::backdrop { background: rgba(5, 4, 12, .72); backdrop-filter: blur(4px); }
+@keyframes dlgin { from { opacity: 0; transform: translateY(8px) scale(.98); } }
+.ctl-wrap { max-height: min(52vh, 520px); }
+.ctl-table td { padding: 4px 8px; }
+.ctl-table .ctl-name { color: #e4dcff; font-weight: 700; font-family: var(--sans); }
+.ctl-bind { width: 100%; min-width: 92px; padding: 5px 8px; border-radius: 8px; cursor: pointer; font: 600 12px var(--mono); text-align: center;
+  background: rgba(10, 8, 24, .7); border: 1px solid var(--line-2); color: #e9e2ff; transition: border-color .15s, box-shadow .15s; }
+.ctl-bind.pad { color: #b9f3ff; }
+.ctl-bind.empty { color: var(--muted); }
+.ctl-bind:hover { border-color: var(--accent-2); box-shadow: var(--glow); }
+.ctl-bind.listening { border-color: var(--pink); color: #ffd0ea; box-shadow: 0 0 14px rgba(236, 72, 153, .55); animation: pulse 1.2s ease-in-out infinite; }
+.ctl-dead input[type="range"] { flex: 1; accent-color: var(--cyan); }

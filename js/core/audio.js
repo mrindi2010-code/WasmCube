@@ -6,6 +6,8 @@
 "use strict";
 
 const AUDIO_RATE = 32000;
+/* Margen de audio en cola (segundos): más margen = menos cortes si el PC va justo, pero más retraso */
+const AUDIO_LATENCY = { low: 0.05, normal: 0.08, high: 0.15 };
 
 const AUDIO_WORKLET_SRC = `
 class CubeAudio extends AudioWorkletProcessor {
@@ -13,13 +15,21 @@ class CubeAudio extends AudioWorkletProcessor {
     super();
     this.q = []; this.qi = 0; this.fill = 0; this.avg = 0; this.started = false;
     this.pos = 0; this.l0 = 0; this.r0 = 0; this.l1 = 0; this.r1 = 0;
-    this.base = ${AUDIO_RATE} / sampleRate;
-    this.target = ${AUDIO_RATE} * 0.08;              // ~80 ms en cola
+    this.rate = ${AUDIO_RATE}; this.lat = 0.08;
+    this.base = this.rate / sampleRate;
+    this.target = this.rate * this.lat;              // ~80 ms en cola
     this.port.onmessage = e => {
-      if (e.data === "clear") { this.q = []; this.qi = 0; this.fill = 0; this.avg = 0; this.started = false; return; }
-      this.q.push(e.data); this.fill += e.data.length / 2;
+      const d = e.data;
+      if (d === "clear") { this.q = []; this.qi = 0; this.fill = 0; this.avg = 0; this.started = false; return; }
+      if (d && d.cfg) {                              // frecuencia de la consola (32/48 kHz) y latencia
+        if (d.cfg.rate) this.rate = d.cfg.rate;
+        if (d.cfg.latency) this.lat = d.cfg.latency;
+        this.base = this.rate / sampleRate; this.target = this.rate * this.lat;
+        return;
+      }
+      this.q.push(d); this.fill += d.length / 2;
       // Demasiado retraso (pestaña en segundo plano, tirón): tirar lo más viejo
-      while (this.fill > ${AUDIO_RATE} * 0.3 && this.q.length > 1) {
+      while (this.fill > this.rate * Math.max(0.3, this.lat * 3) && this.q.length > 1) {
         const c = this.q.shift(); this.fill -= (c.length - this.qi) / 2; this.qi = 0;
       }
     };
@@ -53,7 +63,7 @@ registerProcessor("cube-audio", CubeAudio);
 class AudioOut {
   constructor() {
     this.ctx = null; this.node = null; this.gain = null; this.ready = false;
-    this.enabled = true; this.volume = 1;
+    this.enabled = true; this.volume = 1; this.latency = AUDIO_LATENCY.normal; this.rate = AUDIO_RATE;
     this.buf = new Float32Array(AUDIO_RATE / 4 * 2); this.len = 0;   // hasta 250 ms entre envíos
     this.peak = 0; this.frames = 0;
   }
@@ -72,17 +82,23 @@ class AudioOut {
       this.node = new AudioWorkletNode(this.ctx, "cube-audio", { numberOfInputs: 0, outputChannelCount: [2] });
       this.gain = this.ctx.createGain(); this.gain.gain.value = this.volume;
       this.node.connect(this.gain).connect(this.ctx.destination);
+      this.node.port.postMessage({ cfg: { rate: this.rate, latency: this.latency } });
       this.ready = true;
     }).catch(() => {}).finally(() => URL.revokeObjectURL(url));
   }
   suspend() { if (this.ctx && this.ctx.state === "running") this.ctx.suspend().catch(() => {}); this.clear(); }
   clear() { this.len = 0; if (this.node) this.node.port.postMessage("clear"); }
-  setVolume(v) { this.volume = v; if (this.gain) this.gain.gain.value = v; }
+  setVolume(v) {
+    this.volume = v;
+    if (this.gain) { if (this.ctx) this.gain.gain.setTargetAtTime(v, this.ctx.currentTime, 0.02); else this.gain.gain.value = v; }
+  }
+  setLatency(s) { this.latency = s; if (this.node) this.node.port.postMessage({ cfg: { latency: s } }); }
 
   /* frames pares (derecho, izquierdo) de 16 bits big-endian a partir de mem8[addr] */
-  pushBE(mem8, addr, frames) {
+  pushBE(mem8, addr, frames, rate = AUDIO_RATE) {
     this.frames += frames;
     if (!this.ready) return;
+    if (rate !== this.rate) { this.flush(); this.rate = rate; this.node.port.postMessage({ cfg: { rate } }); }
     if (this.len + frames * 2 > this.buf.length) this.flush();
     const b = this.buf; let j = this.len, pk = this.peak;
     for (let i = 0, a = addr; i < frames; i++, a += 4) {

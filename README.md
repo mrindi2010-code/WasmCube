@@ -1,19 +1,24 @@
 # WasmCube — Emulador de GameCube en el navegador
 
-**Versión 1.0.0.** WasmCube es un emulador de GameCube escrito desde cero en JavaScript y WebGL2. Funciona en
+**Versión 1.1.0.** WasmCube es un emulador de GameCube escrito desde cero en JavaScript y WebGL2. Funciona en
 **Chrome, Brave o Edge** sin instalar nada y sin servidor, también en Chromebook. Las imágenes de disco nunca
 salen de tu equipo.
 
 ## Uso rápido
 
-1. Descarga `build/WasmCube-1.0.0.html`: es el emulador completo en un solo archivo.
+1. Descarga `build/WasmCube-1.1.0.html`: es el emulador completo en un solo archivo.
 2. Ábrelo con doble clic.
 3. Arrastra una imagen `.iso` / `.gcm` **sin comprimir** (RVZ/GCZ/WIA/CISO no: conviértelas antes a ISO).
 4. Pulsa **▶ Jugar**. El perfil de rendimiento se elige solo; puedes cambiarlo debajo de la pantalla.
 
-Controles: stick WASD/flechas · C-stick IJKL · A=Z · B=X · X=C · Y=V · Start=Enter · L/R=Q/E · Z=Espacio ·
-cruceta TFGH. Los mandos USB/Bluetooth (Gamepad API) se detectan solos. Doble clic en la imagen = pantalla
-completa. F2 guarda el estado de la partida y F4 lo carga.
+Controles por defecto: stick WASD/flechas · C-stick IJKL · A=Z · B=X · X=C · Y=V · Start=Enter · L/R=Q/E ·
+Z=Espacio · cruceta TFGH. Los mandos USB/Bluetooth se detectan solos; uno de Xbox (o compatible) viene ya
+asignado: A→A, X→B, B→X, Y→Y, RB/LB→Z, Menú→Start, LT/RT→L/R analógicos, sticks y cruceta. Todo se puede
+cambiar en **🎮 Controles** (dos teclas y dos entradas del mando por botón, y la zona muerta de los sticks).
+
+El volumen está junto a la pantalla; en **Avanzado → Sonido** se puede apagar el sonido (algunos juegos van algo
+más rápido) y elegir el margen de audio. Doble clic en la imagen = pantalla completa. F2 guarda el estado de la
+partida y F4 lo carga.
 
 Para desarrollar, abre `index.html` (usa los archivos de `css/` y `js/` sin empaquetar).
 
@@ -31,8 +36,8 @@ Genera `build/WasmCube-<versión>.html` con el CSS y todos los scripts en línea
 | Parte | Estado |
 |---|---|
 | CPU Gekko | Enteros, FPU, paired singles, excepciones (incluida "FPU no disponible"), decrementador, DMA de la caché bloqueada. Recompilador JIT a JavaScript con superbloques, más intérprete de referencia. |
-| Vídeo | GX en la GPU con WebGL2: texturas (todos los formatos), TEV, iluminación, texgen, alpha test, Z, mezcla y copias EFB→textura/XFB. Faltan texturas indirectas y niebla. |
-| Audio | DMA de audio temporizado y AudioWorklet. HLE de los dos microcódigos del DSP más usados: AX (p. ej. Resident Evil 4) y JAudio (p. ej. Super Mario Sunshine), con ADPCM/AFC y PCM. Falta la reverberación. |
+| Vídeo | GX en la GPU con WebGL2: texturas (todos los formatos), TEV, iluminación, texgen, alpha test, Z, mezcla, niebla, texturas indirectas y copias EFB→textura/XFB. Faltan líneas y puntos. |
+| Audio | DMA de audio temporizado y AudioWorklet. HLE de los dos microcódigos del DSP más usados: AX (p. ej. Resident Evil 4) y JAudio (p. ej. Super Mario Sunshine), con ADPCM/AFC y PCM. DMA a 32 o 48 kHz según el juego; volumen, silencio y margen ajustables. Falta la reverberación. |
 | Memory Card (EXI) | Una tarjeta por juego en la ranura A. Se crea ya formateada y acepta tarjetas .raw de otros emuladores (59 a 2043 bloques). Se guarda en IndexedDB y, si eliges carpeta, en `<carpeta>/<ID de juego>/card_A.raw`. |
 | Estados guardados | RAM, ARAM, CPU, GX y periféricos; se pueden exportar e importar (.cwss). |
 | DVD, ARAM, PI/VI/PE/SI | Emulados con interrupciones; mando en el puerto 1. |
@@ -54,13 +59,13 @@ js/core/              núcleo del emulador, independiente de la interfaz
   texture.js          texturas GX y copias EFB
   gpu.js, gxgl.js     GX: FIFO, display lists, vértices, XF, TEV y renderizador WebGL2
   exi.js              Memory Card e IPL (RTC/SRAM)
-  input.js            teclado + Gamepad API
+  input.js            teclado + Gamepad API, controles reasignables
   savestate.js        estados guardados
   emulator.js         controlador (carga, arranque, bucle, presets) — sin DOM
 js/ui/launcher.js     interfaz: conecta el HTML con CubeEmulator
 build/                build.mjs y el archivo único generado
 native/               stubs C++ para un futuro núcleo Wasm (build_wasm.sh, requiere Emscripten)
-tests/                pruebas en Node: core, gpu, jit, vtx, memcard, savestate, launcher.smoke
+tests/                pruebas en Node: core, gpu, jit, vtx, input, memcard, savestate, launcher.smoke
 ```
 
 Se usan scripts clásicos (no `type="module"`) a propósito: Chrome y Brave bloquean los módulos ES cuando la

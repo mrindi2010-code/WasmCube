@@ -25,11 +25,16 @@ const N = +(process.env.N || 3000);
     for (let a = 0; a < 16; a++) { gx.writeCp(0xA0 + a, 0x100000 + (rnd() & 0xFFF)); gx.writeCp(0xB0 + a, rnd() & 0x3F); }
     const L = gx.vertexLayout(vat);
     if (!L.decode) { bad++; firstBad = firstBad || "sin decodificador"; continue; }
-    const m = new Uint8Array(L.size + 8); for (let i = 0; i < m.length; i++) m[i] = rnd() & 255;
+    const m = new Uint8Array(L.size * 3 + 8); for (let i = 0; i < m.length; i++) m[i] = rnd() & 255;
     const va = gx._va;
     va.fill(-7); gx.decodeVertex(m, 0, L); const ref = Float64Array.from(va);
-    va.fill(-7); L.decode(gx, m, 0, va, mem, 0);
-    const big = new Float32Array(200); big.fill(-7); L.decode(gx, m, 0, big, mem, 100);
+    va.fill(-7); L.decode(gx, m, 0, va, mem, 0, 1, 0);
+    const big = new Float32Array(200); big.fill(-7); L.decode(gx, m, 0, big, mem, 100, 1, 0);
+    // Varios vértices en una llamada = los mismos uno a uno
+    const many = new Float32Array(3 * 44), one = new Float32Array(3 * 44);
+    L.decode(gx, m, 0, many, mem, 0, 3, 44);
+    for (let k = 0; k < 3; k++) L.decode(gx, m, k * L.size, one, mem, k * 44, 1, 0);
+    for (let i = 0; i < 3 * 44; i++) if (many[i] !== one[i] && !(many[i] !== many[i] && one[i] !== one[i])) { bad++; firstBad = firstBad || `caso ${n} lote: [${i}]`; break; }
     for (let i = 0; i < 42; i++) if (Math.fround(va[i]) !== big[100 + i] && !(va[i] !== va[i] && big[100 + i] !== big[100 + i])) { bad++; firstBad = firstBad || `caso ${n} con base: va[${i}]`; break; }
     for (let i = 0; i < 42; i++) {
       const x = ref[i], y = va[i];

@@ -14,7 +14,7 @@ const JIT_HOT_THRESHOLD = 3;   // ejecuciones interpretadas antes de compilar un
 const JIT_LOOP_LIMIT = 256;    // instrucciones máximas en un bucle encadenado antes de volver a mirar interrupciones
 const JIT_H = (() => {
   const f32 = new Float32Array(1), f64 = new Float64Array(1);
-  return { f32, u32: new Uint32Array(f32.buffer), f64, u64: new Uint32Array(f64.buffer) };
+  return { f32, u32: new Uint32Array(f32.buffer), f64, u64: new Uint32Array(f64.buffer), dq: GQR_DEQUANT };
 })();
 
 function jitCompileBlock(cpu, insns) {
@@ -237,9 +237,20 @@ function jitCompileBlock(cpu, insns) {
       case OP.PSQ_L: case OP.PSQ_LU: {
         const u = d.kind === OP.PSQ_LU, w = (d.raw >>> 15) & 1, i = (d.raw >>> 12) & 7, off = (d.raw << 20) >> 20;
         const bb = (!u && ra === 0) ? "0" : `g[${ra}]`;
-        // Camino rápido: GQR de tipo float sin escala y dirección alineada en MEM1
-        src.push(`ea=(${bb}+${off})>>>0;p=(ea-0x80000000)>>>0;if((c.gqr[${i}]&0x70000)===0&&p<${SZ - 7}&&(p&3)===0){v=m32[p>>>2];H.u32[0]=${BS};f[${rd}]=H.f32[0];` +
-          (w ? `q[${rd}]=1;` : `v=m32[(p>>>2)+1];H.u32[0]=${BS};q[${rd}]=H.f32[0];`) + `}else c.psqLoad(${rd},ea,${w},${i});` + (u ? `g[${ra}]=ea;` : ""));
+        // Caminos rápidos: float alineado en MEM1 (lectura de 32 bits) y, por bytes, el resto de tipos válidos en MEM1
+        // o en la caché bloqueada (0xE0000000, la usa RE4 como memoria rápida); lo demás, por psqLoad
+        const qv = (k, expr) => `${k}=Math.fround((${expr})*x);`;
+        const fb = o => `(M[p+${o}]<<24|M[p+${o + 1}]<<16|M[p+${o + 2}]<<8|M[p+${o + 3}])`;
+        src.push(`ea=(${bb}+${off})>>>0;p=(ea-0x80000000)>>>0;t=c.gqr[${i}];s=(t>>>16)&7;if(s===0&&p<${SZ - 7}&&(p&3)===0){v=m32[p>>>2];H.u32[0]=${BS};f[${rd}]=H.f32[0];` +
+          (w ? `q[${rd}]=1;` : `v=m32[(p>>>2)+1];H.u32[0]=${BS};q[${rd}]=H.f32[0];`) +
+          `}else{if(p<${SZ - 7})M=m8;else if(((ea&0xFFFFC000)>>>0)===0xE0000000&&(ea&0x3FFF)<=0x3FF8){M=L8;p=ea&0x3FFF;}else M=null;` +
+          `if(M!==null&&s===0){H.u32[0]=${fb(0)};f[${rd}]=H.f32[0];` + (w ? `q[${rd}]=1;` : `H.u32[0]=${fb(4)};q[${rd}]=H.f32[0];`) + `}` +
+          `else if(M!==null&&s>=4){x=H.dq[(t>>>24)&0x3F];` +
+          `if(s===7){${qv(`f[${rd}]`, "((M[p]<<8|M[p+1])<<16)>>16")}` + (w ? `q[${rd}]=1;` : qv(`q[${rd}]`, "((M[p+2]<<8|M[p+3])<<16)>>16")) + `}` +
+          `else if(s===5){${qv(`f[${rd}]`, "M[p]<<8|M[p+1]")}` + (w ? `q[${rd}]=1;` : qv(`q[${rd}]`, "M[p+2]<<8|M[p+3]")) + `}` +
+          `else if(s===4){${qv(`f[${rd}]`, "M[p]")}` + (w ? `q[${rd}]=1;` : qv(`q[${rd}]`, "M[p+1]")) + `}` +
+          `else{${qv(`f[${rd}]`, "(M[p]<<24)>>24")}` + (w ? `q[${rd}]=1;` : qv(`q[${rd}]`, "(M[p+1]<<24)>>24")) + `}` +
+          `}else c.psqLoad(${rd},ea,${w},${i});}` + (u ? `g[${ra}]=ea;` : ""));
         break;
       }
       case OP.PSQ_ST: case OP.PSQ_STU: {
@@ -362,11 +373,11 @@ function jitCompileBlock(cpu, insns) {
   const body =
     // Entre paréntesis: V8 compila la función de una vez en vez de pre-analizarla y volver a analizarla en la primera llamada
     `return (function blk_${insns[0].pc.toString(16)}(c){` +
-    `const g=c.gpr,f=c.fpr,q=c.ps1,b=c.bus,m32=b.mem32,m8=b.mem8,cp=b.codePage;let v=0,ea=0,p=0,s=0,t=0,x=0;` +
+    `const g=c.gpr,f=c.fpr,q=c.ps1,b=c.bus,m32=b.mem32,m8=b.mem8,L8=b.lc8,cp=b.codePage;let v=0,ea=0,p=0,s=0,t=0,x=0,M=null;` +
     "c._zeroRun=0;c._illRun=0;let cnt=0,ip=0,e0=0;for(;;){" + (useSwitch ? "switch(ip){" : "") +
     src.join("\n").replace(/return /g, "return cnt-e0+") + (useSwitch ? "}" : "") + "}});";
   try {
-    return new Function("D", "H", "mulhs32", "mulhu32", body)(insns, JIT_H, mulhs32, mulhu32);
+    return new Function("D", "H", "mulhs32", "mulhu32", body + "\n//# sourceURL=jit-blocks.js")(insns, JIT_H, mulhs32, mulhu32);
   } catch (e) {
     cpu.jitErrors = (cpu.jitErrors || 0) + 1;
     return null;

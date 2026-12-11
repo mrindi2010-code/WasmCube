@@ -6,7 +6,7 @@
  * El rasterizador compila una función JavaScript por cada configuración distinta de TEV/mezcla/Z
  * (caché por clave), así el bucle por píxel no interpreta registros.
  *
- * Texturas indirectas solo en la GPU (gxgl.js). Pendiente: niebla, mipmaps (se usa siempre el nivel 0), líneas y puntos. */
+ * Texturas indirectas y niebla solo en la GPU (gxgl.js). Pendiente: mipmaps en el renderizador por software (se usa siempre el nivel 0), líneas y puntos. */
 "use strict";
 
 const _f32 = new Float32Array(1), _u32 = new Uint32Array(_f32.buffer);
@@ -78,6 +78,9 @@ function gxSample(tx, s, t, T) {
     T[0] = c & 255; T[1] = (c >>> 8) & 255; T[2] = (c >>> 16) & 255; T[3] = c >>> 24;
   }
 }
+
+/* Vista flotante de 32 bits para leer flotantes empaquetados de los registros */
+const GX_F32 = (() => { const f32 = new Float32Array(1); return { f32, u32: new Uint32Array(f32.buffer) }; })();
 
 class FlipperWebGL2 {
   constructor(canvas, bus) {
@@ -388,7 +391,9 @@ class FlipperWebGL2 {
       }
     };
     const idxExpr = (mode, off) => mode === 2 ? `m[o+${off}]` : `(m[o+${off}]<<8|m[o+${off + 1}])`;
-    const arr = (n, mode, off) => `((g.cp[${0xA0 + n}]&0x01FFFFFF)+${idxExpr(mode, off)}*(g.cp[${0xB0 + n}]&0xFFFF))>>>0`;
+    // Bases y pasos de los arrays indexados: se leen una vez por llamada (no cambian dentro de una primitiva)
+    const used = new Set();
+    const arr = (n, mode, off) => { used.add(n); return `(aB${n}+${idxExpr(mode, off)}*aS${n})>>>0`; };
     const sc = v => v === 1 ? "" : "*" + v;
     S.push("let a=0,p=0;");
     // posición
@@ -428,10 +433,13 @@ class FlipperWebGL2 {
         (T.cnt === 2 ? `va[b+${k + 1}]=${rd("mem", `a+${cs}`, T.fmt)}${ts};` : "") + "}");
     }
     // índices de matriz
-    S.push("const mA=g.cp[0x30],mB=g.cp[0x40];");
     S.push(`va[b+30]=${L.pmidx >= 0 ? `m[o+${L.pmidx}]` : "(mA&0x3F)"};`);
     for (let t = 0; t < 8; t++) S.push(`va[b+${31 + t}]=${L.tmidx[t] >= 0 ? `m[o+${L.tmidx[t]}]` : (t < 4 ? `(mA>>>${6 + t * 6})&0x3F` : `(mB>>>${(t - 4) * 6})&0x3F`)};`);
-    try { return new Function("g", "m", "o", "va", "mem", "b", S.join("\n")); }
+    // Decodifica `cnt` vértices seguidos (o += tamaño del vértice, b += paso en el destino) en una sola llamada
+    const H = ["const cp=g.cp,mA=cp[0x30],mB=cp[0x40];"];
+    for (const n of used) H.push(`const aB${n}=cp[${0xA0 + n}]&0x01FFFFFF,aS${n}=cp[${0xB0 + n}]&0xFFFF;`);
+    const body = H.join("\n") + `\nfor(let k=0;k<cnt;k++,o+=${L.size},b+=st){\n` + S.join("\n") + "\n}";
+    try { return new Function("g", "m", "o", "va", "mem", "b", "cnt", "st", body + "\n//# sourceURL=gx-vertex-decoder.js"); }
     catch (e) { console.warn("GX: decodificador de vértices", e); return null; }
   }
 
@@ -651,6 +659,10 @@ class FlipperWebGL2 {
       alpha: bp[0xF3] & 0xFFFFFF, zmode: bp[0x40] & 0x1F, blend: bp[0x41] & 0xFFFF, dstAlpha: bp[0x42] & 0x1FF,
       pixFmt: bp[0x43] & 7, zEarly: (bp[0x43] >>> 6) & 1
     };
+    // Niebla (BP 0xF1 bits 21-23): 2 lineal, 4 exp, 5 exp², 6 exp inversa, 7 exp² inversa; bit 20 = ortográfica.
+    // El tipo y la proyección cambian el shader; los parámetros van como uniforms (fogParams).
+    const fogSel = (bp[0xF1] >>> 21) & 7;
+    if (fogSel >= 2 && fogSel !== 3) pe.fog = fogSel | (((bp[0xF1] >>> 20) & 1) << 3);
     // Texturas indirectas (agua, calor, distorsión): solo en la GPU. GENMODE[16:18] = etapas indirectas;
     // RAS1_IREF (0x27) = textura y coordenada de cada una; RAS1_SS0/1 (0x25/0x26) = escala de sus coordenadas;
     // IND_CMD (0x10+etapa) = cómo desplaza cada etapa TEV sus coordenadas.
@@ -698,10 +710,23 @@ class FlipperWebGL2 {
       hwOk = !!writes && hw.setState(key, stages, coordProj, swaps, pe, this.texUnits, S, this.tevReg, this.konst,
         this.gpuVertices && this.renderMode === "gpu", (bp[0x00] >>> 14) & 3, this.scOffX, this.scOffY);
       if (hwOk && pe.ind) hw.cur.IM = this.indMatrices();
+      if (hwOk && pe.fog) hw.cur.fog = this.fogParams();
     }
     this.drawState = {
       raster, hwOk, hwRaw: hwOk && hw.cur.raw, drawable: hw ? hwOk : !!raster, numTexGens, numColorChans, anyLighting, cull: (bp[0x00] >>> 14) & 3, S
     };
+  }
+
+  /* Parámetros de la niebla → [A, B, C, R, G, B] para fog = A / (B − z) − C (perspectiva) o A·z − C (ortográfica),
+   * con z la profundidad de pantalla en [0, 1). Los registros guardan A y C como flotantes de 20 bits (signo, exponente
+   * de 8 bits, mantisa de 11) y B como mantisa de 24 bits (BP 0xEF) con exponente aparte (BP 0xF0); A va dividido por
+   * 2^exponente de B. */
+  fogParams() {
+    const bp = this.bp, H = GX_F32;
+    const f20 = v => { H.u32[0] = ((((v >>> 19) & 1) << 31) | (((v >>> 11) & 0xFF) << 23) | ((v & 0x7FF) << 12)) >>> 0; return H.f32[0]; };
+    const bs = bp[0xF0] & 0x1F, a = f20(bp[0xEE] & 0xFFFFF), c = f20(bp[0xF1] & 0xFFFFF);
+    const A = a * Math.pow(2, bs), B = ((bp[0xEF] & 0xFFFFFF) / 8388608) * Math.pow(2, bs - 1), col = bp[0xF2];
+    return [A, B, c, (col >>> 16) & 255, (col >>> 8) & 255, col & 255];
   }
 
   /* Matrices indirectas (BP 0x06-0x0E) → 3 × [fila0 (3), fila1 (3)] ya escaladas, y 3 escalas para las dinámicas.
@@ -989,7 +1014,7 @@ class FlipperWebGL2 {
     L.push("}");
     L.push("return n;");
     try {
-      return new Function("S", "V", "ia", "ib", "ic", L.join("\n"));
+      return new Function("S", "V", "ia", "ib", "ic", L.join("\n") + "\n//# sourceURL=gx-soft-raster.js");
     } catch (e) {
       console.error("GX: error al compilar el rasterizador", e, L.join("\n"));
       return null;
@@ -1009,10 +1034,8 @@ class FlipperWebGL2 {
     if (st.hwRaw) {
       // Vértices transformados en la GPU: solo se decodifican los atributos al lote
       const hw = this.hw, base = hw.reserveRaw(count), vb = hw.rawVerts, dec = L.decode || null, mem = this.bus.mem8;
-      for (let i = 0; i < count; i++) {
-        if (dec !== null) dec(this, m, start + i * L.size, vb, mem, (base + i) * hw.rawStride);
-        else { this.decodeVertex(m, start + i * L.size, L); vb.set(this._va.subarray(0, 42), (base + i) * hw.rawStride); }
-      }
+      if (dec !== null) dec(this, m, start, vb, mem, base * hw.rawStride, count, hw.rawStride);
+      else for (let i = 0; i < count; i++) { this.decodeVertex(m, start + i * L.size, L); vb.set(this._va.subarray(0, 42), (base + i) * hw.rawStride); }
       hw.pushIndices(prim, base, count);
       const nt = prim <= 1 ? (count >> 2) * 2 : prim === 2 ? (count / 3) | 0 : count - 2;
       this.trisTotal += nt; this.trisThisFrame += nt;
@@ -1020,7 +1043,7 @@ class FlipperWebGL2 {
     }
     const V = this._V, dec = L.decode || null, va = this._va, mem = this.bus.mem8;
     for (let i = 0; i < count; i++) {
-      if (dec !== null) dec(this, m, start + i * L.size, va, mem, 0); else this.decodeVertex(m, start + i * L.size, L);
+      if (dec !== null) dec(this, m, start + i * L.size, va, mem, 0, 1, 0); else this.decodeVertex(m, start + i * L.size, L);
       this.transformVertex(V, i * VS);
     }
     this._vTop = count;                                // vértices extra del recorte van después

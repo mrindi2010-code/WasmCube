@@ -215,9 +215,11 @@ class GcBusBridge {
     const d = this.regs.dsp, blocks = d[0x36 >> 1] & 0x7FFF;
     const addr = (((d[0x30 >> 1] << 16) | d[0x32 >> 1]) & 0x01FFFFE0) >>> 0;
     if (!blocks) { this.aiDmaAt = AI_DMA_IDLE; this.updateNextEvent(); return; }
-    if (this.aiRealTime && this.audioOut && addr + blocks * 32 <= this.mem8.length) this.audioOut.pushBE(this.mem8, addr, blocks * 8);
+    // Frecuencia del DMA: AICR bit 6 (AIDFR) = 1 → 32 kHz (lo normal: AX y JAudio mezclan a 32 kHz), 0 → 48 kHz
+    const rate = (this.regs.ai[0] & 0x40) ? 32000 : 48000;
+    if (this.aiRealTime && this.audioOut && addr + blocks * 32 <= this.mem8.length) this.audioOut.pushBE(this.mem8, addr, blocks * 8, rate);
     this.aiDmaLen = blocks; this.aiDmaFrom = at;
-    this.aiDmaAt = at + (this.aiRealTime ? blocks * 8 * CPU_CLOCK_HZ / 32000 : this.insnsPerField);
+    this.aiDmaAt = at + (this.aiRealTime ? blocks * 8 * CPU_CLOCK_HZ / rate : this.insnsPerField);
     this.updateNextEvent();
   }
   aiDmaDone(insns) {

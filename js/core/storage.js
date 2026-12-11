@@ -81,7 +81,8 @@ class MemoryCardStore {
 }
 
 const SETTINGS_KEY = "CubeWasmSettings_v2";
-const DEFAULT_SETTINGS = { perfPreset: "auto", frameSkip: "auto", scale: "fit", renderer: "gpu", viIrq: true, showHud: true, triCap: 0 };
+const DEFAULT_SETTINGS = { perfPreset: "auto", frameSkip: "auto", scale: "fit", renderer: "gpu", viIrq: true, showHud: true, triCap: 0,
+  sound: true, volume: 80, muted: false, audioLatency: "normal", controls: null };
 
 function loadSettings() {
   try { return Object.assign({}, DEFAULT_SETTINGS, JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}")); }

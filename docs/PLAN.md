@@ -1,6 +1,6 @@
 # WasmCube: estado y plan de acción
 
-Repositorio público `mrindi2010-code/WasmCube`, rama `main`. Versión 1.0.0 (archivo único: `node build/build.mjs`).
+Repositorio público `mrindi2010-code/WasmCube`, rama `main`. Versión 1.1.0 (archivo único: `node build/build.mjs`).
 Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documentación del hardware.
 
 ## Estado actual (diciembre de 2026)
@@ -12,7 +12,10 @@ Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documenta
   - Renderizador por software como referencia (`?gx=soft`) y modo de comparación (`?gx=compare`).
 - Estados guardados: F2 / F4, exportar e importar `.cwss` (`js/core/savestate.js`). Llevan dentro la Memory Card: al cargar uno, la tarjeta vuelve a como estaba. Si la tarjeta actual tenía partidas más nuevas, se descarga una copia `.raw`.
 - Memory Card: se crea ya formateada y con el flash ID en la SRAM. Probada con RE4: crea su archivo de datos y, al recargar, lo encuentra.
-- Mandos, vídeos THP.
+- Mandos y teclado reasignables (ventana **🎮 Controles**, `settings.controls`); el mando de Xbox viene asignado con LT/RT analógicos.
+- Sonido configurable: sí/no, volumen, silencio y margen de audio (`settings.sound/volume/muted/audioLatency`). El DMA de audio
+  respeta AICR bit 6 (32 o 48 kHz) y el AudioWorklet remuestrea a esa frecuencia.
+- Vídeos THP.
 - Velocidad (Brave sin ventana, mismo portátil con la RTX 3050 y con la Intel UHD integrada):
   - Sunshine, aeropuerto: 95-103 % en las dos gráficas.
   - RE4, en juego (pueblo): 60-70 % con la RTX y 45-72 % con la Intel, tras unos segundos de calentar el JIT.
@@ -35,7 +38,7 @@ Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documenta
 - Hecho: el especular ya no normaliza K cuando la función difusa es "None" (antes salía hasta 10 veces más brillante).
 - Hecho: los "rayos" en gaviotas y Mario con gráficas Intel. Las matrices por vértice se leían de una textura y el
   driver de Intel lo hacía mal; ahora van como uniforms y la GPU transforma los vértices en todas las gráficas.
-- **Niebla** (BP 0xEE-0xF2): no implementada.
+- Hecho: **niebla** en la GPU (BP 0xEE-0xF2: lineal, exp, exp², inversas; perspectiva y ortográfica). Comprobada en el pueblo de RE4. Falta el ajuste de rango (BP 0xE8-0xED).
 - **Mipmaps / LOD:** el software solo usa el nivel 0; falta el sesgo de LOD en la GPU.
 - **Líneas y puntos:** no se dibujan.
 
@@ -53,6 +56,9 @@ Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documenta
     lmw/stmw, mfspr/mtspr de GQR/SPRG/SRR/HID2) y lectura rápida de psq_l cuantizado.
   - Hecho: RE4 copia el EFB a 256×196 y lo lee como 256×168; ahora se recorta en la GPU en vez de leerlo a la CPU
     cada frame (era el 13 % del tiempo).
+  - Hecho (1.1.0): los decodificadores de vértices procesan el lote entero en un bucle con las bases de los arrays
+    fuera (RE4 empuja ~2,2 M vértices/s), y psq_l rápido también desde la caché bloqueada y con tipos cuantizados.
+  - Siguiente paso de vértices: un formato compacto en vez de 176 bytes por vértice (`bufferData` ~5 % en RE4).
   - Los "12-18 fps" en partida: Sunshine PAL va a 25 fps reales como máximo y RE4 a 30; además, tras cargar
     un estado el JIT tarda unos segundos en calentar. Con los cambios: Sunshine ~100 % estable (24-26 fps).
   - JIT: enlace directo dentro del código compilado, quitar comprobaciones por instrucción y registrar las variables locales de los registros.

@@ -73,6 +73,10 @@ const check = (n, c, x = "") => { if (c) passed++; else { failed++; console.erro
   run(`bus.gxWgpPos = 0`);
   check("EFB limpiado tras la copia", run(`gx.efb32[260 * 640 + 320]`) === run(`gx.clearColor`));
 
+  // Niebla: A = 1.0 (flotante de 20 bits), B = mantisa 2^23 con exponente 1 → 1.0, C = 0.5, color 0x112233
+  run(`gx.bp[0xEE] = 0x3F800; gx.bp[0xEF] = 0x800000; gx.bp[0xF0] = 1; gx.bp[0xF1] = (2 << 21) | 0x3F000; gx.bp[0xF2] = 0x112233`);
+  check("parámetros de niebla", run(`JSON.stringify(gx.fogParams())`) === "[2,1,0.5,17,34,51]", run(`JSON.stringify(gx.fogParams())`));
+
   console.log(`${passed} pruebas GX OK, ${failed} fallidas`);
   process.exit(failed ? 1 : 0);
 })();

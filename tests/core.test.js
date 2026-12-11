@@ -130,6 +130,22 @@ function check(name, cond, extra = "") {
   { const o = run(`Array.from(afcDecodeBlock.length ? (() => { const out = new Int16Array(16), h = [100, 50]; afcDecodeBlock(new Uint8Array([0x0A, 0, 0, 0, 0, 0, 0, 0, 0]), 0, 9, AFC_COEFS, h, out); return out.slice(0, 2); })() : [])`);
     check("AFC: predicción con el par 10 (2,5·y1 − 1,5·y2)", o[0] === 175 && o[1] === 287, o); }
 
+  // psq_l desde la caché bloqueada (0xE0000000): el JIT da lo mismo que el intérprete (float y s16 con escala)
+  run(`cpu.reset(0x80008000)`);
+  W(0x80008000, 0xE0230000); // psq_l f1,0(r3),0,0 (GQR0)
+  W(0x80008004, 0xE0431008); // psq_l f2,8(r3),0,1 (GQR1)
+  W(0x80008008, 0x4E800020);
+  run(`const L = bus.lc8; L.set([0x3F, 0xC0, 0, 0, 0xC1, 0x20, 0, 0, 0xFF, 0x00, 0x01, 0x00], 0x10);
+       cpu.gqr[0] = 0; cpu.gqr[1] = (7 << 16) | (2 << 24); cpu.msr = 0x2030; cpu.gpr[3] = 0xE0000010;
+       const blk = cpu.getOrCompileBlock(0x80008000);
+       for (const d of blk) { cpu.execDecoded(d); if (d.isTerm) break; }
+       globalThis.__psqI = [cpu.fpr[1], cpu.ps1[1], cpu.fpr[2], cpu.ps1[2]];
+       cpu.fpr[1] = cpu.ps1[1] = cpu.fpr[2] = cpu.ps1[2] = 0; cpu.pc = 0x80008000;
+       const fn = jitCompileBlock(cpu, blk); fn(cpu);
+       globalThis.__psqJ = [cpu.fpr[1], cpu.ps1[1], cpu.fpr[2], cpu.ps1[2]];`);
+  check("psq_l en la caché bloqueada: JIT = intérprete", run(`__psqI.join()`) === run(`__psqJ.join()`) && run(`__psqI.join()`) === "1.5,-10,-64,64",
+    run(`__psqI.join() + " / " + __psqJ.join()`));
+
   // Bucle DCFlushRange (dcbf + addi + bdnz) sí se acelera
   run(`cpu.reset(0x80006000)`);
   W(0x80006000, 0x7C0018AC); // dcbf 0,r3

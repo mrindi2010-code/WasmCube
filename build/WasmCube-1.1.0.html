@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <!--
-  WasmCube 1.0.0 — emulador de GameCube en un solo archivo.
+  WasmCube 1.1.0 — emulador de GameCube en un solo archivo.
   Código abierto bajo licencia MIT: https://github.com/mrindi2010-code/WasmCube
   Generado con build/build.mjs; no editar a mano.
 -->
@@ -218,6 +218,31 @@ tbody tr:hover { background: rgba(139, 92, 246, .08); }
 .state-btns { display: inline-flex; gap: 6px; align-items: center; }
 .btn-sm { padding: 6px 10px; font-size: 12px; }
 
+/* ---------- volumen ---------- */
+.vol { display: inline-flex; align-items: center; gap: 6px; }
+.vol input[type="range"] { width: 110px; accent-color: var(--pink); }
+.vol #volVal { width: 24px; text-align: right; color: var(--muted); }
+.btn-icon { width: 34px; padding: 6px 0; text-align: center; }
+.btn-icon.off { border-color: rgba(255, 92, 122, .6); color: var(--err); }
+
+/* ---------- ventana de controles ---------- */
+.dialog { margin: auto; width: min(760px, 94vw); max-height: 90vh; padding: 18px 20px; color: var(--text);
+  background: linear-gradient(180deg, rgba(26, 20, 52, .97), rgba(12, 9, 26, .98)); border: 1px solid var(--line-2); border-radius: 18px;
+  box-shadow: 0 0 0 1px rgba(236, 72, 153, .15), 0 0 50px rgba(139, 92, 246, .35), 0 30px 80px rgba(0, 0, 0, .7); }
+.dialog[open] { display: flex; flex-direction: column; gap: 10px; animation: dlgin .18s ease-out; }
+.dialog::backdrop { background: rgba(5, 4, 12, .72); backdrop-filter: blur(4px); }
+@keyframes dlgin { from { opacity: 0; transform: translateY(8px) scale(.98); } }
+.ctl-wrap { max-height: min(52vh, 520px); }
+.ctl-table td { padding: 4px 8px; }
+.ctl-table .ctl-name { color: #e4dcff; font-weight: 700; font-family: var(--sans); }
+.ctl-bind { width: 100%; min-width: 92px; padding: 5px 8px; border-radius: 8px; cursor: pointer; font: 600 12px var(--mono); text-align: center;
+  background: rgba(10, 8, 24, .7); border: 1px solid var(--line-2); color: #e9e2ff; transition: border-color .15s, box-shadow .15s; }
+.ctl-bind.pad { color: #b9f3ff; }
+.ctl-bind.empty { color: var(--muted); }
+.ctl-bind:hover { border-color: var(--accent-2); box-shadow: var(--glow); }
+.ctl-bind.listening { border-color: var(--pink); color: #ffd0ea; box-shadow: 0 0 14px rgba(236, 72, 153, .55); animation: pulse 1.2s ease-in-out infinite; }
+.ctl-dead input[type="range"] { flex: 1; accent-color: var(--cyan); }
+
 </style>
 </head>
 <body>
@@ -320,6 +345,12 @@ tbody tr:hover { background: rgba(139, 92, 246, .08); }
             </select>
           </label>
           <label class="toggle"><input type="checkbox" id="chkHud" checked> <span>Mostrar FPS</span></label>
+          <span class="vol" title="Volumen del sonido">
+            <button class="btn btn-ghost btn-sm btn-icon" id="btnMute" type="button" title="Silenciar / activar sonido">🔊</button>
+            <input type="range" id="rngVolume" min="0" max="100" step="1" value="80" aria-label="Volumen">
+            <span class="mono small" id="volVal">80</span>
+          </span>
+          <button class="btn btn-ghost btn-sm" id="btnControls" type="button" title="Asignar teclas y botones del mando">🎮 Controles</button>
           <span class="state-btns">
             <button class="btn btn-ghost btn-sm" id="btnStateSave" type="button" disabled title="Guardar el estado exacto de la partida (F2)">💾 Guardar estado</button>
             <button class="btn btn-ghost btn-sm" id="btnStateLoad" type="button" disabled title="Volver al último estado guardado (F4)">↩ Cargar estado</button>
@@ -373,6 +404,22 @@ tbody tr:hover { background: rgba(139, 92, 246, .08); }
           <label class="toggle"><input type="checkbox" id="chkViIrq" checked> <span>Interrupciones de retrazado VI (recomendado)</span></label>
           <label class="toggle"><input type="checkbox" id="chkRecover" checked> <span>Recuperar saltos a direcciones inválidas (heurística)</span></label>
           <div class="kv small" id="perfInfo"></div>
+        </section>
+
+        <section class="card">
+          <h2>Sonido</h2>
+          <label class="toggle"><input type="checkbox" id="chkSound" checked> <span>Sonido activado (emula el DSP a su ritmo real)</span></label>
+          <label class="field-row">
+            <span>Margen de audio</span>
+            <select id="selLatency" title="Más margen = menos cortes si el equipo va justo, pero más retraso">
+              <option value="low">Bajo (50 ms, menos retraso)</option>
+              <option value="normal">Normal (80 ms)</option>
+              <option value="high">Alto (150 ms, sin cortes)</option>
+            </select>
+          </label>
+          <p class="muted small">Si la emulación va por debajo del 100 %, el sonido baja un poco de tono en vez de cortarse.
+            Sin sonido algunos juegos van algo más rápido.</p>
+          <div class="kv small" id="audioInfo"></div>
         </section>
 
         <section class="card">
@@ -447,6 +494,33 @@ tbody tr:hover { background: rgba(139, 92, 246, .08); }
       </div>
     </details>
 
+    <dialog class="dialog" id="dlgControls" aria-labelledby="ctlTitle">
+      <div class="row spread">
+        <h2 id="ctlTitle">Controles</h2>
+        <span class="chip" id="ctlPad">Sin mando</span>
+      </div>
+      <p class="muted small">Haz clic en una casilla y pulsa la tecla o el botón del mando que quieras. <b>Supr</b> borra la
+        casilla y <b>Esc</b> cancela. El mando por defecto es uno de Xbox (o compatible) en el modo estándar del navegador.</p>
+      <div class="table-wrap ctl-wrap">
+        <table class="ctl-table">
+          <thead><tr><th>GameCube</th><th>Tecla</th><th>Tecla 2</th><th>Mando</th><th>Mando 2</th></tr></thead>
+          <tbody id="ctlBody"></tbody>
+        </table>
+      </div>
+      <label class="field-row ctl-dead">
+        <span>Zona muerta de los sticks</span>
+        <input type="range" id="ctlDead" min="0" max="0.5" step="0.01" value="0.15" aria-label="Zona muerta">
+        <span class="mono small" id="ctlDeadVal">15 %</span>
+      </label>
+      <div class="row spread">
+        <span class="row">
+          <button class="btn btn-ghost btn-sm" id="ctlResetKeys" type="button">Teclado por defecto</button>
+          <button class="btn btn-ghost btn-sm" id="ctlResetPad" type="button">Mando por defecto</button>
+        </span>
+        <button class="btn" id="ctlClose" type="button">Listo</button>
+      </div>
+    </dialog>
+
     <footer class="muted small footer">
       WasmCube funciona sin instalar nada: abre el archivo en Chrome, Brave o Edge. Las imágenes de disco nunca salen de tu equipo.
       · Código abierto (MIT) · <a href="https://github.com/mrindi2010-code/WasmCube" target="_blank" rel="noopener">GitHub</a>
@@ -462,7 +536,7 @@ tbody tr:hover { background: rgba(139, 92, 246, .08); }
  * tiene que funcionar con doble clic sin servidor. */
 "use strict";
 
-const WASMCUBE_VERSION = "1.0.0";
+const WASMCUBE_VERSION = "1.1.0";
 const GC_MAGIC_WORD = 0xC2339F3D, WII_MAGIC_WORD = 0x5D1C9EA3;
 const BOOT_HEADER_SIZE = 0x0440, BI2_OFFSET = 0x0440, BI2_FULL_SIZE = 0x2000;
 const APPLOADER_OFFSET = 0x2440, DOL_HEADER_SIZE = 0x0100;
@@ -617,7 +691,8 @@ class MemoryCardStore {
 }
 
 const SETTINGS_KEY = "CubeWasmSettings_v2";
-const DEFAULT_SETTINGS = { perfPreset: "auto", frameSkip: "auto", scale: "fit", renderer: "gpu", viIrq: true, showHud: true, triCap: 0 };
+const DEFAULT_SETTINGS = { perfPreset: "auto", frameSkip: "auto", scale: "fit", renderer: "gpu", viIrq: true, showHud: true, triCap: 0,
+  sound: true, volume: 80, muted: false, audioLatency: "normal", controls: null };
 
 function loadSettings() {
   try { return Object.assign({}, DEFAULT_SETTINGS, JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}")); }
@@ -1141,6 +1216,8 @@ class DspUcodeHle {
 "use strict";
 
 const AUDIO_RATE = 32000;
+/* Margen de audio en cola (segundos): más margen = menos cortes si el PC va justo, pero más retraso */
+const AUDIO_LATENCY = { low: 0.05, normal: 0.08, high: 0.15 };
 
 const AUDIO_WORKLET_SRC = `
 class CubeAudio extends AudioWorkletProcessor {
@@ -1148,13 +1225,21 @@ class CubeAudio extends AudioWorkletProcessor {
     super();
     this.q = []; this.qi = 0; this.fill = 0; this.avg = 0; this.started = false;
     this.pos = 0; this.l0 = 0; this.r0 = 0; this.l1 = 0; this.r1 = 0;
-    this.base = ${AUDIO_RATE} / sampleRate;
-    this.target = ${AUDIO_RATE} * 0.08;              // ~80 ms en cola
+    this.rate = ${AUDIO_RATE}; this.lat = 0.08;
+    this.base = this.rate / sampleRate;
+    this.target = this.rate * this.lat;              // ~80 ms en cola
     this.port.onmessage = e => {
-      if (e.data === "clear") { this.q = []; this.qi = 0; this.fill = 0; this.avg = 0; this.started = false; return; }
-      this.q.push(e.data); this.fill += e.data.length / 2;
+      const d = e.data;
+      if (d === "clear") { this.q = []; this.qi = 0; this.fill = 0; this.avg = 0; this.started = false; return; }
+      if (d && d.cfg) {                              // frecuencia de la consola (32/48 kHz) y latencia
+        if (d.cfg.rate) this.rate = d.cfg.rate;
+        if (d.cfg.latency) this.lat = d.cfg.latency;
+        this.base = this.rate / sampleRate; this.target = this.rate * this.lat;
+        return;
+      }
+      this.q.push(d); this.fill += d.length / 2;
       // Demasiado retraso (pestaña en segundo plano, tirón): tirar lo más viejo
-      while (this.fill > ${AUDIO_RATE} * 0.3 && this.q.length > 1) {
+      while (this.fill > this.rate * Math.max(0.3, this.lat * 3) && this.q.length > 1) {
         const c = this.q.shift(); this.fill -= (c.length - this.qi) / 2; this.qi = 0;
       }
     };
@@ -1188,7 +1273,7 @@ registerProcessor("cube-audio", CubeAudio);
 class AudioOut {
   constructor() {
     this.ctx = null; this.node = null; this.gain = null; this.ready = false;
-    this.enabled = true; this.volume = 1;
+    this.enabled = true; this.volume = 1; this.latency = AUDIO_LATENCY.normal; this.rate = AUDIO_RATE;
     this.buf = new Float32Array(AUDIO_RATE / 4 * 2); this.len = 0;   // hasta 250 ms entre envíos
     this.peak = 0; this.frames = 0;
   }
@@ -1207,17 +1292,23 @@ class AudioOut {
       this.node = new AudioWorkletNode(this.ctx, "cube-audio", { numberOfInputs: 0, outputChannelCount: [2] });
       this.gain = this.ctx.createGain(); this.gain.gain.value = this.volume;
       this.node.connect(this.gain).connect(this.ctx.destination);
+      this.node.port.postMessage({ cfg: { rate: this.rate, latency: this.latency } });
       this.ready = true;
     }).catch(() => {}).finally(() => URL.revokeObjectURL(url));
   }
   suspend() { if (this.ctx && this.ctx.state === "running") this.ctx.suspend().catch(() => {}); this.clear(); }
   clear() { this.len = 0; if (this.node) this.node.port.postMessage("clear"); }
-  setVolume(v) { this.volume = v; if (this.gain) this.gain.gain.value = v; }
+  setVolume(v) {
+    this.volume = v;
+    if (this.gain) { if (this.ctx) this.gain.gain.setTargetAtTime(v, this.ctx.currentTime, 0.02); else this.gain.gain.value = v; }
+  }
+  setLatency(s) { this.latency = s; if (this.node) this.node.port.postMessage({ cfg: { latency: s } }); }
 
   /* frames pares (derecho, izquierdo) de 16 bits big-endian a partir de mem8[addr] */
-  pushBE(mem8, addr, frames) {
+  pushBE(mem8, addr, frames, rate = AUDIO_RATE) {
     this.frames += frames;
     if (!this.ready) return;
+    if (rate !== this.rate) { this.flush(); this.rate = rate; this.node.port.postMessage({ cfg: { rate } }); }
     if (this.len + frames * 2 > this.buf.length) this.flush();
     const b = this.buf; let j = this.len, pk = this.peak;
     for (let i = 0, a = addr; i < frames; i++, a += 4) {
@@ -1624,9 +1715,11 @@ class GcBusBridge {
     const d = this.regs.dsp, blocks = d[0x36 >> 1] & 0x7FFF;
     const addr = (((d[0x30 >> 1] << 16) | d[0x32 >> 1]) & 0x01FFFFE0) >>> 0;
     if (!blocks) { this.aiDmaAt = AI_DMA_IDLE; this.updateNextEvent(); return; }
-    if (this.aiRealTime && this.audioOut && addr + blocks * 32 <= this.mem8.length) this.audioOut.pushBE(this.mem8, addr, blocks * 8);
+    // Frecuencia del DMA: AICR bit 6 (AIDFR) = 1 → 32 kHz (lo normal: AX y JAudio mezclan a 32 kHz), 0 → 48 kHz
+    const rate = (this.regs.ai[0] & 0x40) ? 32000 : 48000;
+    if (this.aiRealTime && this.audioOut && addr + blocks * 32 <= this.mem8.length) this.audioOut.pushBE(this.mem8, addr, blocks * 8, rate);
     this.aiDmaLen = blocks; this.aiDmaFrom = at;
-    this.aiDmaAt = at + (this.aiRealTime ? blocks * 8 * CPU_CLOCK_HZ / 32000 : this.insnsPerField);
+    this.aiDmaAt = at + (this.aiRealTime ? blocks * 8 * CPU_CLOCK_HZ / rate : this.insnsPerField);
     this.updateNextEvent();
   }
   aiDmaDone(insns) {
@@ -3103,7 +3196,7 @@ const JIT_HOT_THRESHOLD = 3;   // ejecuciones interpretadas antes de compilar un
 const JIT_LOOP_LIMIT = 256;    // instrucciones máximas en un bucle encadenado antes de volver a mirar interrupciones
 const JIT_H = (() => {
   const f32 = new Float32Array(1), f64 = new Float64Array(1);
-  return { f32, u32: new Uint32Array(f32.buffer), f64, u64: new Uint32Array(f64.buffer) };
+  return { f32, u32: new Uint32Array(f32.buffer), f64, u64: new Uint32Array(f64.buffer), dq: GQR_DEQUANT };
 })();
 
 function jitCompileBlock(cpu, insns) {
@@ -3326,9 +3419,20 @@ function jitCompileBlock(cpu, insns) {
       case OP.PSQ_L: case OP.PSQ_LU: {
         const u = d.kind === OP.PSQ_LU, w = (d.raw >>> 15) & 1, i = (d.raw >>> 12) & 7, off = (d.raw << 20) >> 20;
         const bb = (!u && ra === 0) ? "0" : `g[${ra}]`;
-        // Camino rápido: GQR de tipo float sin escala y dirección alineada en MEM1
-        src.push(`ea=(${bb}+${off})>>>0;p=(ea-0x80000000)>>>0;if((c.gqr[${i}]&0x70000)===0&&p<${SZ - 7}&&(p&3)===0){v=m32[p>>>2];H.u32[0]=${BS};f[${rd}]=H.f32[0];` +
-          (w ? `q[${rd}]=1;` : `v=m32[(p>>>2)+1];H.u32[0]=${BS};q[${rd}]=H.f32[0];`) + `}else c.psqLoad(${rd},ea,${w},${i});` + (u ? `g[${ra}]=ea;` : ""));
+        // Caminos rápidos: float alineado en MEM1 (lectura de 32 bits) y, por bytes, el resto de tipos válidos en MEM1
+        // o en la caché bloqueada (0xE0000000, la usa RE4 como memoria rápida); lo demás, por psqLoad
+        const qv = (k, expr) => `${k}=Math.fround((${expr})*x);`;
+        const fb = o => `(M[p+${o}]<<24|M[p+${o + 1}]<<16|M[p+${o + 2}]<<8|M[p+${o + 3}])`;
+        src.push(`ea=(${bb}+${off})>>>0;p=(ea-0x80000000)>>>0;t=c.gqr[${i}];s=(t>>>16)&7;if(s===0&&p<${SZ - 7}&&(p&3)===0){v=m32[p>>>2];H.u32[0]=${BS};f[${rd}]=H.f32[0];` +
+          (w ? `q[${rd}]=1;` : `v=m32[(p>>>2)+1];H.u32[0]=${BS};q[${rd}]=H.f32[0];`) +
+          `}else{if(p<${SZ - 7})M=m8;else if(((ea&0xFFFFC000)>>>0)===0xE0000000&&(ea&0x3FFF)<=0x3FF8){M=L8;p=ea&0x3FFF;}else M=null;` +
+          `if(M!==null&&s===0){H.u32[0]=${fb(0)};f[${rd}]=H.f32[0];` + (w ? `q[${rd}]=1;` : `H.u32[0]=${fb(4)};q[${rd}]=H.f32[0];`) + `}` +
+          `else if(M!==null&&s>=4){x=H.dq[(t>>>24)&0x3F];` +
+          `if(s===7){${qv(`f[${rd}]`, "((M[p]<<8|M[p+1])<<16)>>16")}` + (w ? `q[${rd}]=1;` : qv(`q[${rd}]`, "((M[p+2]<<8|M[p+3])<<16)>>16")) + `}` +
+          `else if(s===5){${qv(`f[${rd}]`, "M[p]<<8|M[p+1]")}` + (w ? `q[${rd}]=1;` : qv(`q[${rd}]`, "M[p+2]<<8|M[p+3]")) + `}` +
+          `else if(s===4){${qv(`f[${rd}]`, "M[p]")}` + (w ? `q[${rd}]=1;` : qv(`q[${rd}]`, "M[p+1]")) + `}` +
+          `else{${qv(`f[${rd}]`, "(M[p]<<24)>>24")}` + (w ? `q[${rd}]=1;` : qv(`q[${rd}]`, "(M[p+1]<<24)>>24")) + `}` +
+          `}else c.psqLoad(${rd},ea,${w},${i});}` + (u ? `g[${ra}]=ea;` : ""));
         break;
       }
       case OP.PSQ_ST: case OP.PSQ_STU: {
@@ -3451,11 +3555,11 @@ function jitCompileBlock(cpu, insns) {
   const body =
     // Entre paréntesis: V8 compila la función de una vez en vez de pre-analizarla y volver a analizarla en la primera llamada
     `return (function blk_${insns[0].pc.toString(16)}(c){` +
-    `const g=c.gpr,f=c.fpr,q=c.ps1,b=c.bus,m32=b.mem32,m8=b.mem8,cp=b.codePage;let v=0,ea=0,p=0,s=0,t=0,x=0;` +
+    `const g=c.gpr,f=c.fpr,q=c.ps1,b=c.bus,m32=b.mem32,m8=b.mem8,L8=b.lc8,cp=b.codePage;let v=0,ea=0,p=0,s=0,t=0,x=0,M=null;` +
     "c._zeroRun=0;c._illRun=0;let cnt=0,ip=0,e0=0;for(;;){" + (useSwitch ? "switch(ip){" : "") +
     src.join("\n").replace(/return /g, "return cnt-e0+") + (useSwitch ? "}" : "") + "}});";
   try {
-    return new Function("D", "H", "mulhs32", "mulhu32", body)(insns, JIT_H, mulhs32, mulhu32);
+    return new Function("D", "H", "mulhs32", "mulhu32", body + "\n//# sourceURL=jit-blocks.js")(insns, JIT_H, mulhs32, mulhu32);
   } catch (e) {
     cpu.jitErrors = (cpu.jitErrors || 0) + 1;
     return null;
@@ -3837,6 +3941,7 @@ void main(){
     for (const c of usedCoords) L.push(`in vec3 vT${c};`);
     for (const m of usedMaps) L.push(`uniform highp sampler2D uS${m};`);
     L.push("uniform int R[16];uniform int K[16];uniform float uConstA;");
+    if (pe.fog) L.push("uniform vec3 uFog;uniform vec3 uFogC;");
     if (ind) L.push("uniform float uIM[21];");
     L.push("layout(location=0) out vec4 oC;layout(location=1) out uint oZ;");
     L.push("void main(){");
@@ -3968,6 +4073,19 @@ void main(){
     }
     // Profundidad lineal en pantalla (como el hardware), truncada a 24 bits
     L.push("float zl=floor(vZw/vIw);zl=clamp(zl,0.0,16777215.0);gl_FragDepth=zl/16777215.0;oZ=uint(zl);");
+    // Niebla: factor desde la profundidad de pantalla y mezcla con el color de niebla (8 bits, como el hardware)
+    if (pe.fog) {
+      const type = pe.fog & 7, ortho = (pe.fog >>> 3) & 1;
+      L.push("float zs=zl/16777216.0;");
+      L.push(ortho ? "float ze=uFog.x*zs;" : "float den=uFog.y-zs;float ze=abs(den)>1e-9?uFog.x/den:1e9;");
+      L.push("float ff=clamp(ze-uFog.z,0.0,1.0);");
+      if (type === 4) L.push("ff=1.0-exp2(-8.0*ff);");
+      else if (type === 5) L.push("ff=1.0-exp2(-8.0*ff*ff);");
+      else if (type === 6) L.push("ff=exp2(-8.0*(1.0-ff));");
+      else if (type === 7) L.push("ff=exp2(-8.0*(1.0-ff)*(1.0-ff));");
+      L.push("int fi=int(ff*256.0+0.5);ivec3 fc=ivec3(uFogC);");
+      L.push("fR=(fR*(256-fi)+fc.x*fi)>>8;fG=(fG*(256-fi)+fc.y*fi)>>8;fB=(fB*(256-fi)+fc.z*fi)>>8;");
+    }
 
     const blend = pe.blend, blendEn = blend & 1, logicEn = (blend >>> 1) & 1, sub = (blend >>> 11) & 1, logicOp = (blend >>> 12) & 15;
     if (!blendEn && !sub && logicEn) {
@@ -4019,7 +4137,7 @@ void main(){
     const prog = p.prog;
     let out = null;
     if (gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-      out = { prog, uR: gl.getUniformLocation(prog, "R"), uK: gl.getUniformLocation(prog, "K"), uHalf: gl.getUniformLocation(prog, "uHalf"), uConstA: gl.getUniformLocation(prog, "uConstA"), uS: [],
+      out = { prog, uR: gl.getUniformLocation(prog, "R"), uK: gl.getUniformLocation(prog, "K"), uHalf: gl.getUniformLocation(prog, "uHalf"), uConstA: gl.getUniformLocation(prog, "uConstA"), uS: [], uFog: gl.getUniformLocation(prog, "uFog"), uFogC: gl.getUniformLocation(prog, "uFogC"),
         raw: p.raw, uScOff: gl.getUniformLocation(prog, "uScOff"), uXF: gl.getUniformLocation(prog, "uXF"), uPM: gl.getUniformLocation(prog, "uPM"), uNM: gl.getUniformLocation(prog, "uNM"), mtxVer: -1, uIM: gl.getUniformLocation(prog, "uIM") };
       gl.useProgram(prog);
       if (out.uXF) gl.uniform1i(out.uXF, 8);
@@ -4153,6 +4271,7 @@ void main(){
     gl.useProgram(p.prog);
     gl.uniform1iv(p.uR, cur.R); gl.uniform1iv(p.uK, cur.K); gl.uniform2f(p.uHalf, this.W / 2, this.H / 2);
     if (p.uIM && cur.IM) gl.uniform1fv(p.uIM, cur.IM);
+    if (p.uFog && cur.fog) { const f = cur.fog; gl.uniform3f(p.uFog, f[0], f[1], f[2]); gl.uniform3f(p.uFogC, f[3], f[4], f[5]); }
     for (let i = 0; i < cur.tex.length; i += 2) {
       const m = cur.tex[i], u = cur.tex[i + 1];
       gl.activeTexture(gl.TEXTURE0 + m); gl.bindTexture(gl.TEXTURE_2D, this.glTexture(u));
@@ -4448,7 +4567,7 @@ void main(){
  * El rasterizador compila una función JavaScript por cada configuración distinta de TEV/mezcla/Z
  * (caché por clave), así el bucle por píxel no interpreta registros.
  *
- * Texturas indirectas solo en la GPU (gxgl.js). Pendiente: niebla, mipmaps (se usa siempre el nivel 0), líneas y puntos. */
+ * Texturas indirectas y niebla solo en la GPU (gxgl.js). Pendiente: mipmaps en el renderizador por software (se usa siempre el nivel 0), líneas y puntos. */
 "use strict";
 
 const _f32 = new Float32Array(1), _u32 = new Uint32Array(_f32.buffer);
@@ -4520,6 +4639,9 @@ function gxSample(tx, s, t, T) {
     T[0] = c & 255; T[1] = (c >>> 8) & 255; T[2] = (c >>> 16) & 255; T[3] = c >>> 24;
   }
 }
+
+/* Vista flotante de 32 bits para leer flotantes empaquetados de los registros */
+const GX_F32 = (() => { const f32 = new Float32Array(1); return { f32, u32: new Uint32Array(f32.buffer) }; })();
 
 class FlipperWebGL2 {
   constructor(canvas, bus) {
@@ -4830,7 +4952,9 @@ class FlipperWebGL2 {
       }
     };
     const idxExpr = (mode, off) => mode === 2 ? `m[o+${off}]` : `(m[o+${off}]<<8|m[o+${off + 1}])`;
-    const arr = (n, mode, off) => `((g.cp[${0xA0 + n}]&0x01FFFFFF)+${idxExpr(mode, off)}*(g.cp[${0xB0 + n}]&0xFFFF))>>>0`;
+    // Bases y pasos de los arrays indexados: se leen una vez por llamada (no cambian dentro de una primitiva)
+    const used = new Set();
+    const arr = (n, mode, off) => { used.add(n); return `(aB${n}+${idxExpr(mode, off)}*aS${n})>>>0`; };
     const sc = v => v === 1 ? "" : "*" + v;
     S.push("let a=0,p=0;");
     // posición
@@ -4870,10 +4994,13 @@ class FlipperWebGL2 {
         (T.cnt === 2 ? `va[b+${k + 1}]=${rd("mem", `a+${cs}`, T.fmt)}${ts};` : "") + "}");
     }
     // índices de matriz
-    S.push("const mA=g.cp[0x30],mB=g.cp[0x40];");
     S.push(`va[b+30]=${L.pmidx >= 0 ? `m[o+${L.pmidx}]` : "(mA&0x3F)"};`);
     for (let t = 0; t < 8; t++) S.push(`va[b+${31 + t}]=${L.tmidx[t] >= 0 ? `m[o+${L.tmidx[t]}]` : (t < 4 ? `(mA>>>${6 + t * 6})&0x3F` : `(mB>>>${(t - 4) * 6})&0x3F`)};`);
-    try { return new Function("g", "m", "o", "va", "mem", "b", S.join("\n")); }
+    // Decodifica `cnt` vértices seguidos (o += tamaño del vértice, b += paso en el destino) en una sola llamada
+    const H = ["const cp=g.cp,mA=cp[0x30],mB=cp[0x40];"];
+    for (const n of used) H.push(`const aB${n}=cp[${0xA0 + n}]&0x01FFFFFF,aS${n}=cp[${0xB0 + n}]&0xFFFF;`);
+    const body = H.join("\n") + `\nfor(let k=0;k<cnt;k++,o+=${L.size},b+=st){\n` + S.join("\n") + "\n}";
+    try { return new Function("g", "m", "o", "va", "mem", "b", "cnt", "st", body + "\n//# sourceURL=gx-vertex-decoder.js"); }
     catch (e) { console.warn("GX: decodificador de vértices", e); return null; }
   }
 
@@ -5093,6 +5220,10 @@ class FlipperWebGL2 {
       alpha: bp[0xF3] & 0xFFFFFF, zmode: bp[0x40] & 0x1F, blend: bp[0x41] & 0xFFFF, dstAlpha: bp[0x42] & 0x1FF,
       pixFmt: bp[0x43] & 7, zEarly: (bp[0x43] >>> 6) & 1
     };
+    // Niebla (BP 0xF1 bits 21-23): 2 lineal, 4 exp, 5 exp², 6 exp inversa, 7 exp² inversa; bit 20 = ortográfica.
+    // El tipo y la proyección cambian el shader; los parámetros van como uniforms (fogParams).
+    const fogSel = (bp[0xF1] >>> 21) & 7;
+    if (fogSel >= 2 && fogSel !== 3) pe.fog = fogSel | (((bp[0xF1] >>> 20) & 1) << 3);
     // Texturas indirectas (agua, calor, distorsión): solo en la GPU. GENMODE[16:18] = etapas indirectas;
     // RAS1_IREF (0x27) = textura y coordenada de cada una; RAS1_SS0/1 (0x25/0x26) = escala de sus coordenadas;
     // IND_CMD (0x10+etapa) = cómo desplaza cada etapa TEV sus coordenadas.
@@ -5140,10 +5271,23 @@ class FlipperWebGL2 {
       hwOk = !!writes && hw.setState(key, stages, coordProj, swaps, pe, this.texUnits, S, this.tevReg, this.konst,
         this.gpuVertices && this.renderMode === "gpu", (bp[0x00] >>> 14) & 3, this.scOffX, this.scOffY);
       if (hwOk && pe.ind) hw.cur.IM = this.indMatrices();
+      if (hwOk && pe.fog) hw.cur.fog = this.fogParams();
     }
     this.drawState = {
       raster, hwOk, hwRaw: hwOk && hw.cur.raw, drawable: hw ? hwOk : !!raster, numTexGens, numColorChans, anyLighting, cull: (bp[0x00] >>> 14) & 3, S
     };
+  }
+
+  /* Parámetros de la niebla → [A, B, C, R, G, B] para fog = A / (B − z) − C (perspectiva) o A·z − C (ortográfica),
+   * con z la profundidad de pantalla en [0, 1). Los registros guardan A y C como flotantes de 20 bits (signo, exponente
+   * de 8 bits, mantisa de 11) y B como mantisa de 24 bits (BP 0xEF) con exponente aparte (BP 0xF0); A va dividido por
+   * 2^exponente de B. */
+  fogParams() {
+    const bp = this.bp, H = GX_F32;
+    const f20 = v => { H.u32[0] = ((((v >>> 19) & 1) << 31) | (((v >>> 11) & 0xFF) << 23) | ((v & 0x7FF) << 12)) >>> 0; return H.f32[0]; };
+    const bs = bp[0xF0] & 0x1F, a = f20(bp[0xEE] & 0xFFFFF), c = f20(bp[0xF1] & 0xFFFFF);
+    const A = a * Math.pow(2, bs), B = ((bp[0xEF] & 0xFFFFFF) / 8388608) * Math.pow(2, bs - 1), col = bp[0xF2];
+    return [A, B, c, (col >>> 16) & 255, (col >>> 8) & 255, col & 255];
   }
 
   /* Matrices indirectas (BP 0x06-0x0E) → 3 × [fila0 (3), fila1 (3)] ya escaladas, y 3 escalas para las dinámicas.
@@ -5431,7 +5575,7 @@ class FlipperWebGL2 {
     L.push("}");
     L.push("return n;");
     try {
-      return new Function("S", "V", "ia", "ib", "ic", L.join("\n"));
+      return new Function("S", "V", "ia", "ib", "ic", L.join("\n") + "\n//# sourceURL=gx-soft-raster.js");
     } catch (e) {
       console.error("GX: error al compilar el rasterizador", e, L.join("\n"));
       return null;
@@ -5451,10 +5595,8 @@ class FlipperWebGL2 {
     if (st.hwRaw) {
       // Vértices transformados en la GPU: solo se decodifican los atributos al lote
       const hw = this.hw, base = hw.reserveRaw(count), vb = hw.rawVerts, dec = L.decode || null, mem = this.bus.mem8;
-      for (let i = 0; i < count; i++) {
-        if (dec !== null) dec(this, m, start + i * L.size, vb, mem, (base + i) * hw.rawStride);
-        else { this.decodeVertex(m, start + i * L.size, L); vb.set(this._va.subarray(0, 42), (base + i) * hw.rawStride); }
-      }
+      if (dec !== null) dec(this, m, start, vb, mem, base * hw.rawStride, count, hw.rawStride);
+      else for (let i = 0; i < count; i++) { this.decodeVertex(m, start + i * L.size, L); vb.set(this._va.subarray(0, 42), (base + i) * hw.rawStride); }
       hw.pushIndices(prim, base, count);
       const nt = prim <= 1 ? (count >> 2) * 2 : prim === 2 ? (count / 3) | 0 : count - 2;
       this.trisTotal += nt; this.trisThisFrame += nt;
@@ -5462,7 +5604,7 @@ class FlipperWebGL2 {
     }
     const V = this._V, dec = L.decode || null, va = this._va, mem = this.bus.mem8;
     for (let i = 0; i < count; i++) {
-      if (dec !== null) dec(this, m, start + i * L.size, va, mem, 0); else this.decodeVertex(m, start + i * L.size, L);
+      if (dec !== null) dec(this, m, start + i * L.size, va, mem, 0, 1, 0); else this.decodeVertex(m, start + i * L.size, L);
       this.transformVertex(V, i * VS);
     }
     this._vTop = count;                                // vértices extra del recorte van después
@@ -5733,25 +5875,90 @@ class FlipperWebGL2 {
 </script>
   <script>
 // ---- js/core/input.js ----
-/* WasmCube — entrada: teclado + mandos (Gamepad API, mapeo estándar Xbox/PlayStation). */
+/* WasmCube — entrada: teclado + mandos (Gamepad API, mapeo estándar Xbox/PlayStation), con controles reasignables.
+ * Cada control de GameCube tiene hasta 2 teclas y 2 entradas del mando. Una entrada del mando es "bN" (botón N, con su
+ * valor analógico) o "aN+" / "aN-" (eje N en ese sentido). Los gatillos L/R son analógicos si se asignan a LT/RT. */
 "use strict";
 
 const PAD = { LEFT: 0x0001, RIGHT: 0x0002, DOWN: 0x0004, UP: 0x0008, Z: 0x0010, R: 0x0020, L: 0x0040, A: 0x0100, B: 0x0200, X: 0x0400, Y: 0x0800, START: 0x1000 };
 
-const KEY_BUTTONS = {
-  KeyZ: PAD.A, KeyX: PAD.B, KeyC: PAD.X, KeyV: PAD.Y, Enter: PAD.START, Space: PAD.Z,
-  KeyQ: PAD.L, KeyE: PAD.R, KeyT: PAD.UP, KeyG: PAD.DOWN, KeyF: PAD.LEFT, KeyH: PAD.RIGHT
-};
-const KEY_HELP = "Stick: WASD/flechas • C-stick: IJKL • A=Z • B=X • X=C • Y=V • Start=Enter • L/R=Q/E • Z=Espacio • Cruceta=TFGH";
+/* Controles de GameCube en el orden en que se muestran */
+const GC_CONTROLS = [
+  { id: "A", label: "A", bit: PAD.A }, { id: "B", label: "B", bit: PAD.B }, { id: "X", label: "X", bit: PAD.X }, { id: "Y", label: "Y", bit: PAD.Y },
+  { id: "Z", label: "Z", bit: PAD.Z }, { id: "START", label: "Start", bit: PAD.START },
+  { id: "L", label: "L (gatillo)", bit: PAD.L, trig: "l" }, { id: "R", label: "R (gatillo)", bit: PAD.R, trig: "r" },
+  { id: "SUP", label: "Stick ↑", stick: "sy", dir: 1 }, { id: "SDOWN", label: "Stick ↓", stick: "sy", dir: -1 },
+  { id: "SLEFT", label: "Stick ←", stick: "sx", dir: -1 }, { id: "SRIGHT", label: "Stick →", stick: "sx", dir: 1 },
+  { id: "CUP", label: "C-stick ↑", stick: "cy", dir: 1 }, { id: "CDOWN", label: "C-stick ↓", stick: "cy", dir: -1 },
+  { id: "CLEFT", label: "C-stick ←", stick: "cx", dir: -1 }, { id: "CRIGHT", label: "C-stick →", stick: "cx", dir: 1 },
+  { id: "DUP", label: "Cruceta ↑", bit: PAD.UP }, { id: "DDOWN", label: "Cruceta ↓", bit: PAD.DOWN },
+  { id: "DLEFT", label: "Cruceta ←", bit: PAD.LEFT }, { id: "DRIGHT", label: "Cruceta →", bit: PAD.RIGHT }
+];
 
-/* Mapeo estándar del navegador → GameCube (A abajo, B izquierda, X derecha, Y arriba, como en Dolphin) */
-const GAMEPAD_BUTTONS = [[0, PAD.A], [2, PAD.B], [1, PAD.X], [3, PAD.Y], [9, PAD.START], [5, PAD.Z], [4, PAD.Z],
-  [12, PAD.UP], [13, PAD.DOWN], [14, PAD.LEFT], [15, PAD.RIGHT]];
+const DEFAULT_KEYS = {
+  A: ["KeyZ"], B: ["KeyX"], X: ["KeyC"], Y: ["KeyV"], Z: ["Space"], START: ["Enter"], L: ["KeyQ"], R: ["KeyE"],
+  SUP: ["KeyW", "ArrowUp"], SDOWN: ["KeyS", "ArrowDown"], SLEFT: ["KeyA", "ArrowLeft"], SRIGHT: ["KeyD", "ArrowRight"],
+  CUP: ["KeyI"], CDOWN: ["KeyK"], CLEFT: ["KeyJ"], CRIGHT: ["KeyL"], DUP: ["KeyT"], DDOWN: ["KeyG"], DLEFT: ["KeyF"], DRIGHT: ["KeyH"]
+};
+/* Mando Xbox (mapeo estándar del navegador): A→A, X→B, B→X, Y→Y, RB/LB→Z, Menú→Start, LT/RT→L/R */
+const DEFAULT_PAD = {
+  A: ["b0"], B: ["b2"], X: ["b1"], Y: ["b3"], Z: ["b5", "b4"], START: ["b9"], L: ["b6"], R: ["b7"],
+  SUP: ["a1-"], SDOWN: ["a1+"], SLEFT: ["a0-"], SRIGHT: ["a0+"], CUP: ["a3-"], CDOWN: ["a3+"], CLEFT: ["a2-"], CRIGHT: ["a2+"],
+  DUP: ["b12"], DDOWN: ["b13"], DLEFT: ["b14"], DRIGHT: ["b15"]
+};
+const DEFAULT_CONTROLS = { keys: DEFAULT_KEYS, pad: DEFAULT_PAD, deadzone: 0.15 };
+
+const XBOX_BUTTON_NAMES = ["A", "B", "X", "Y", "LB", "RB", "LT", "RT", "View", "Menú", "L3", "R3", "Cruceta ↑", "Cruceta ↓", "Cruceta ←", "Cruceta →", "Xbox"];
+const XBOX_AXIS_NAMES = { "a0-": "Stick izq. ←", "a0+": "Stick izq. →", "a1-": "Stick izq. ↑", "a1+": "Stick izq. ↓",
+  "a2-": "Stick der. ←", "a2+": "Stick der. →", "a3-": "Stick der. ↑", "a3+": "Stick der. ↓" };
+
+function keyName(code) {
+  if (!code) return "—";
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+  if (/^Digit\d$/.test(code)) return code.slice(5);
+  if (/^Numpad/.test(code)) return "Num " + code.slice(6);
+  const map = { ArrowUp: "↑", ArrowDown: "↓", ArrowLeft: "←", ArrowRight: "→", Space: "Espacio", Enter: "Enter", Tab: "Tab",
+    ShiftLeft: "Shift izq.", ShiftRight: "Shift der.", ControlLeft: "Ctrl izq.", ControlRight: "Ctrl der.", AltLeft: "Alt", AltRight: "Alt Gr",
+    Backspace: "Retroceso", Semicolon: "Ñ", Comma: ",", Period: ".", Slash: "-", Minus: "'", Equal: "¡", BracketLeft: "`", BracketRight: "+",
+    Backslash: "Ç", Quote: "´", Backquote: "º", IntlBackslash: "<", CapsLock: "Bloq Mayús" };
+  return map[code] || code;
+}
+function padInputName(b) {
+  if (!b) return "—";
+  if (b[0] === "b") { const i = +b.slice(1); return XBOX_BUTTON_NAMES[i] || "Botón " + i; }
+  return XBOX_AXIS_NAMES[b] || ("Eje " + b.slice(1, -1) + (b.endsWith("+") ? " +" : " −"));
+}
+
+/* Copia limpia de una configuración (rellena lo que falte con los valores por defecto) */
+function normalizeControls(c) {
+  const out = { keys: {}, pad: {}, deadzone: 0.15 };
+  for (const k of GC_CONTROLS) {
+    const kk = c && c.keys && Array.isArray(c.keys[k.id]) ? c.keys[k.id] : DEFAULT_KEYS[k.id];
+    const pp = c && c.pad && Array.isArray(c.pad[k.id]) ? c.pad[k.id] : DEFAULT_PAD[k.id];
+    out.keys[k.id] = kk.filter(x => typeof x === "string" && x).slice(0, 2);
+    out.pad[k.id] = pp.filter(x => typeof x === "string" && /^(b\d+|a\d+[+-])$/.test(x)).slice(0, 2);
+  }
+  const dz = c && c.deadzone !== null && c.deadzone !== undefined ? +c.deadzone : NaN;
+  out.deadzone = Number.isFinite(dz) && dz >= 0 && dz <= 0.6 ? dz : 0.15;
+  return out;
+}
 
 class InputManager {
   constructor(bus) {
     this.bus = bus; this.keys = new Set(); this.enabled = true;
-    this.gamepadName = "";
+    this.gamepadName = ""; this.captureKey = null;
+    this.setControls(DEFAULT_CONTROLS);
+  }
+  setControls(c) {
+    this.controls = normalizeControls(c);
+    this.boundKeys = new Set();
+    for (const id in this.controls.keys) for (const k of this.controls.keys[id]) this.boundKeys.add(k);
+  }
+  helpText() {
+    const k = this.controls.keys, n = id => (k[id] || []).map(keyName).join("/") || "—";
+    return `Stick: ${n("SUP")} ${n("SLEFT")} ${n("SDOWN")} ${n("SRIGHT")} • C-stick: ${n("CUP")} ${n("CLEFT")} ${n("CDOWN")} ${n("CRIGHT")} • ` +
+      `A=${n("A")} • B=${n("B")} • X=${n("X")} • Y=${n("Y")} • Z=${n("Z")} • Start=${n("START")} • L/R=${n("L")}/${n("R")} • ` +
+      `Cruceta=${n("DUP")}${n("DLEFT")}${n("DDOWN")}${n("DRIGHT")}`;
   }
   attach(target) {
     const ignore = e => {
@@ -5759,10 +5966,11 @@ class InputManager {
       return t && (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA" || t.isContentEditable);
     };
     target.addEventListener("keydown", e => {
+      if (this.captureKey) { e.preventDefault(); const cb = this.captureKey; this.captureKey = null; cb(e.code); return; }
       if (ignore(e) || !this.enabled) return;
-      if (KEY_BUTTONS[e.code] || /^(Arrow|Key[WASDIJKL])/.test(e.code)) {
+      if (this.boundKeys.has(e.code)) {
         this.keys.add(e.code);
-        if (e.code === "Space" || e.code.startsWith("Arrow")) e.preventDefault(); // sin scroll de la página
+        if (e.code === "Space" || e.code === "Tab" || e.code.startsWith("Arrow")) e.preventDefault(); // sin scroll de la página
       }
     });
     target.addEventListener("keyup", e => this.keys.delete(e.code));
@@ -5771,40 +5979,48 @@ class InputManager {
     target.addEventListener("gamepaddisconnected", () => { this.gamepadName = ""; });
   }
   static axis(v) { return Math.max(0, Math.min(255, Math.round(128 + v * 127))); }
+  static firstPad() {
+    const pads = (typeof navigator !== "undefined" && navigator.getGamepads) ? navigator.getGamepads() : [];
+    for (const gp of pads) if (gp && gp.connected) return gp;
+    return null;
+  }
+  /* Valor 0..1 de una entrada del mando */
+  padValue(gp, b, dz) {
+    if (b.charCodeAt(0) === 98) { const x = gp.buttons[+b.slice(1)]; return x ? (x.pressed ? Math.max(x.value, 0.95) : x.value) : 0; }
+    let v = gp.axes[+b.slice(1, -1)] || 0;
+    if (b.endsWith("-")) v = -v;
+    return v <= dz ? 0 : Math.min(1, (v - dz) / (1 - dz));
+  }
+  /* Para asignar: la primera entrada del mando que se esté pulsando ("bN" / "aN±"), o null */
+  scanPad() {
+    const gp = InputManager.firstPad(); if (!gp) return null;
+    for (let i = 0; i < gp.buttons.length; i++) if (gp.buttons[i] && (gp.buttons[i].pressed || gp.buttons[i].value > 0.6)) return "b" + i;
+    for (let i = 0; i < gp.axes.length; i++) { const v = gp.axes[i] || 0; if (Math.abs(v) > 0.6) return "a" + i + (v > 0 ? "+" : "-"); }
+    return null;
+  }
 
   /* Llamar una vez por frame: vuelca teclado + mando en el estado del puerto 1 */
   poll() {
-    const k = this.keys, s = this.bus.padState;
-    let buttons = 0;
-    for (const code of k) if (KEY_BUTTONS[code]) buttons |= KEY_BUTTONS[code];
-    let sx = 0, sy = 0, cx = 0, cy = 0;
-    if (k.has("ArrowLeft") || k.has("KeyA")) sx -= 1;
-    if (k.has("ArrowRight") || k.has("KeyD")) sx += 1;
-    if (k.has("ArrowUp") || k.has("KeyW")) sy += 1;
-    if (k.has("ArrowDown") || k.has("KeyS")) sy -= 1;
-    if (k.has("KeyJ")) cx -= 1; if (k.has("KeyL")) cx += 1;
-    if (k.has("KeyI")) cy += 1; if (k.has("KeyK")) cy -= 1;
-    let lt = (buttons & PAD.L) ? 255 : 0, rt = (buttons & PAD.R) ? 255 : 0;
-
-    const pads = (typeof navigator !== "undefined" && navigator.getGamepads) ? navigator.getGamepads() : [];
-    for (const gp of pads) {
-      if (!gp || !gp.connected) continue;
-      this.gamepadName = gp.id;
-      for (const [i, bit] of GAMEPAD_BUTTONS) if (gp.buttons[i] && gp.buttons[i].pressed) buttons |= bit;
-      const dz = v => Math.abs(v) < 0.15 ? 0 : v;
-      const ax = dz(gp.axes[0] || 0), ay = dz(gp.axes[1] || 0), bx = dz(gp.axes[2] || 0), by = dz(gp.axes[3] || 0);
-      if (ax || ay) { sx = ax; sy = -ay; }
-      if (bx || by) { cx = bx; cy = -by; }
-      const l = gp.buttons[6] ? gp.buttons[6].value : 0, r = gp.buttons[7] ? gp.buttons[7].value : 0;
-      lt = Math.max(lt, Math.round(l * 255)); rt = Math.max(rt, Math.round(r * 255));
-      if (l > 0.9) buttons |= PAD.L;
-      if (r > 0.9) buttons |= PAD.R;
-      break; // solo el primer mando → puerto 1
+    const k = this.keys, s = this.bus.padState, c = this.controls;
+    const gp = InputManager.firstPad();
+    if (gp) this.gamepadName = gp.id;
+    const dz = c.deadzone;
+    let buttons = 0, l = 0, r = 0;
+    const st = { sx: 0, sy: 0, cx: 0, cy: 0 };
+    for (const ctl of GC_CONTROLS) {
+      let v = 0;
+      for (const code of c.keys[ctl.id]) if (k.has(code)) { v = 1; break; }
+      if (gp && v < 1) for (const b of c.pad[ctl.id]) { const x = this.padValue(gp, b, dz); if (x > v) v = x; }
+      if (!v) continue;
+      if (ctl.stick) st[ctl.stick] += v * ctl.dir;
+      else if (ctl.trig) { if (ctl.trig === "l") l = v; else r = v; if (v > 0.9) buttons |= ctl.bit; }
+      else if (v >= 0.5) buttons |= ctl.bit;
     }
+    const cl = x => x > 1 ? 1 : x < -1 ? -1 : x;
     s.buttons = this.enabled ? buttons : 0;
-    s.stickX = InputManager.axis(sx); s.stickY = InputManager.axis(sy);
-    s.cX = InputManager.axis(cx); s.cY = InputManager.axis(cy);
-    s.l = lt; s.r = rt;
+    s.stickX = InputManager.axis(cl(st.sx)); s.stickY = InputManager.axis(cl(st.sy));
+    s.cX = InputManager.axis(cl(st.cx)); s.cY = InputManager.axis(cl(st.cy));
+    s.l = Math.round(l * 255); s.r = Math.round(r * 255);
   }
 }
 
@@ -5940,12 +6156,9 @@ function detectPerfPreset() {
 class CubeEmulator {
   constructor(canvas) {
     this.bus = new GcBusBridge();
-    // Sonido: DMA de audio a su ritmo real + mezcla de voces AX + AudioWorklet (?audio=0 lo quita y vuelve al ritmo
-    // antiguo de un AIDINT por campo)
+    // Sonido: DMA de audio a su ritmo real + mezcla de voces del DSP + AudioWorklet. Se configura en applySettings
+    // (sonido sí/no, volumen, latencia); ?audio=0 en la URL lo quita siempre.
     this.audio = typeof AudioOut === "function" ? new AudioOut() : null;
-    const wantAudio = typeof location === "undefined" || new URLSearchParams(location.search).get("audio") !== "0";
-    if (this.audio) this.audio.enabled = wantAudio;
-    this.bus.aiRealTime = wantAudio;
     this.bus.audioOut = this.audio;
     this.cpu = new GekkoCPU(this.bus);
     this.gfx = new FlipperWebGL2(canvas, this.bus);
@@ -5981,6 +6194,21 @@ class CubeEmulator {
     this.speedLimit = typeof location === "undefined" || new URLSearchParams(location.search).get("speed") !== "max";
     this.bus.viIrqEnabled = this.settings.viIrq !== false;
     this.frameSkip = this.settings.frameSkip === "auto" ? p.skip : (parseInt(this.settings.frameSkip, 10) || 0);
+    // Controles
+    if (this.input) this.input.setControls(this.settings.controls);
+    // Sonido: sin él, el DMA de audio vuelve al ritmo antiguo (un AIDINT por campo) y no se mezcla nada audible
+    const urlAudio = typeof location === "undefined" || new URLSearchParams(location.search).get("audio") !== "0";
+    const wantAudio = urlAudio && this.settings.sound !== false;
+    this.bus.aiRealTime = wantAudio;
+    if (this.audio) {
+      const was = this.audio.enabled;
+      this.audio.enabled = wantAudio;
+      const vol = Math.max(0, Math.min(100, +this.settings.volume || 0)) / 100;
+      this.audio.setVolume(this.settings.muted ? 0 : vol * vol);             // curva cuadrática: más natural al oído
+      this.audio.setLatency(AUDIO_LATENCY[this.settings.audioLatency] || AUDIO_LATENCY.normal);
+      if (!wantAudio && was) this.audio.suspend();
+      else if (wantAudio && !was && this.running) this.audio.start();
+    }
     return this.settings;
   }
 
@@ -6334,7 +6562,8 @@ async function runCoreSelfTest(gfx) {
   /* ---------------- arranque ---------------- */
   $("hwLine").textContent = "GPU: " + emu.gfx.gpuName + (HOST_FARBLED ? " • núcleos/RAM ocultos por el navegador"
     : " • " + HOST_CORES + " hilos • ~" + HOST_RAM_GB + " GB RAM");
-  $("controlsHelp").textContent = "Controles: " + KEY_HELP + " • También funcionan mandos USB/Bluetooth.";
+  const refreshHelp = () => { $("controlsHelp").textContent = "Controles: " + emu.input.helpText() + " • También funcionan mandos USB/Bluetooth (Xbox o compatibles)."; };
+  refreshHelp();
 
   runCoreSelfTest(emu.gfx)
     .then(() => chip($("chipSelfTest"), "Auto-test OK", "ok"))
@@ -6360,6 +6589,8 @@ async function runCoreSelfTest(gfx) {
   $("selRenderer").value = emu.gfx.renderMode === "soft" ? "soft" : "gpu";
   $("chkViIrq").checked = s.viIrq !== false; $("chkHud").checked = s.showHud !== false;
   applyScale(s.scale); refreshPresetUi();
+  $("chkSound").checked = s.sound !== false; $("selLatency").value = s.audioLatency || "normal";
+  refreshVolumeUi();
 
   if (SaveFolder.supported()) {
     SaveFolder.restore().then(h => { if (h) $("cardState").textContent = "Carpeta de guardado: " + h.name; });
@@ -6536,6 +6767,113 @@ async function runCoreSelfTest(gfx) {
   }
   $("btnFullscreen").addEventListener("click", toggleFullscreen);
   $("glCanvas").addEventListener("dblclick", toggleFullscreen);
+
+  /* ---------------- Sonido ---------------- */
+  function refreshVolumeUi() {
+    const st = emu.settings, v = Math.round(+st.volume || 0), off = st.muted || st.sound === false || v === 0;
+    $("rngVolume").value = String(v); $("volVal").textContent = String(v);
+    $("btnMute").textContent = off ? "🔇" : (v < 40 ? "🔈" : "🔊");
+    $("btnMute").classList.toggle("off", !!off);
+    const a = emu.audio;
+    kv($("audioInfo"), [
+      ["Salida", a && a.ctx ? (a.ctx.sampleRate / 1000).toFixed(1) + " kHz (" + a.ctx.state + ")" : "se activa al pulsar Jugar"],
+      ["Consola", a ? (a.rate / 1000) + " kHz" : "—"],
+      ["Microcódigo DSP", emu.bus.dspUcode ? emu.bus.dspUcode.name : "—"]
+    ]);
+  }
+  $("rngVolume").addEventListener("input", e => { emu.applySettings({ volume: +e.target.value, muted: false }); refreshVolumeUi(); });
+  $("btnMute").addEventListener("click", () => {
+    if (emu.settings.sound === false) { emu.applySettings({ sound: true, muted: false }); $("chkSound").checked = true; }
+    else emu.applySettings({ muted: !emu.settings.muted });
+    if (!emu.settings.muted && emu.running && emu.audio) emu.audio.start();
+    refreshVolumeUi();
+  });
+  $("chkSound").addEventListener("change", e => { emu.applySettings({ sound: e.target.checked }); refreshVolumeUi(); });
+  $("selLatency").addEventListener("change", e => emu.applySettings({ audioLatency: e.target.value }));
+  $("advanced").addEventListener("toggle", () => { if ($("advanced").open) refreshVolumeUi(); });
+
+  /* ---------------- Controles (reasignables) ---------------- */
+  const ctl = { cap: null, raf: 0 };
+  function saveControls(c) { emu.applySettings({ controls: c }); refreshHelp(); renderControls(); }
+  function renderControls() {
+    const c = emu.input.controls, body = $("ctlBody");
+    body.innerHTML = "";
+    for (const g of GC_CONTROLS) {
+      const tr = document.createElement("tr");
+      const th = document.createElement("td"); th.textContent = g.label; th.className = "ctl-name"; tr.appendChild(th);
+      for (const [kind, slot] of [["keys", 0], ["keys", 1], ["pad", 0], ["pad", 1]]) {
+        const td = document.createElement("td"), b = document.createElement("button");
+        const val = c[kind][g.id][slot];
+        b.type = "button"; b.className = "ctl-bind" + (val ? "" : " empty") + (kind === "pad" ? " pad" : "");
+        b.textContent = val ? (kind === "keys" ? keyName(val) : padInputName(val)) : "—";
+        if (ctl.cap && ctl.cap.id === g.id && ctl.cap.kind === kind && ctl.cap.slot === slot) { b.classList.add("listening"); b.textContent = kind === "keys" ? "Pulsa una tecla…" : "Pulsa en el mando…"; }
+        b.addEventListener("click", () => startCapture(g.id, kind, slot));
+        td.appendChild(b); tr.appendChild(td);
+      }
+      body.appendChild(tr);
+    }
+    $("ctlDead").value = String(c.deadzone); $("ctlDeadVal").textContent = Math.round(c.deadzone * 100) + " %";
+    const gp = InputManager.firstPad();
+    chip($("ctlPad"), gp ? "🎮 " + gp.id.replace(/\(.*?\)/g, "").trim().slice(0, 32) + (gp.mapping === "standard" ? "" : " (no estándar)") : "Sin mando: pulsa un botón", gp ? "ok" : "");
+  }
+  function setBinding(id, kind, slot, val) {
+    const c = JSON.parse(JSON.stringify(emu.input.controls));
+    // Una tecla/entrada solo puede mover un control: se quita de donde estuviera
+    if (val) for (const k in c[kind]) c[kind][k] = c[kind][k].filter(x => x !== val);
+    const arr = c[kind][id].slice(); arr[slot] = val; c[kind][id] = arr.filter(Boolean);
+    saveControls(c);
+  }
+  function stopCapture() {
+    ctl.cap = null; emu.input.captureKey = null;
+    if (ctl.raf) cancelAnimationFrame(ctl.raf); ctl.raf = 0;
+  }
+  function startCapture(id, kind, slot) {
+    stopCapture();
+    ctl.cap = { id, kind, slot };
+    renderControls();
+    if (kind === "keys") {
+      emu.input.captureKey = code => {
+        stopCapture();
+        if (code === "Escape") renderControls();
+        else setBinding(id, kind, slot, code === "Delete" || code === "Backspace" ? null : code);
+      };
+    } else {
+      // Mando: se espera a que no haya nada pulsado y luego se toma la primera entrada que se active
+      let armed = false;
+      const tick = () => {
+        const hit = emu.input.scanPad();
+        if (!armed) armed = hit === null;
+        else if (hit) { stopCapture(); setBinding(id, kind, slot, hit); return; }
+        ctl.raf = requestAnimationFrame(tick);
+      };
+      emu.input.captureKey = code => {                    // Esc / Supr también valen para la columna del mando
+        stopCapture();
+        if (code === "Delete" || code === "Backspace") setBinding(id, kind, slot, null); else renderControls();
+      };
+      ctl.raf = requestAnimationFrame(tick);
+    }
+  }
+  function openControls() {
+    const d = $("dlgControls");
+    emu.input.enabled = false; emu.input.keys.clear();
+    renderControls();
+    if (d.showModal) d.showModal(); else d.setAttribute("open", "");
+  }
+  function closeControls() {
+    stopCapture(); emu.input.enabled = true;
+    const d = $("dlgControls"); if (d.close) d.close(); else d.removeAttribute("open");
+  }
+  $("btnControls").addEventListener("click", openControls);
+  $("ctlClose").addEventListener("click", closeControls);
+  $("dlgControls").addEventListener("close", () => { stopCapture(); emu.input.enabled = true; });
+  $("dlgControls").addEventListener("cancel", e => { if (ctl.cap) { e.preventDefault(); stopCapture(); renderControls(); } });
+  $("ctlDead").addEventListener("input", e => {
+    const c = JSON.parse(JSON.stringify(emu.input.controls)); c.deadzone = +e.target.value;
+    emu.applySettings({ controls: c }); $("ctlDeadVal").textContent = Math.round(c.deadzone * 100) + " %";
+  });
+  $("ctlResetKeys").addEventListener("click", () => { const c = JSON.parse(JSON.stringify(emu.input.controls)); c.keys = DEFAULT_KEYS; saveControls(c); });
+  $("ctlResetPad").addEventListener("click", () => { const c = JSON.parse(JSON.stringify(emu.input.controls)); c.pad = DEFAULT_PAD; c.deadzone = 0.15; saveControls(c); });
+  window.addEventListener("gamepadconnected", () => { if ($("dlgControls").open) renderControls(); });
 
   /* ---------------- Memory Card ---------------- */
   $("btnCardImport").addEventListener("click", () => $("cardInput").click());

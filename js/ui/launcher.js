@@ -37,7 +37,8 @@
   /* ---------------- arranque ---------------- */
   $("hwLine").textContent = "GPU: " + emu.gfx.gpuName + (HOST_FARBLED ? " • núcleos/RAM ocultos por el navegador"
     : " • " + HOST_CORES + " hilos • ~" + HOST_RAM_GB + " GB RAM");
-  $("controlsHelp").textContent = "Controles: " + KEY_HELP + " • También funcionan mandos USB/Bluetooth.";
+  const refreshHelp = () => { $("controlsHelp").textContent = "Controles: " + emu.input.helpText() + " • También funcionan mandos USB/Bluetooth (Xbox o compatibles)."; };
+  refreshHelp();
 
   runCoreSelfTest(emu.gfx)
     .then(() => chip($("chipSelfTest"), "Auto-test OK", "ok"))
@@ -63,6 +64,8 @@
   $("selRenderer").value = emu.gfx.renderMode === "soft" ? "soft" : "gpu";
   $("chkViIrq").checked = s.viIrq !== false; $("chkHud").checked = s.showHud !== false;
   applyScale(s.scale); refreshPresetUi();
+  $("chkSound").checked = s.sound !== false; $("selLatency").value = s.audioLatency || "normal";
+  refreshVolumeUi();
 
   if (SaveFolder.supported()) {
     SaveFolder.restore().then(h => { if (h) $("cardState").textContent = "Carpeta de guardado: " + h.name; });
@@ -239,6 +242,113 @@
   }
   $("btnFullscreen").addEventListener("click", toggleFullscreen);
   $("glCanvas").addEventListener("dblclick", toggleFullscreen);
+
+  /* ---------------- Sonido ---------------- */
+  function refreshVolumeUi() {
+    const st = emu.settings, v = Math.round(+st.volume || 0), off = st.muted || st.sound === false || v === 0;
+    $("rngVolume").value = String(v); $("volVal").textContent = String(v);
+    $("btnMute").textContent = off ? "🔇" : (v < 40 ? "🔈" : "🔊");
+    $("btnMute").classList.toggle("off", !!off);
+    const a = emu.audio;
+    kv($("audioInfo"), [
+      ["Salida", a && a.ctx ? (a.ctx.sampleRate / 1000).toFixed(1) + " kHz (" + a.ctx.state + ")" : "se activa al pulsar Jugar"],
+      ["Consola", a ? (a.rate / 1000) + " kHz" : "—"],
+      ["Microcódigo DSP", emu.bus.dspUcode ? emu.bus.dspUcode.name : "—"]
+    ]);
+  }
+  $("rngVolume").addEventListener("input", e => { emu.applySettings({ volume: +e.target.value, muted: false }); refreshVolumeUi(); });
+  $("btnMute").addEventListener("click", () => {
+    if (emu.settings.sound === false) { emu.applySettings({ sound: true, muted: false }); $("chkSound").checked = true; }
+    else emu.applySettings({ muted: !emu.settings.muted });
+    if (!emu.settings.muted && emu.running && emu.audio) emu.audio.start();
+    refreshVolumeUi();
+  });
+  $("chkSound").addEventListener("change", e => { emu.applySettings({ sound: e.target.checked }); refreshVolumeUi(); });
+  $("selLatency").addEventListener("change", e => emu.applySettings({ audioLatency: e.target.value }));
+  $("advanced").addEventListener("toggle", () => { if ($("advanced").open) refreshVolumeUi(); });
+
+  /* ---------------- Controles (reasignables) ---------------- */
+  const ctl = { cap: null, raf: 0 };
+  function saveControls(c) { emu.applySettings({ controls: c }); refreshHelp(); renderControls(); }
+  function renderControls() {
+    const c = emu.input.controls, body = $("ctlBody");
+    body.innerHTML = "";
+    for (const g of GC_CONTROLS) {
+      const tr = document.createElement("tr");
+      const th = document.createElement("td"); th.textContent = g.label; th.className = "ctl-name"; tr.appendChild(th);
+      for (const [kind, slot] of [["keys", 0], ["keys", 1], ["pad", 0], ["pad", 1]]) {
+        const td = document.createElement("td"), b = document.createElement("button");
+        const val = c[kind][g.id][slot];
+        b.type = "button"; b.className = "ctl-bind" + (val ? "" : " empty") + (kind === "pad" ? " pad" : "");
+        b.textContent = val ? (kind === "keys" ? keyName(val) : padInputName(val)) : "—";
+        if (ctl.cap && ctl.cap.id === g.id && ctl.cap.kind === kind && ctl.cap.slot === slot) { b.classList.add("listening"); b.textContent = kind === "keys" ? "Pulsa una tecla…" : "Pulsa en el mando…"; }
+        b.addEventListener("click", () => startCapture(g.id, kind, slot));
+        td.appendChild(b); tr.appendChild(td);
+      }
+      body.appendChild(tr);
+    }
+    $("ctlDead").value = String(c.deadzone); $("ctlDeadVal").textContent = Math.round(c.deadzone * 100) + " %";
+    const gp = InputManager.firstPad();
+    chip($("ctlPad"), gp ? "🎮 " + gp.id.replace(/\(.*?\)/g, "").trim().slice(0, 32) + (gp.mapping === "standard" ? "" : " (no estándar)") : "Sin mando: pulsa un botón", gp ? "ok" : "");
+  }
+  function setBinding(id, kind, slot, val) {
+    const c = JSON.parse(JSON.stringify(emu.input.controls));
+    // Una tecla/entrada solo puede mover un control: se quita de donde estuviera
+    if (val) for (const k in c[kind]) c[kind][k] = c[kind][k].filter(x => x !== val);
+    const arr = c[kind][id].slice(); arr[slot] = val; c[kind][id] = arr.filter(Boolean);
+    saveControls(c);
+  }
+  function stopCapture() {
+    ctl.cap = null; emu.input.captureKey = null;
+    if (ctl.raf) cancelAnimationFrame(ctl.raf); ctl.raf = 0;
+  }
+  function startCapture(id, kind, slot) {
+    stopCapture();
+    ctl.cap = { id, kind, slot };
+    renderControls();
+    if (kind === "keys") {
+      emu.input.captureKey = code => {
+        stopCapture();
+        if (code === "Escape") renderControls();
+        else setBinding(id, kind, slot, code === "Delete" || code === "Backspace" ? null : code);
+      };
+    } else {
+      // Mando: se espera a que no haya nada pulsado y luego se toma la primera entrada que se active
+      let armed = false;
+      const tick = () => {
+        const hit = emu.input.scanPad();
+        if (!armed) armed = hit === null;
+        else if (hit) { stopCapture(); setBinding(id, kind, slot, hit); return; }
+        ctl.raf = requestAnimationFrame(tick);
+      };
+      emu.input.captureKey = code => {                    // Esc / Supr también valen para la columna del mando
+        stopCapture();
+        if (code === "Delete" || code === "Backspace") setBinding(id, kind, slot, null); else renderControls();
+      };
+      ctl.raf = requestAnimationFrame(tick);
+    }
+  }
+  function openControls() {
+    const d = $("dlgControls");
+    emu.input.enabled = false; emu.input.keys.clear();
+    renderControls();
+    if (d.showModal) d.showModal(); else d.setAttribute("open", "");
+  }
+  function closeControls() {
+    stopCapture(); emu.input.enabled = true;
+    const d = $("dlgControls"); if (d.close) d.close(); else d.removeAttribute("open");
+  }
+  $("btnControls").addEventListener("click", openControls);
+  $("ctlClose").addEventListener("click", closeControls);
+  $("dlgControls").addEventListener("close", () => { stopCapture(); emu.input.enabled = true; });
+  $("dlgControls").addEventListener("cancel", e => { if (ctl.cap) { e.preventDefault(); stopCapture(); renderControls(); } });
+  $("ctlDead").addEventListener("input", e => {
+    const c = JSON.parse(JSON.stringify(emu.input.controls)); c.deadzone = +e.target.value;
+    emu.applySettings({ controls: c }); $("ctlDeadVal").textContent = Math.round(c.deadzone * 100) + " %";
+  });
+  $("ctlResetKeys").addEventListener("click", () => { const c = JSON.parse(JSON.stringify(emu.input.controls)); c.keys = DEFAULT_KEYS; saveControls(c); });
+  $("ctlResetPad").addEventListener("click", () => { const c = JSON.parse(JSON.stringify(emu.input.controls)); c.pad = DEFAULT_PAD; c.deadzone = 0.15; saveControls(c); });
+  window.addEventListener("gamepadconnected", () => { if ($("dlgControls").open) renderControls(); });
 
   /* ---------------- Memory Card ---------------- */
   $("btnCardImport").addEventListener("click", () => $("cardInput").click());

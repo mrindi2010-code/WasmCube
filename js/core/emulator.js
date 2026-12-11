@@ -24,12 +24,9 @@ function detectPerfPreset() {
 class CubeEmulator {
   constructor(canvas) {
     this.bus = new GcBusBridge();
-    // Sonido: DMA de audio a su ritmo real + mezcla de voces AX + AudioWorklet (?audio=0 lo quita y vuelve al ritmo
-    // antiguo de un AIDINT por campo)
+    // Sonido: DMA de audio a su ritmo real + mezcla de voces del DSP + AudioWorklet. Se configura en applySettings
+    // (sonido sí/no, volumen, latencia); ?audio=0 en la URL lo quita siempre.
     this.audio = typeof AudioOut === "function" ? new AudioOut() : null;
-    const wantAudio = typeof location === "undefined" || new URLSearchParams(location.search).get("audio") !== "0";
-    if (this.audio) this.audio.enabled = wantAudio;
-    this.bus.aiRealTime = wantAudio;
     this.bus.audioOut = this.audio;
     this.cpu = new GekkoCPU(this.bus);
     this.gfx = new FlipperWebGL2(canvas, this.bus);
@@ -65,6 +62,21 @@ class CubeEmulator {
     this.speedLimit = typeof location === "undefined" || new URLSearchParams(location.search).get("speed") !== "max";
     this.bus.viIrqEnabled = this.settings.viIrq !== false;
     this.frameSkip = this.settings.frameSkip === "auto" ? p.skip : (parseInt(this.settings.frameSkip, 10) || 0);
+    // Controles
+    if (this.input) this.input.setControls(this.settings.controls);
+    // Sonido: sin él, el DMA de audio vuelve al ritmo antiguo (un AIDINT por campo) y no se mezcla nada audible
+    const urlAudio = typeof location === "undefined" || new URLSearchParams(location.search).get("audio") !== "0";
+    const wantAudio = urlAudio && this.settings.sound !== false;
+    this.bus.aiRealTime = wantAudio;
+    if (this.audio) {
+      const was = this.audio.enabled;
+      this.audio.enabled = wantAudio;
+      const vol = Math.max(0, Math.min(100, +this.settings.volume || 0)) / 100;
+      this.audio.setVolume(this.settings.muted ? 0 : vol * vol);             // curva cuadrática: más natural al oído
+      this.audio.setLatency(AUDIO_LATENCY[this.settings.audioLatency] || AUDIO_LATENCY.normal);
+      if (!wantAudio && was) this.audio.suspend();
+      else if (wantAudio && !was && this.running) this.audio.start();
+    }
     return this.settings;
   }
 
