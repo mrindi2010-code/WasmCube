@@ -39,7 +39,9 @@ class GcBusBridge {
     this.padState = { buttons: 0, stickX: 128, stickY: 128, cX: 128, cY: 128, l: 0, r: 0 };
     this.discGeneration = 0;
     this.insnsPerField = CPU_CLOCK_HZ / 60; this.nextFieldAt = this.insnsPerField;
-    this.aiDmaAt = AI_DMA_IDLE; this.arDmaAt = AI_DMA_IDLE; this.nextEventAt = this.nextFieldAt;
+    this.aiDmaAt = AI_DMA_IDLE; this.arDmaAt = AI_DMA_IDLE; this.diDmaAt = AI_DMA_IDLE; this.diPending = null;
+    this.nextEventAt = this.nextFieldAt;
+    this.onDiDone = null;      // el emulador lo pone cuando la CPU paró a esperar una lectura del archivo
     this.audioOut = null;      // salida de sonido (js/core/audio.js), la pone el emulador
     // Ritmo real del DMA de audio (un AIDINT por bloque, 5 ms con AX) y sonido. false = un AIDINT por campo de vídeo
     // (?audio=0). El emulador lo activa por defecto.
@@ -54,8 +56,9 @@ class GcBusBridge {
     this.devCounts = { vi: 0, pe: 0, gx: 0, dsp: 0, ai: 0, exi: 0, si: 0, di: 0 };
     this.mmioTrace = []; this.traceLimit = this.traceLimit || 6; this.dvdReads = 0; this.fieldCount = 0; this.wgpRam = false;
     this.dspQueue = []; this.dspRom = { active: true, cmd: 0, regs: {} }; this.dspUcode = null;
-    this.nextFieldAt = this.insnsPerField; this.aiDmaAt = AI_DMA_IDLE; this.arDmaAt = AI_DMA_IDLE; this.updateNextEvent();
-    this.discGeneration++; // descarta DMAs de DVD pendientes de una sesión anterior
+    this.nextFieldAt = this.insnsPerField; this.aiDmaAt = AI_DMA_IDLE; this.arDmaAt = AI_DMA_IDLE;
+    this.diDmaAt = AI_DMA_IDLE; this.diPending = null; this.updateNextEvent();
+    this.discGeneration++; this.diBusy = 0; // descarta DMAs de DVD pendientes de una sesión anterior
     this.regs = {
       pi_intsr: PI_INT.RSWST, // RSWST=1 → botón reset NO pulsado
       pi_intmr: 0, pi_fifo_base: 0, pi_fifo_end: 0, pi_fifo_wp: 0, pi_fifo_rp: 0, pi_console_type: 3,
@@ -217,6 +220,7 @@ class GcBusBridge {
   checkEvents(insns) {
     if (insns < this.nextEventAt) return;
     if (insns >= this.arDmaAt) this.aramDmaDone();
+    if (insns >= this.diDmaAt) this.diDmaDone();
     if (insns >= this.aiDmaAt) this.aiDmaDone(insns);
     if (insns >= this.nextFieldAt) {
       this.nextFieldAt += this.insnsPerField;
@@ -228,7 +232,7 @@ class GcBusBridge {
     }
     this.updateNextEvent();
   }
-  updateNextEvent() { this.nextEventAt = Math.min(this.nextFieldAt, this.aiDmaAt, this.arDmaAt); }
+  updateNextEvent() { this.nextEventAt = Math.min(this.nextFieldAt, this.aiDmaAt, this.arDmaAt, this.diDmaAt); }
 
   /* ---- DMA de audio (AI): reproduce bloques de 32 bytes de RAM (pares de 16 bits a 32 kHz) ----
    * Al arrancar (bit 15 de 0x0C005036) se toman dirección y longitud; cuando termina el bloque salta AIDINT y el DMA
@@ -296,6 +300,17 @@ class GcBusBridge {
     this.regs.di_sr |= error ? DISR.DEINT : DISR.TCINT;
     this.bootActivity.dvdCompletions++;
     this.updateDiInterrupt();
+  }
+  /* Fin de una lectura de DVD que ya estaba en la caché (evento temporizado de triggerDiDma). */
+  diDmaDone() {
+    const p = this.diPending;
+    this.diDmaAt = AI_DMA_IDLE; this.diPending = null; this.updateNextEvent();
+    if (!p) return;
+    this.mem8.set(p.bytes, p.memPhys);
+    this.notifyRange(p.memPhys, p.len);
+    this.regs.di_mar = (p.memPhys + p.len) >>> 0;
+    this.regs.di_length = 0;
+    this.completeDi(false);
   }
 
   /* DMA de ARAM. La copia se hace al arrancar, pero el fin (bit 0x200 de DSP_CSR a 0, contador a 0 y ARINT)
@@ -669,9 +684,22 @@ class GcBusBridge {
       const discOff = (this.regs.di_cmdbuf1 * 4) >>> 0;
       this.traceMmio("DI_READ " + hex32(discOff) + " -> " + hex32(memPhys) + " (" + len + "B)");
       if (memPhys + len <= MEM1_SIZE && discOff + len <= this.reader.size) {
+        if (this.diDmaAt !== AI_DMA_IDLE) this.diDmaDone();   // no se solapan: la anterior termina antes
+        // Datos ya en la caché (lo normal con la lectura adelantada): la CPU sigue corriendo y el fin llega como
+        // un evento tras el tiempo de la transferencia. Antes la CPU se paraba en cada lectura hasta el siguiente
+        // frame del navegador, así que una carga de RE4 (cientos de lecturas de 128 KB) se arrastraba a 3 VPS y
+        // el sonido se quedaba sin datos mientras tanto.
+        const ready = this.cpu && this.reader.peek ? this.reader.peek(discOff, len) : null;
+        if (ready) {
+          this.diPending = { bytes: ready, memPhys, len };
+          this.diDmaAt = this.cpu.totalInsns + Math.max(DI_DMA_MIN_CYCLES, len * DI_DMA_CYCLES_PER_BYTE);
+          this.updateNextEvent();
+          return;
+        }
         this.diBusy = (this.diBusy || 0) + 1;
         try {
-          const bytes = await this.reader.readBytes(discOff, len).finally(() => { this.diBusy--; });
+          // Una lectura de una sesión anterior (reset, estado cargado) no descuenta: el contador ya se puso a cero
+          const bytes = await this.reader.readBytes(discOff, len).finally(() => { if (gen === this.discGeneration) this.diBusy--; });
           if (gen !== this.discGeneration) return; // se cargó otra ISO / reset mientras leíamos
           this.mem8.set(bytes, memPhys);
           this.notifyRange(memPhys, len);
@@ -681,6 +709,8 @@ class GcBusBridge {
         } catch (e) {
           if (gen === this.discGeneration) this.completeDi(true);
         }
+        // La CPU paró a esperar estos datos: que siga ya, sin esperar al siguiente frame del navegador
+        if (gen === this.discGeneration && this.onDiDone) { const w = this.onDiDone; this.onDiDone = null; w(); }
       } else {
         this.traceMmio("DI_READ fuera de rango " + hex32(memPhys) + "+" + len);
         this.regs.di_length = 0;

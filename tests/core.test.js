@@ -4,7 +4,7 @@ const fs = require("fs"), path = require("path"), vm = require("vm");
 
 const root = path.join(__dirname, "..");
 const ctx = vm.createContext({ console, performance, TextDecoder, TextEncoder, WebAssembly, Math, setTimeout });
-for (const f of ["constants.js", "dsp.js", "exi.js", "bus.js", "cpu.js", "jit.js"]) {
+for (const f of ["constants.js", "disc.js", "dsp.js", "exi.js", "bus.js", "cpu.js", "jit.js"]) {
   vm.runInContext(fs.readFileSync(path.join(root, "js", "core", f), "utf8"), ctx, { filename: f });
 }
 const run = code => vm.runInContext(code, ctx);
@@ -171,6 +171,17 @@ function check(name, cond, extra = "") {
   run(`bus.write32(0xCC006000, 0x18)`); // borra TCINT, mantiene máscara
   check("DI TCINT reconocido", (R(0xCC003000) & 4) === 0 && (R(0xCC006000) & 0x10) === 0);
 
+  // DI con los datos ya en la caché del lector: termina como evento temporizado, sin esperar al archivo
+  run(`bus.reader = { size: 1 << 20, readBytes: async () => { throw new Error("no debería leer"); }, peek: (o, l) => new Uint8Array(l).fill(0x3C) };
+       bus.write32(0xCC006008, 0xA8000000); bus.write32(0xCC00600C, 0); bus.write32(0xCC006014, 0x00020000);
+       bus.write32(0xCC006018, 0x20); bus.write32(0xCC00601C, 3);
+       globalThis.diEarly = { sr: bus.read32(0xCC006000), cr: bus.read32(0xCC00601C), mem: bus.read8(0x80020000), at: bus.diDmaAt - cpu.totalInsns };
+       bus.checkEvents(bus.diDmaAt);`);
+  const early = run(`diEarly`);
+  check("DI en caché: no termina al pedirla", (early.sr & 0x10) === 0 && (early.cr & 1) === 1 && early.mem !== 0x3C && early.at >= 48600, JSON.stringify(early));
+  check("DI en caché: termina en su evento", (R(0xCC006000) & 0x10) !== 0 && (R(0xCC00601C) & 1) === 0 && run(`bus.read8(0x80020000)`) === 0x3C);
+  run(`bus.write32(0xCC006000, 0x18)`);
+
   // PE: token con interrupción → PI bit 9; finish → bit 10; escribir 1 borra
   run(`bus.write16(0xCC00100A, 0x3); bus.peSignalToken(0x1234, true); bus.peSignalFinish();`);
   check("PE token/finish → PI 9/10", (R(0xCC003000) & 0x600) === 0x600 && run(`bus.read16(0xCC00100E)`) === 0x1234);
@@ -224,6 +235,24 @@ function check(name, cond, extra = "") {
   const m1 = run(`bus.regs.dsp[0x0A >> 1] & 0x10`);
   run(`bus.write16(0xCC00500A, 0x0000)`);
   check("DSP_CSR máscara escribible", m1 === 0x10 && run(`bus.regs.dsp[0x0A >> 1] & 0x10`) === 0);
+
+  // Lector de la ISO: lee tramos de 1 MB y adelanta el siguiente cuando las lecturas van seguidas
+  const disc = await run(`(async () => {
+    const SZ = 8 << 20, img = new Uint8Array(SZ); for (let i = 0; i < SZ; i++) img[i] = (i * 7 + (i >> 11)) & 0xFF;
+    let calls = 0;
+    const file = { size: SZ, slice: (a, b) => ({ arrayBuffer: async () => { calls++; return img.slice(a, Math.min(b, SZ)).buffer; } }) };
+    const r = new DiscStreamReader(file, 24);
+    let ok = true;
+    for (let off = 0x1000; off < 0x1000 + (4 << 20); off += 0x20000) {
+      const got = r.peek(off, 0x20000) || await r.readBytes(off, 0x20000);
+      for (let k = 0; k < got.length; k += 997) if (got[k] !== img[off + k]) ok = false;
+      await new Promise(q => setTimeout(q, 0));
+    }
+    return { ok, calls, peekMiss: r.peek(7 << 20, 64) === null };
+  })()`);
+  check("ISO: datos correctos", disc.ok);
+  check("ISO: tramos de varios bloques (pocas lecturas del archivo)", disc.calls <= 8, "lecturas=" + disc.calls);
+  check("ISO: peek sin datos devuelve null", disc.peekMiss);
 
   console.log(`${passed} pruebas OK, ${failed} fallidas`);
   process.exit(failed ? 1 : 0);

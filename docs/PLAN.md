@@ -1,6 +1,6 @@
 # WasmCube: estado y plan de acción
 
-Repositorio público `mrindi2010-code/WasmCube`, rama `main`. Versión 1.2.2 (archivo único: `npm run build`; pruebas: `npm test`).
+Repositorio público `mrindi2010-code/WasmCube`, rama `main`. Versión 1.2.3 (archivo único: `npm run build`; pruebas: `npm test`).
 Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documentación del hardware.
 
 ## Estado actual (diciembre de 2026)
@@ -54,6 +54,24 @@ Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documenta
   - **JIT**: cada bloque captura al compilarse los registros y las vistas de memoria en vez de leerlos en cada llamada
     (Sunshine, aeropuerto: ~78 % → ~87 % en Brave sin ventana). Seguir los saltos b/bl dentro de un bloque
     (bloques más largos) se probó y resultó igual o más lento en V8: duplica el código de las funciones llamadas.
+- 1.2.3:
+  - **Pantalla negra infinita al cargar un estado (RE4)**: los estados no guardan la lectura del DVD que estaba en
+    curso; al cargar se descartaba y el juego esperaba para siempre (DI_CR con TSTART a 1) y acababa en "An error has
+    occurred". Ahora la lectura se relanza al cargar.
+  - **Cargas del DVD a 3 VPS (RE4 tras la cinemática del coche)**: cada lectura de la ISO es asíncrona y cuesta
+    20-30 ms en el navegador; la CPU paraba hasta el frame siguiente por cada una. La ISO se lee en tramos de 1 MB con
+    lectura anticipada de los siguientes; si el bloque ya está en caché (`peek`), el DMA del DI termina como evento
+    temporizado (`diDmaAt`, ~48 MB/s) sin salir del bucle. Si hay que esperar, la CPU sigue en el mismo frame en cuanto
+    llegan los datos (`onDiDone`).
+  - **Mezclador automático de JAudio**: 0x50 es el panorama y 0x52 el volumen (estaban al revés). En Sunshine los
+    efectos sonaban cargados a la derecha y, al decir Mario "Super Mario Sunshine!" en el logo, un soplido que el
+    juego deja a volumen 0 sonaba como ruido por la izquierda.
+  - **Zumbido y chasquido cuando la emulación se atasca** (al empezar una cinemática): al quedarse sin datos el
+    WSOLA repetía la última ventana tres veces a todo volumen y cortaba en seco. Ahora baja a 2/3, 1/3 y 0, y entra
+    con un fundido al volver.
+  - **Vértices compactos para la GPU**: 112 bytes por vértice en vez de 176 (colores, índices de matriz y banderas en
+    bytes; constantes en escrituras de 32 y 64 bits). RE4 manda ~100 000 vértices por campo: el decodificador pasa de
+    ~35 a ~25 ns por vértice y bufferData sube un 36 % menos de datos.
 - Vídeos THP.
 - Velocidad (Brave sin ventana, mismo portátil con la RTX 3050 y con la Intel UHD integrada):
   - Sunshine, aeropuerto: 95-103 % en las dos gráficas.

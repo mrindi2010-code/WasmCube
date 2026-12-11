@@ -85,6 +85,11 @@ async function loadSavestate(emu, gz) {
   cpu.blockTags.fill(0); cpu.blockObjs.fill(undefined); cpu.blockFn.fill(null);
   bus.codePage.fill(0); bus.codeLine.fill(0); for (let i = 0; i < bus.pageGen.length; i++) bus.pageGen[i]++;
   bus.discGeneration++; bus.diBusy = 0; bus.updateWgpTarget();
+  // Lectura de DVD a medias al guardar (DI_CR con TSTART): la lectura asíncrona del archivo se perdió con la sesión
+  // anterior. Se vuelve a pedir con los mismos registros; si no, el juego espera un aviso que nunca llega y, tras
+  // la cinemática (RE4 lee el disco al terminarla), se queda en negro y acaba en "An error has occurred".
+  bus.diDmaAt = AI_DMA_IDLE; bus.diPending = null; bus.onDiDone = null;
+  if ((bus.regs.di_cr & 1) && bus.reader) bus.triggerDiDma();
   // DMA de audio: si el estado no lo traía (estados antiguos) o no cuadra con el reloj, se arranca de nuevo
   const aiNow = cpu.totalInsns;
   if (!(bus.regs.dsp[0x36 >> 1] & 0x8000)) bus.aiDmaAt = AI_DMA_IDLE;

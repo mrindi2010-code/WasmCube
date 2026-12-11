@@ -732,6 +732,7 @@ class GekkoCPU {
     let checkCtr = 0, nowCtr = 0;
     if (this.hleLog.length > 40) this.hleLog.splice(0, this.hleLog.length - 20);
     const tags = this.blockTags, objs = this.blockObjs, gen = this.bus.pageGen, fns = this.blockFn;
+    this.discWait = false;
     while (!this.halted) {
       const pcCheck = this.pc >>> 0;
       // Camino rápido: bloque ya en caché y válido (un PC en caché siempre es código ejecutable)
@@ -814,7 +815,7 @@ class GekkoCPU {
       if (this.idleHit) {
         this.idleHit = false;
         // Esperando al DVD (lectura asíncrona del archivo): devolver el control para que termine
-        if (this.bus.diBusy > 0) break;
+        if (this.bus.diBusy > 0) { this.discWait = true; break; }
         this.skipIdle();
         checkCtr = CHECK; nowCtr = 7;
       }

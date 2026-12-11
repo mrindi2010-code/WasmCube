@@ -39,7 +39,7 @@ class CubeEmulator {
     this.applySettings(this.settings);
     this.stats = { fps: 0, gameFps: 0, mips: 0, speedPct: 0 };
     this._t = { lastFrame: 0, lastStat: 0, lastInsns: 0, frames: 0, copies: 0, emaFrame: 16.7, emaRender: 1 };
-    this._loop = this._loop.bind(this);
+    this._loop = this._loop.bind(this); this._discResume = this._discResume.bind(this);
   }
 
   on(ev, fn) { (this.listeners[ev] || (this.listeners[ev] = [])).push(fn); }
@@ -231,6 +231,7 @@ class CubeEmulator {
       // se comía buena parte del tiempo. Si la emulación va por delante, el limitador corta antes y no se pierde nada.
       const budget = Math.max(2, Math.max(t.emaFrame, 1000 / 60) * this.preset.cpuShare - t.emaRender);
       gfx.skipEvery = this.frameSkip;
+      this.bus.onDiDone = null; t.cpuDeadline = performance.now() + budget;
       if (this.speedLimit) {
         // Limitador a velocidad real: como mucho las instrucciones que la consola ejecuta en el tiempo transcurrido.
         // Sin él, las escenas ligeras iban por encima del 100 % y la velocidad del juego subía y bajaba.
@@ -240,6 +241,8 @@ class CubeEmulator {
         t.credit = Math.max(-lim, Math.min(lim, (t.credit || 0) + CPU_CLOCK_HZ * Math.min(dt, 50) / 1000));
         if (t.credit > 0) { const i0 = cpu.totalInsns; cpu.runTimeBudget(budget, t.credit); t.credit -= cpu.totalInsns - i0; }
       } else cpu.runTimeBudget(budget);
+      // Paró a esperar una lectura de la ISO: en cuanto llegue sigue en este mismo frame (no al siguiente)
+      if (cpu.discWait) this.bus.onDiDone = this._discResume;
 
       if (this.audio) this.audio.flush();
       const r0 = performance.now();
@@ -274,6 +277,27 @@ class CubeEmulator {
         return;
       }
       this.rafId = requestAnimationFrame(this._loop);
+    } catch (err) {
+      this.running = false;
+      console.error(err);
+      this.emit("status", { level: "err", text: "Error interno en " + hex32(cpu.pc) + ": " + err.message });
+      this.emit("state", this.stateName());
+    }
+  }
+
+  /* La CPU paró a esperar una lectura del archivo de la ISO (cada una tarda 20-30 ms en el navegador) y los datos
+   * ya llegaron: sigue con lo que quede del presupuesto de este frame. */
+  _discResume() {
+    const t = this._t, cpu = this.cpu;
+    if (!this.running) return;
+    const left = t.cpuDeadline - performance.now();
+    if (left < 1) return;
+    try {
+      if (this.speedLimit) {
+        if (!(t.credit > 0)) return;
+        const i0 = cpu.totalInsns; cpu.runTimeBudget(left, t.credit); t.credit -= cpu.totalInsns - i0;
+      } else cpu.runTimeBudget(left);
+      if (cpu.discWait) this.bus.onDiDone = this._discResume;
     } catch (err) {
       this.running = false;
       console.error(err);

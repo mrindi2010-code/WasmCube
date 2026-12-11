@@ -33,7 +33,7 @@ class CubeAudioCore {
   reset() {
     this.w = 0;                                      // frames escritos (absoluto)
     this.g0 = 0; this.g1 = 0; this.nom = 0; this.t = 0; // ventana vieja, nueva, posición nominal, muestra dentro del salto
-    this.started = false; this.avg = 0; this.r = 1; this.starve = 0;
+    this.started = false; this.avg = 0; this.r = 1; this.starve = 0; this.ga = 1; this.gb = 1;
     this.rp0 = 0;                                    // parado: desde dónde hay datos sin sonar
     this.fill = 0; this.q = [];
   }
@@ -98,6 +98,10 @@ class CubeAudioCore {
       if (++this.starve > 3) return false;
     } else this.starve = 0;
     this.g0 = this.g1; this.g1 = start;
+    // Volumen de la ventana: al repetir por falta de datos baja a 2/3, 1/3 y 0, y vuelve a 1 cuando llegan. Antes
+    // las repeticiones sonaban a todo volumen y el corte final era seco: cuando la emulación se atascaba un momento
+    // (al empezar una cinemática, por ejemplo) se oía un zumbido fuerte y un chasquido.
+    this.ga = this.gb; this.gb = this.starve ? Math.max(0, 1 - this.starve / 3) : 1;
     return true;
   }
   render(L, R) {
@@ -109,7 +113,7 @@ class CubeAudioCore {
       // Arrancar: la primera ventana deja "target" de margen por delante
       const s = Math.max(this.rp0, this.w - this.target - span);
       this.g1 = s; this.g0 = s - this.Ho * this.base; this.nom = s; this.t = 0; this.avg = this.target;
-      this.started = true; this.starve = 0;
+      this.started = true; this.starve = 0; this.ga = 0; this.gb = 1;   // entra con un fundido de una ventana
     }
     const win = this.win, Ho = this.Ho, base = this.base;
     for (let i = 0; i < n; i++) {
@@ -121,7 +125,7 @@ class CubeAudioCore {
           return;
         }
       }
-      const t = this.t, w0 = win[t + Ho], w1 = win[t];
+      const t = this.t, g = this.ga + (this.gb - this.ga) * t / Ho, w0 = win[t + Ho] * g, w1 = win[t] * g;
       const x0 = this.g0 + (t + Ho) * base, x1 = this.g1 + t * base;
       L[i] = this.at(x0, 0) * w0 + this.at(x1, 0) * w1;
       R[i] = this.at(x0, 1) * w0 + this.at(x1, 1) * w1;

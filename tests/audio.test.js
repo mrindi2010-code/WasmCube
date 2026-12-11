@@ -41,5 +41,35 @@ for (const sp of [1, 0.75, 0.5]) {
   check(`tono a ${sp * 100} % de velocidad`, Math.abs(t.hz - 1000) < 5 && t.quiet === 0, JSON.stringify(t));
 }
 
+// La emulación se para (sin datos): el sonido se desvanece sin saltos y luego calla; al volver entra con fundido
+{ const r = run(`(() => { const c = new Core(48000); let ph = 0;
+    const feed = n => { const d = new Float32Array(n * 2); for (let i = 0; i < n; i++) { const v = 0.5 * Math.sin(2 * Math.PI * 1000 * ph++ / 32000); d[2 * i] = v; d[2 * i + 1] = v; } c.msg(d); };
+    feed(8000); const L = new Float32Array(128), R = new Float32Array(128), out = [];
+    for (let k = 0; k < 120; k++) { c.render(L, R); out.push(...L); }       // ~0,3 s sin datos nuevos
+    feed(8000); for (let k = 0; k < 60; k++) { c.render(L, R); out.push(...L); }
+    let jump = 0, zeros = 0; for (let i = 1; i < out.length; i++) { jump = Math.max(jump, Math.abs(out[i] - out[i - 1])); if (out[i] === 0) zeros++; }
+    return { jump, zeros, back: Math.max(...out.slice(130 * 128, 150 * 128).map(Math.abs)) }; })()`);
+  check("sin datos: fundido sin chasquidos", r.jump < 0.1 && r.zeros > 1000 && r.back > 0.45, JSON.stringify(r)); }
+
+// Voz de JAudio con el mezclador automático (0x58 = 1): 0x50 = panorama (0 izquierda, 0x7F derecha), 0x52 = volumen
+const dsp = vm.createContext({ console, Math });
+for (const f of ["constants.js", "dsp.js"]) vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "js", "core", f), "utf8"), dsp, { filename: f });
+const jaMix = (pan, vol) => vm.runInContext(`(() => {
+  const bus = { mem8: new Uint8Array(0x10000), aram8: new Uint8Array(0x10000) };
+  for (let i = 0; i < 0x4000; i += 2) { const v = Math.round(Math.sin(i / 20) * 20000) & 0xFFFF; bus.aram8[i] = v >> 8; bus.aram8[i + 1] = v & 255; }
+  const u = new DspUcodeHle(bus, "jaudio", 0), m = bus.mem8, pb = 0x1000, w16 = (o, x) => { m[pb + o] = x >> 8; m[pb + o + 1] = x & 255; };
+  w16(0x00, 1); w16(0x04, 0x1000); w16(0x100, 0x10); w16(0x11C, 0); w16(0x11E, 0x1F00);
+  w16(0x50, ${pan} << 8); w16(0x52, ${vol} << 8); w16(0x58, 1);
+  u.jaPb = 0x80000000 + pb; u.jaVoices = 1;
+  const mix = new Float32Array(160), e = [0, 0];
+  for (let k = 0; k < 3; k++) { mix.fill(0); u.jaVoicesMix(mix, 80); }
+  for (let i = 0; i < 80; i++) { e[0] += mix[2 * i] ** 2; e[1] += mix[2 * i + 1] ** 2; }
+  return e.map(x => Math.sqrt(x / 80));
+})()`, dsp);
+{ const [l, r] = jaMix(0x7F, 0x7F); check("JAudio: 0x50 = 0x7F suena a la derecha", r > 5000 && l < r * 0.02, l + "/" + r); }
+{ const [l, r] = jaMix(0x40, 0x7F); check("JAudio: 0x50 = 0x40 suena al centro", Math.abs(l - r) < r * 0.03, l + "/" + r); }
+{ const [l, r] = jaMix(0x00, 0x7F); check("JAudio: 0x50 = 0 suena a la izquierda", l > 5000 && r < l * 0.02, l + "/" + r); }
+{ const [l, r] = jaMix(0x40, 0x00); check("JAudio: 0x52 = 0 no suena", l === 0 && r === 0, l + "/" + r); }
+
 if (failed) { console.error(`${failed} fallidas, ${passed} OK`); process.exit(1); }
 console.log(`Sonido OK (${passed} pruebas)`);

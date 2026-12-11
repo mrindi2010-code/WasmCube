@@ -54,7 +54,8 @@ con doble clic (`file://`). Licencia MIT.
 - **`texture.js`**: decodificación de texturas.
 - **`dsp.js`**: HLE de los ucodes AX y JAudio, incluida la mezcla de voces.
 - **`audio.js`**: AudioWorklet con estiramiento WSOLA, que mantiene el tono cuando la emulación va lenta.
-- **`disc.js`**: lectura de la ISO por bloques, con caché.
+- **`disc.js`**: lectura de la ISO por bloques, con caché, tramos de 1 MB y lectura anticipada. `peek` devuelve
+  al momento lo que ya está en caché, y así el DMA del DI no espera al navegador.
 - **`exi.js`**: Memory Card e IPL (RTC y SRAM; el modo EuRGB60/PAL60 es el bit 6 del byte 0x11).
 - **`emulator.js`**: el controlador. Contiene el bucle principal, el limitador de velocidad y las estadísticas
   (VPS = campos de vídeo por segundo; 100 % equivale a 60, o 50 en PAL).
@@ -72,9 +73,13 @@ con doble clic (`file://`). Licencia MIT.
   partidas de los usuarios.
 - **Mantén iguales el shader universal y el generado.** `uberSource` y `fragmentSource` tienen que dar
   exactamente el mismo resultado. Si cambias uno, cambia el otro.
+- **Los estados guardados no llevan lo asíncrono** (lecturas del DVD en curso, la GPU). Al cargar, una lectura
+  pendiente (`di_cr` con TSTART) se relanza: si no, el juego espera para siempre.
+- **El formato de vértice de la GPU (`RAW_FLOATS` en `gpu.js`) lo comparten el decodificador generado,
+  `packRawVertex` y el VAO de `gxgl.js`.** Si cambias uno, cambia los tres; `tests/vtx.test.js` los compara bit a bit.
 - **Prueba también desde `file://`.** Ahí el AudioWorklet no carga desde `blob:`, por eso existe el respaldo `data:`.
 
-## Estado y pendientes (versión 1.2.2)
+## Estado y pendientes (versión 1.2.3)
 - En gameplay, RE4 va al 60-70 % y las cinemáticas al 100 %. El cuello de botella es la CPU emulada (el JIT a JS):
   en Brave, ~30 % del tiempo está en los bloques y ~20 % en despacharlos (una llamada cada 7-9 instrucciones).
   Seguir saltos b/bl para alargar los bloques se midió y no mejora (duplica código y V8 tarda más en optimizarlo).

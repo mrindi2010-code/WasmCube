@@ -41,6 +41,22 @@ function rdColorTo(m, o, fmt, out, k) {
 }
 function s11(v) { return ((v & 0x7FF) << 21) >> 21; }
 
+/* Vértice compacto para la GPU (los vértices los transforma el vertex shader): RAW_FLOATS flotantes = RAW_BYTES bytes.
+ *   flotantes 0-2 posición, 3-5 normal, 6-21 (s,t)×8;  bytes 88-95 color0/color1 RGBA (0-255),
+ *   96 índice de la matriz de posición, 97-104 de las de textura, 105-107 ¿hay normal, color0, color1?, 108-111 libres.
+ * Con un número par de flotantes cada vértice empieza en múltiplo de 8 bytes: los pares (s,t) que faltan se ponen
+ * a cero con una sola escritura de 64 bits. */
+const RAW_FLOATS = 28, RAW_BYTES = RAW_FLOATS * 4, RAW_COL = 88, RAW_PM = 96, RAW_FLAGS = 105;
+/* Copia los atributos de _va (formato de la CPU) al formato compacto: solo si no se pudo compilar el decodificador */
+function packRawVertex(va, vb, ub, b) {
+  for (let k = 0; k < 6; k++) vb[b + k] = va[k];
+  for (let k = 0; k < 16; k++) vb[b + 6 + k] = va[14 + k];
+  const B = b * 4;
+  for (let k = 0; k < 8; k++) ub[B + RAW_COL + k] = va[6 + k];
+  for (let k = 0; k < 9; k++) ub[B + RAW_PM + k] = va[30 + k];
+  for (let k = 0; k < 3; k++) ub[B + RAW_FLAGS + k] = va[39 + k];
+}
+
 /* ---- Muestreo de texturas (global: lo llaman las funciones de rasterizado generadas) ---- */
 function gxWrap(x, n, mode) {
   if (mode === 1) { x %= n; return x < 0 ? x + n : x; }
@@ -412,9 +428,16 @@ class FlipperWebGL2 {
     return L;
   }
 
-  /* Genera un decodificador especializado para este formato de vértice (mismo resultado que decodeVertex). */
-  compileDecoder(L) {
+  /* Genera un decodificador especializado para este formato de vértice (mismo resultado que decodeVertex).
+   * raw = false: atributos en _va (Float64Array, lo usa la transformación en la CPU).
+   * raw = true: vértice compacto para la GPU (RAW_BYTES bytes, ver gxgl.js): posición, normal y coordenadas de
+   * textura en coma flotante y colores, índices de matriz y banderas en bytes. Con ~100 000 vértices por campo en RE4
+   * los 176 bytes de antes eran 17 MB por campo para bufferData; así son 11. */
+  compileDecoder(L, raw = false) {
     const S = [];
+    // Destino de cada atributo: flotantes en va[b+k], bytes en ub[B+k] (B = b*4) en el formato compacto
+    const NRM = 3, TEX = raw ? 6 : 14, col = c => raw ? `ub,B+${RAW_COL + c * 4}` : `va,b+${6 + c * 4}`;
+    const by = k => raw ? `ub[B+${k}]` : `va[b+${k}]`, FL = raw ? RAW_FLAGS : 39, PM = raw ? RAW_PM : 30;
     const rd = (src, p, fmt) => {
       switch (fmt) {
         case 0: return `${src}[${p}]`;
@@ -429,51 +452,68 @@ class FlipperWebGL2 {
     const used = new Set();
     const arr = (n, mode, off) => { used.add(n); return `(aB${n}+${idxExpr(mode, off)}*aS${n})>>>0`; };
     const sc = v => v === 1 ? "" : "*" + v;
-    S.push("let a=0,p=0;");
+    S.push(raw ? "let a=0,p=0;const B=b<<2;" : "let a=0,p=0;");
     // posición
-    S.push("va[b+0]=va[b+1]=va[b+2]=0;");
-    if (L.posMode) {
+    // Índices de matriz constantes (vienen de CP 0x30/0x40) en el formato compacto: tres palabras de 32 bits por
+    // vértice en vez de 12 bytes sueltos; las banderas de normal y colores van en la tercera.
+    const constIdx = raw && L.pmidx < 0 && L.tmidx.every(x => x < 0);
+    if (constIdx) S.push("uw[b+24]=w0;uw[b+25]=w1;uw[b+26]=w2;");
+    if (!L.posMode) S.push("va[b+0]=va[b+1]=va[b+2]=0;");
+    else {
       const cs = COMP_SIZE[L.posFmt], ps = sc(L.posScale);
       if (L.posMode === 1) {
         S.push(`va[b+0]=${rd("m", `o+${L.posOff}`, L.posFmt)}${ps};va[b+1]=${rd("m", `o+${L.posOff + cs}`, L.posFmt)}${ps};`);
-        if (L.posCnt === 3) S.push(`va[b+2]=${rd("m", `o+${L.posOff + 2 * cs}`, L.posFmt)}${ps};`);
+        S.push(L.posCnt === 3 ? `va[b+2]=${rd("m", `o+${L.posOff + 2 * cs}`, L.posFmt)}${ps};` : "va[b+2]=0;");
       } else {
         S.push(`a=${arr(0, L.posMode, L.posOff)};if(a+${cs * 3}<=${MEM1_SIZE}){va[b+0]=${rd("mem", "a", L.posFmt)}${ps};va[b+1]=${rd("mem", `a+${cs}`, L.posFmt)}${ps};` +
-          (L.posCnt === 3 ? `va[b+2]=${rd("mem", `a+${2 * cs}`, L.posFmt)}${ps};` : "") + "}");
+          (L.posCnt === 3 ? `va[b+2]=${rd("mem", `a+${2 * cs}`, L.posFmt)}${ps};` : "va[b+2]=0;") + "}else va[b+0]=va[b+1]=va[b+2]=0;");
       }
     }
     // normal
-    S.push("va[b+39]=0;");
-    if (L.nrmMode) {
+    const yes = constIdx ? "" : `${by(FL)}=1;`, no = constIdx ? (L.nrmMode ? `ub[B+${FL}]=0;` : "") : `${by(FL)}=0;`;
+    if (!L.nrmMode) S.push(no);
+    else {
       const cs = COMP_SIZE[L.nrmFmt], ns = sc(L.nrmScale);
-      if (L.nrmMode === 1) S.push(`va[b+3]=${rd("m", `o+${L.nrmOff}`, L.nrmFmt)}${ns};va[b+4]=${rd("m", `o+${L.nrmOff + cs}`, L.nrmFmt)}${ns};va[b+5]=${rd("m", `o+${L.nrmOff + 2 * cs}`, L.nrmFmt)}${ns};va[b+39]=1;`);
-      else S.push(`a=${arr(1, L.nrmMode, L.nrmOff)};if(a+${cs * 3}<=${MEM1_SIZE}){va[b+3]=${rd("mem", "a", L.nrmFmt)}${ns};va[b+4]=${rd("mem", `a+${cs}`, L.nrmFmt)}${ns};va[b+5]=${rd("mem", `a+${2 * cs}`, L.nrmFmt)}${ns};va[b+39]=1;}`);
+      if (L.nrmMode === 1) S.push(`va[b+${NRM}]=${rd("m", `o+${L.nrmOff}`, L.nrmFmt)}${ns};va[b+${NRM + 1}]=${rd("m", `o+${L.nrmOff + cs}`, L.nrmFmt)}${ns};va[b+${NRM + 2}]=${rd("m", `o+${L.nrmOff + 2 * cs}`, L.nrmFmt)}${ns};${yes}`);
+      else S.push(`a=${arr(1, L.nrmMode, L.nrmOff)};if(a+${cs * 3}<=${MEM1_SIZE}){va[b+${NRM}]=${rd("mem", "a", L.nrmFmt)}${ns};va[b+${NRM + 1}]=${rd("mem", `a+${cs}`, L.nrmFmt)}${ns};va[b+${NRM + 2}]=${rd("mem", `a+${2 * cs}`, L.nrmFmt)}${ns};${yes}}else{${no}}`);
     }
     // colores
     for (let c = 0; c < 2; c++) {
-      const k = 6 + c * 4, mode = L.colMode[c];
-      S.push(`va[b+${40 + c}]=${mode ? 1 : 0};`);
-      if (mode === 1) S.push(`rdColorTo(m,o+${L.colOff[c]},${L.colFmt[c]},va,b+${k});`);
-      else if (mode >= 2) S.push(`a=${arr(2 + c, mode, L.colOff[c])};if(a+4<=${MEM1_SIZE})rdColorTo(mem,a,${L.colFmt[c]},va,b+${k});else va[b+${k}]=va[b+${k + 1}]=va[b+${k + 2}]=va[b+${k + 3}]=255;`);
-      else S.push(`va[b+${k}]=va[b+${k + 1}]=va[b+${k + 2}]=va[b+${k + 3}]=255;`);
+      const mode = L.colMode[c], fmt = L.colFmt[c], w = raw ? "ub" : "va", k = raw ? `B+${RAW_COL + c * 4}` : `b+${6 + c * 4}`;
+      // En el formato compacto RGB8/RGBX8/RGBA8 se copian con una sola escritura de 32 bits (R en el byte bajo)
+      const word = (src, p) => fmt === 1 || fmt === 2 ? `uw[b+${(RAW_COL >> 2) + c}]=${src}[${p}]|${src}[${p}+1]<<8|${src}[${p}+2]<<16|0xFF000000;`
+        : `uw[b+${(RAW_COL >> 2) + c}]=${src}[${p}]|${src}[${p}+1]<<8|${src}[${p}+2]<<16|${src}[${p}+3]<<24;`;
+      const rdc = (src, p) => raw && fmt !== 0 && fmt !== 3 && fmt !== 4 ? word(src, p) : `rdColorTo(${src},${p},${fmt},${col(c)});`;
+      const white = raw ? `uw[b+${(RAW_COL >> 2) + c}]=-1;` : `${w}[${k}]=${w}[${k}+1]=${w}[${k}+2]=${w}[${k}+3]=255;`;
+      if (!constIdx) S.push(`${by(FL + 1 + c)}=${mode ? 1 : 0};`);
+      if (mode === 1) S.push(rdc("m", `o+${L.colOff[c]}`));
+      else if (mode >= 2) S.push(`a=${arr(2 + c, mode, L.colOff[c])};if(a+4<=${MEM1_SIZE})${rdc("mem", "a")}else ${white}`);
+      else S.push(white);
     }
     // coordenadas de textura
     for (let t = 0; t < 8; t++) {
-      const T = L.tex[t], k = 14 + t * 2;
-      if (!T.mode) { S.push(`va[b+${k}]=va[b+${k + 1}]=0;`); continue; }
+      const T = L.tex[t], k = TEX + t * 2;
+      // Sin esta coordenada: (0,0); en el formato compacto con una escritura de 64 bits (b es par)
+      const zero = raw ? `vd[(b>>1)+${k >> 1}]=0;` : `va[b+${k}]=va[b+${k + 1}]=0;`;
+      if (!T.mode) { S.push(zero); continue; }
       const cs = COMP_SIZE[T.fmt], ts = sc(T.scale);
       if (T.mode === 1) S.push(`va[b+${k}]=${rd("m", `o+${T.off}`, T.fmt)}${ts};va[b+${k + 1}]=${T.cnt === 2 ? rd("m", `o+${T.off + cs}`, T.fmt) + ts : "0"};`);
-      else S.push(`va[b+${k}]=va[b+${k + 1}]=0;a=${arr(4 + t, T.mode, T.off)};if(a+${cs * T.cnt}<=${MEM1_SIZE}){va[b+${k}]=${rd("mem", "a", T.fmt)}${ts};` +
-        (T.cnt === 2 ? `va[b+${k + 1}]=${rd("mem", `a+${cs}`, T.fmt)}${ts};` : "") + "}");
+      else S.push(`a=${arr(4 + t, T.mode, T.off)};if(a+${cs * T.cnt}<=${MEM1_SIZE}){va[b+${k}]=${rd("mem", "a", T.fmt)}${ts};` +
+        (T.cnt === 2 ? `va[b+${k + 1}]=${rd("mem", `a+${cs}`, T.fmt)}${ts};` : `va[b+${k + 1}]=0;`) + `}else ${zero}`);
     }
     // índices de matriz
-    S.push(`va[b+30]=${L.pmidx >= 0 ? `m[o+${L.pmidx}]` : "(mA&0x3F)"};`);
-    for (let t = 0; t < 8; t++) S.push(`va[b+${31 + t}]=${L.tmidx[t] >= 0 ? `m[o+${L.tmidx[t]}]` : (t < 4 ? `(mA>>>${6 + t * 6})&0x3F` : `(mB>>>${(t - 4) * 6})&0x3F`)};`);
+    if (!constIdx) {
+      S.push(`${by(PM)}=${L.pmidx >= 0 ? `m[o+${L.pmidx}]` : "(mA&0x3F)"};`);
+      for (let t = 0; t < 8; t++) S.push(`${by(PM + 1 + t)}=${L.tmidx[t] >= 0 ? `m[o+${L.tmidx[t]}]` : (t < 4 ? `(mA>>>${6 + t * 6})&0x3F` : `(mB>>>${(t - 4) * 6})&0x3F`)};`);
+    }
     // Decodifica `cnt` vértices seguidos (o += tamaño del vértice, b += paso en el destino) en una sola llamada
     const H = ["const cp=g.cp,mA=cp[0x30],mB=cp[0x40];"];
+    if (constIdx) H.push("const w0=(mA&63)|((mA>>>6)&63)<<8|((mA>>>12)&63)<<16|((mA>>>18)&63)<<24," +
+      "w1=((mA>>>24)&63)|(mB&63)<<8|((mB>>>6)&63)<<16|((mB>>>12)&63)<<24," +
+      `w2=((mB>>>18)&63)|${(L.nrmMode ? 1 << 8 : 0) | (L.colMode[0] ? 1 << 16 : 0) | (L.colMode[1] ? 1 << 24 : 0)};`);
     for (const n of used) H.push(`const aB${n}=cp[${0xA0 + n}]&0x01FFFFFF,aS${n}=cp[${0xB0 + n}]&0xFFFF;`);
     const body = H.join("\n") + `\nfor(let k=0;k<cnt;k++,o+=${L.size},b+=st){\n` + S.join("\n") + "\n}";
-    try { return new Function("g", "m", "o", "va", "mem", "b", "cnt", "st", body + "\n//# sourceURL=gx-vertex-decoder.js"); }
+    try { return new Function("g", "m", "o", "va", "mem", "b", "cnt", "st", "ub", "uw", "vd", body + "\n//# sourceURL=gx-vertex-decoder.js"); }
     catch (e) { console.warn("GX: decodificador de vértices", e); return null; }
   }
 
@@ -1067,9 +1107,11 @@ class FlipperWebGL2 {
     if (!this._V || this._V.length < need) this._V = new Float64Array(Math.max(need, 4096 * VS));
     if (st.hwRaw) {
       // Vértices transformados en la GPU: solo se decodifican los atributos al lote
-      const hw = this.hw, base = hw.reserveRaw(count), vb = hw.rawVerts, dec = L.decode || null, mem = this.bus.mem8;
-      if (dec !== null) dec(this, m, start, vb, mem, base * hw.rawStride, count, hw.rawStride);
-      else for (let i = 0; i < count; i++) { this.decodeVertex(m, start + i * L.size, L); vb.set(this._va.subarray(0, 42), (base + i) * hw.rawStride); }
+      const hw = this.hw, base = hw.reserveRaw(count), vb = hw.rawVerts, mem = this.bus.mem8;
+      if (L.decodeRaw === undefined) L.decodeRaw = L.decode ? this.compileDecoder(L, true) : null;
+      const dec = L.decodeRaw;
+      if (dec !== null) dec(this, m, start, vb, mem, base * RAW_FLOATS, count, RAW_FLOATS, hw.rawBytes, hw.rawWords, hw.rawPairs);
+      else for (let i = 0; i < count; i++) { this.decodeVertex(m, start + i * L.size, L); packRawVertex(this._va, vb, hw.rawBytes, (base + i) * RAW_FLOATS); }
       hw.pushIndices(prim, base, count);
       const nt = prim <= 1 ? (count >> 2) * 2 : prim === 2 ? (count / 3) | 0 : count - 2;
       this.trisTotal += nt; this.trisThisFrame += nt;

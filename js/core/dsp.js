@@ -245,7 +245,7 @@ class DspUcodeHle {
   /* Voces JAudio: bloques de 0x180 bytes en RAM (campos deducidos de lo que escribe Super Mario Sunshine):
    *   0x00 activa · 0x02 fin alcanzado (lo escribe el DSP) · 0x04 paso de remuestreo (0x1000 = 1,0) · 0x08 reiniciar
    *   0x10 + 8·k (k = 0..3): búfer de mezcla (0x0D00 izq., 0x0D60 der., 0x0DC0/0x0E20 envío a reverberación) y volumen
-   *   0x50 volumen y 0x52 ángulo (modo "pan", cuando los 4 volúmenes directos son 0)
+   *   0x50 panorama y 0x52 volumen (mezclador automático, 0x58 = 1, cuando los 4 volúmenes directos son 0)
    *   0x100 formato (9 = AFC 9 bytes, 5 = AFC 5 bytes, 8 = PCM8, 0x10 = PCM16) · 0x102 bucle · 0x104/0x106 historial
    *   ADPCM del punto de bucle · 0x114 inicio del bucle · 0x118 dirección en ARAM · 0x11C nº de muestras.
    * El estado interno (posición, fracción, historial) vive en this.jaSt porque no se sabe dónde lo guarda el ucode. */
@@ -253,7 +253,7 @@ class DspUcodeHle {
     const m = this.bus.mem8, ar = this.bus.aram8, base = this.jaPb & 0x01FFFFFF, nv = Math.min(this.jaVoices || 64, 128);
     const st = this.jaSt || (this.jaSt = []);
     const coefs = this.jaCoefs || (this.jaCoefs = this.jaReadCoefs());
-    const blk = this.jaBlk || (this.jaBlk = new Int16Array(16));
+    const hist = this.jaHist || (this.jaHist = new Int32Array(2));
     for (let v = 0; v < nv; v++) {
       const p = base + v * 0x180;
       if (p + 0x180 > m.length) break;
@@ -282,10 +282,14 @@ class DspUcodeHle {
         const g = k < 2 ? vol : vol * 0.35;
         if (k & 1) gr += g; else gl += g;
       }
-      // Mezclador automático (0x58 = 1, lo activa el juego junto con 0x50/0x52): volumen en el byte alto de 0x50 y
-      // panorama en el byte alto de 0x52, de 0 (izquierda) a 127 (derecha) con el centro en 64; potencia constante.
-      if (!gl && !gr && r16(0x50)) {
-        const vol = r16(0x50) / 32768, pan = Math.min(127, r16(0x52) >> 8) / 127, a = pan * Math.PI / 2;
+      // Mezclador automático (0x58 = 1): panorama en el byte alto de 0x50, de 0 (izquierda) a 127 (derecha) con el
+      // centro en 64, y volumen en 0x52; potencia constante. Se ve en Sunshine: los efectos de Mario y los objetos
+      // cercanos tienen 0x50 ≈ 0x38-0x40 y 0x52 variable con la distancia, un ambiente estéreo son dos voces iguales
+      // con 0x50 = 0x1E y 0x54, y el "Super Mario Sunshine!" del logo son dos copias que se abren de 0x40 a 0x00 y a
+      // 0x7F. Al revés (como estaba) los efectos sonaban por la derecha y el soplido del logo, que el juego manda con
+      // volumen 0, sonaba como ruido por la izquierda.
+      if (!gl && !gr && r16(0x52)) {
+        const vol = r16(0x52) / 32768, pan = Math.min(127, r16(0x50) >> 8) / 127, a = pan * Math.PI / 2;
         gl = vol * Math.cos(a); gr = vol * Math.sin(a);
       }
       // El DSP pasa del volumen del frame anterior al nuevo a lo largo del frame: sin esa rampa, cada cambio de
@@ -305,9 +309,11 @@ class DspUcodeHle {
           }
           if (b === loopBlk && s.lb < 0) { s.lb = b; s.l1 = s.y1; s.l2 = s.y2; }
           const off = (addr + b * afc) & 0xFFFFFF;
-          if (off + afc > ar.length) { blk.fill(0); s.blk = b; return 0; }
-          const h = [s.y1, s.y2]; afcDecodeBlock(ar, off, afc, coefs, h, blk); s.y1 = h[0]; s.y2 = h[1];
-          s.blk = b; s.cache = Array.from(blk);
+          // Bloque decodificado en el estado de la voz (sin crear arrays: antes eran dos por cada 16 muestras y voz)
+          const c = s.cache || (s.cache = new Int16Array(16));
+          if (off + afc > ar.length) { c.fill(0); s.blk = b; return 0; }
+          hist[0] = s.y1; hist[1] = s.y2; afcDecodeBlock(ar, off, afc, coefs, hist, c); s.y1 = hist[0]; s.y2 = hist[1];
+          s.blk = b;
         }
         return s.cache[i & 15];
       };

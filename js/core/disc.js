@@ -6,17 +6,71 @@
 class DiscStreamReader {
   constructor(file, cacheBlocks = 48) {
     this.file = file; this.size = file.size; this.totalBytesRead = 0;
-    this.blockSize = 256 * 1024; this.maxBlocks = cacheBlocks; this.cache = new Map();
+    this.blockSize = 256 * 1024; this.maxBlocks = Math.max(12, cacheBlocks); this.cache = new Map();
+    // Cada lectura del archivo (Blob.slice) cuesta 20-30 ms en Chrome/Brave aunque sea de 32 bytes, así que se
+    // leen tramos de varios bloques de una vez y, cuando el juego lee seguido (lo normal al cargar una zona o en
+    // el streaming de las cinemáticas), el tramo siguiente se pide antes de que haga falta.
+    this.runBlocks = 4; this.pending = new Map(); this.lastIdx = -2;
+    this.lastBlock = Math.ceil(this.size / this.blockSize);
+  }
+  _put(idx, b) {
+    this.cache.delete(idx); this.cache.set(idx, b);
+    while (this.cache.size > this.maxBlocks) this.cache.delete(this.cache.keys().next().value);
+  }
+  /* Pide de una vez hasta runBlocks bloques seguidos a partir de idx (los que no estén ya en caché o pedidos). */
+  _fetchRun(idx) {
+    const bs = this.blockSize;
+    let n = 0;
+    while (n < this.runBlocks && idx + n < this.lastBlock && !this.cache.has(idx + n) && !this.pending.has(idx + n)) n++;
+    if (!n) return null;
+    const p = this.file.slice(idx * bs, Math.min(this.size, (idx + n) * bs)).arrayBuffer().then(buf => {
+      const all = new Uint8Array(buf);
+      this.totalBytesRead += all.length;
+      for (let k = 0; k < n && k * bs < all.length; k++) this._put(idx + k, all.subarray(k * bs, Math.min(all.length, (k + 1) * bs)));
+    }).finally(() => { for (let k = 0; k < n; k++) if (this.pending.get(idx + k) === p) this.pending.delete(idx + k); });
+    for (let k = 0; k < n; k++) this.pending.set(idx + k, p);
+    return p;
+  }
+  /* Lectura seguida: se mantiene pedido al menos un tramo por delante del bloque que se acaba de usar. */
+  _ahead(idx) {
+    const seq = idx === this.lastIdx || idx === this.lastIdx + 1;
+    this.lastIdx = idx;
+    if (!seq) return;
+    for (let k = 1; k <= this.runBlocks; k++) {
+      const n = idx + k;
+      if (n >= this.lastBlock) return;
+      if (!this.cache.has(n) && !this.pending.has(n)) { const p = this._fetchRun(n); if (p) p.catch(() => {}); return; }
+    }
   }
   async _block(idx) {
     let b = this.cache.get(idx);
-    if (b) { this.cache.delete(idx); this.cache.set(idx, b); return b; }
-    const off = idx * this.blockSize;
-    b = new Uint8Array(await this.file.slice(off, Math.min(this.size, off + this.blockSize)).arrayBuffer());
-    this.totalBytesRead += b.length;
-    this.cache.set(idx, b);
-    if (this.cache.size > this.maxBlocks) this.cache.delete(this.cache.keys().next().value);
+    if (b) this._put(idx, b);                          // el más reciente para la LRU
+    else {
+      await (this.pending.get(idx) || this._fetchRun(idx));
+      b = this.cache.get(idx);
+      if (!b) {                                        // expulsado antes de usarlo: se lee solo
+        const off = idx * this.blockSize;
+        b = new Uint8Array(await this.file.slice(off, Math.min(this.size, off + this.blockSize)).arrayBuffer());
+        this.totalBytesRead += b.length; this._put(idx, b);
+      }
+    }
+    this._ahead(idx);
     return b;
+  }
+  /* Sin esperar: los bytes si todo el tramo ya está en la caché, o null. */
+  peek(off, len) {
+    const bs = this.blockSize;
+    if (len <= 0 || len > bs * 4 || off < 0 || off + len > this.size) return null;
+    const i0 = Math.floor(off / bs), i1 = Math.floor((off + len - 1) / bs);
+    for (let i = i0; i <= i1; i++) if (!this.cache.has(i)) return null;
+    const out = new Uint8Array(len);
+    let done = 0;
+    for (let i = i0; i <= i1; i++) {
+      const blk = this.cache.get(i), inner = off + done - i * bs, n = Math.min(len - done, blk.length - inner);
+      out.set(blk.subarray(inner, inner + n), done); done += n;
+      this._put(i, blk); this._ahead(i);
+    }
+    return out;
   }
   async readBytes(off, len) {
     off = Math.max(0, off); len = Math.max(0, Math.min(len, this.size - off));

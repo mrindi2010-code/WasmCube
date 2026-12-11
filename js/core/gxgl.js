@@ -15,7 +15,6 @@
 
 const HW_FLOATS = 36;                 // floats por vértice: x,y,z,1/w, color0, color1, (s,t,q)×8 (= V[0..35])
 const HW_ZMAX = 16777215;
-const RAW_FLOATS = 44;                // vértice "crudo" (transformado en la GPU): los atributos decodificados = _va[0..41]
 const RAW_MAX = 65536;
 
 class GxHardware {
@@ -25,8 +24,9 @@ class GxHardware {
     this.ok = false; this.error = "";
     this.progs = new Map(); this.samplers = new Map(); this.texByData = new Map();
     this.verts = new Float32Array(HW_FLOATS * 3 * 8192); this.nv = 0;
-    this.rawVerts = new Float32Array(RAW_FLOATS * RAW_MAX); this.rawIdx = new Uint32Array(RAW_MAX * 3); this.nr = 0; this.ni = 0;
-    this.xfWords = null; this.xfF32 = null; this.mtxVer = 0; this.xfDirty = 0x1FFFF; this.rawOk = false; this.rawStride = RAW_FLOATS;
+    this.rawVerts = new Float32Array(RAW_FLOATS * RAW_MAX); this.rawBytes = new Uint8ClampedArray(this.rawVerts.buffer);
+    this.rawWords = new Uint32Array(this.rawVerts.buffer); this.rawPairs = new Float64Array(this.rawVerts.buffer); this.rawIdx = new Uint32Array(RAW_MAX * 3); this.nr = 0; this.ni = 0;
+    this.xfWords = null; this.xfF32 = null; this.mtxVer = 0; this.xfDirty = 0x1FFFF; this.rawOk = false;
     this.cur = null; this.draws = 0; this.frame = 0; this.xfbs = new Map(); this.copies = new Map();
     // Shader universal del TEV (?uber=0 vuelve a un programa por configuración) y caché de texturas por unidad
     this.useUber = typeof location === "undefined" || new URLSearchParams(location.search).get("uber") !== "0";
@@ -132,10 +132,12 @@ class GxHardware {
     // Geometría cruda + memoria XF (matrices, luces, registros) como textura entera para el vertex shader
     this.rawVbo = gl.createBuffer(); this.ibo = gl.createBuffer(); this.rawVao = gl.createVertexArray();
     gl.bindVertexArray(this.rawVao); gl.bindBuffer(gl.ARRAY_BUFFER, this.rawVbo); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.ibo);
-    const rs = RAW_FLOATS * 4, ra = (loc, n, off) => { gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, n, gl.FLOAT, false, rs, off * 4); };
-    ra(0, 3, 0); ra(1, 3, 3); ra(2, 4, 6); ra(3, 4, 10);
-    for (let t = 0; t < 8; t++) ra(4 + t, 2, 14 + t * 2);
-    ra(12, 1, 30); ra(13, 4, 31); ra(14, 4, 35); ra(15, 3, 39);
+    // Formato compacto (gpu.js, RAW_FLOATS): los bytes llegan al shader como flotantes 0-255, igual que antes
+    const ra = (loc, n, off) => { gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, n, gl.FLOAT, false, RAW_BYTES, off * 4); };
+    const rb = (loc, n, off) => { gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, n, gl.UNSIGNED_BYTE, false, RAW_BYTES, off); };
+    ra(0, 3, 0); ra(1, 3, 3); rb(2, 4, RAW_COL); rb(3, 4, RAW_COL + 4);
+    for (let t = 0; t < 8; t++) ra(4 + t, 2, 6 + t * 2);
+    rb(12, 1, RAW_PM); rb(13, 4, RAW_PM + 1); rb(14, 4, RAW_PM + 5); rb(15, 3, RAW_FLAGS);
     gl.bindVertexArray(null);
     this.xfTex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, this.xfTex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);

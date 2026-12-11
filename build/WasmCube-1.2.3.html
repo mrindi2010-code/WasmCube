@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <!--
-  WasmCube 1.2.2 — emulador de GameCube en un solo archivo.
+  WasmCube 1.2.3 — emulador de GameCube en un solo archivo.
   Código abierto bajo licencia MIT: https://github.com/mrindi2010-code/WasmCube
   Generado con build/build.mjs; no editar a mano.
 -->
@@ -546,7 +546,7 @@ tbody tr:hover { background: rgba(139, 92, 246, .08); }
  * tiene que funcionar con doble clic sin servidor. */
 "use strict";
 
-const WASMCUBE_VERSION = "1.2.2";
+const WASMCUBE_VERSION = "1.2.3";
 const GC_MAGIC_WORD = 0xC2339F3D, WII_MAGIC_WORD = 0x5D1C9EA3;
 const BOOT_HEADER_SIZE = 0x0440, BI2_OFFSET = 0x0440, BI2_FULL_SIZE = 0x2000;
 const APPLOADER_OFFSET = 0x2440, DOL_HEADER_SIZE = 0x0100;
@@ -559,6 +559,10 @@ const PAGE_SHIFT = 12, PAGE_COUNT = MEM1_SIZE >>> PAGE_SHIFT;
 const CPU_CLOCK_HZ = 486000000, TB_DIVIDER = 12;
 const AI_DMA_IDLE = Number.MAX_SAFE_INTEGER;   // bus.aiDmaAt cuando el DMA de audio está parado
 const ARAM_DMA_CYCLES_PER_BYTE = 6;              // DMA de ARAM: ~81 MB/s frente a la CPU a 486 MHz
+// DMA de DVD con los datos ya leídos del archivo: ~48 MB/s (la unidad real va a 2-3 MB/s, pero aquí solo importa
+// que el fin llegue un poco después de pedirla, como en el hardware) y nunca antes de ~100 µs
+const DI_DMA_CYCLES_PER_BYTE = 10;
+const DI_DMA_MIN_CYCLES = 48600;
 
 const HOST_RAM_GB = (typeof navigator !== "undefined" && navigator.deviceMemory) || 4;
 const HOST_CORES = (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 2;
@@ -771,17 +775,71 @@ const SaveFolder = {
 class DiscStreamReader {
   constructor(file, cacheBlocks = 48) {
     this.file = file; this.size = file.size; this.totalBytesRead = 0;
-    this.blockSize = 256 * 1024; this.maxBlocks = cacheBlocks; this.cache = new Map();
+    this.blockSize = 256 * 1024; this.maxBlocks = Math.max(12, cacheBlocks); this.cache = new Map();
+    // Cada lectura del archivo (Blob.slice) cuesta 20-30 ms en Chrome/Brave aunque sea de 32 bytes, así que se
+    // leen tramos de varios bloques de una vez y, cuando el juego lee seguido (lo normal al cargar una zona o en
+    // el streaming de las cinemáticas), el tramo siguiente se pide antes de que haga falta.
+    this.runBlocks = 4; this.pending = new Map(); this.lastIdx = -2;
+    this.lastBlock = Math.ceil(this.size / this.blockSize);
+  }
+  _put(idx, b) {
+    this.cache.delete(idx); this.cache.set(idx, b);
+    while (this.cache.size > this.maxBlocks) this.cache.delete(this.cache.keys().next().value);
+  }
+  /* Pide de una vez hasta runBlocks bloques seguidos a partir de idx (los que no estén ya en caché o pedidos). */
+  _fetchRun(idx) {
+    const bs = this.blockSize;
+    let n = 0;
+    while (n < this.runBlocks && idx + n < this.lastBlock && !this.cache.has(idx + n) && !this.pending.has(idx + n)) n++;
+    if (!n) return null;
+    const p = this.file.slice(idx * bs, Math.min(this.size, (idx + n) * bs)).arrayBuffer().then(buf => {
+      const all = new Uint8Array(buf);
+      this.totalBytesRead += all.length;
+      for (let k = 0; k < n && k * bs < all.length; k++) this._put(idx + k, all.subarray(k * bs, Math.min(all.length, (k + 1) * bs)));
+    }).finally(() => { for (let k = 0; k < n; k++) if (this.pending.get(idx + k) === p) this.pending.delete(idx + k); });
+    for (let k = 0; k < n; k++) this.pending.set(idx + k, p);
+    return p;
+  }
+  /* Lectura seguida: se mantiene pedido al menos un tramo por delante del bloque que se acaba de usar. */
+  _ahead(idx) {
+    const seq = idx === this.lastIdx || idx === this.lastIdx + 1;
+    this.lastIdx = idx;
+    if (!seq) return;
+    for (let k = 1; k <= this.runBlocks; k++) {
+      const n = idx + k;
+      if (n >= this.lastBlock) return;
+      if (!this.cache.has(n) && !this.pending.has(n)) { const p = this._fetchRun(n); if (p) p.catch(() => {}); return; }
+    }
   }
   async _block(idx) {
     let b = this.cache.get(idx);
-    if (b) { this.cache.delete(idx); this.cache.set(idx, b); return b; }
-    const off = idx * this.blockSize;
-    b = new Uint8Array(await this.file.slice(off, Math.min(this.size, off + this.blockSize)).arrayBuffer());
-    this.totalBytesRead += b.length;
-    this.cache.set(idx, b);
-    if (this.cache.size > this.maxBlocks) this.cache.delete(this.cache.keys().next().value);
+    if (b) this._put(idx, b);                          // el más reciente para la LRU
+    else {
+      await (this.pending.get(idx) || this._fetchRun(idx));
+      b = this.cache.get(idx);
+      if (!b) {                                        // expulsado antes de usarlo: se lee solo
+        const off = idx * this.blockSize;
+        b = new Uint8Array(await this.file.slice(off, Math.min(this.size, off + this.blockSize)).arrayBuffer());
+        this.totalBytesRead += b.length; this._put(idx, b);
+      }
+    }
+    this._ahead(idx);
     return b;
+  }
+  /* Sin esperar: los bytes si todo el tramo ya está en la caché, o null. */
+  peek(off, len) {
+    const bs = this.blockSize;
+    if (len <= 0 || len > bs * 4 || off < 0 || off + len > this.size) return null;
+    const i0 = Math.floor(off / bs), i1 = Math.floor((off + len - 1) / bs);
+    for (let i = i0; i <= i1; i++) if (!this.cache.has(i)) return null;
+    const out = new Uint8Array(len);
+    let done = 0;
+    for (let i = i0; i <= i1; i++) {
+      const blk = this.cache.get(i), inner = off + done - i * bs, n = Math.min(len - done, blk.length - inner);
+      out.set(blk.subarray(inner, inner + n), done); done += n;
+      this._put(i, blk); this._ahead(i);
+    }
+    return out;
   }
   async readBytes(off, len) {
     off = Math.max(0, off); len = Math.max(0, Math.min(len, this.size - off));
@@ -1136,7 +1194,7 @@ class DspUcodeHle {
   /* Voces JAudio: bloques de 0x180 bytes en RAM (campos deducidos de lo que escribe Super Mario Sunshine):
    *   0x00 activa · 0x02 fin alcanzado (lo escribe el DSP) · 0x04 paso de remuestreo (0x1000 = 1,0) · 0x08 reiniciar
    *   0x10 + 8·k (k = 0..3): búfer de mezcla (0x0D00 izq., 0x0D60 der., 0x0DC0/0x0E20 envío a reverberación) y volumen
-   *   0x50 volumen y 0x52 ángulo (modo "pan", cuando los 4 volúmenes directos son 0)
+   *   0x50 panorama y 0x52 volumen (mezclador automático, 0x58 = 1, cuando los 4 volúmenes directos son 0)
    *   0x100 formato (9 = AFC 9 bytes, 5 = AFC 5 bytes, 8 = PCM8, 0x10 = PCM16) · 0x102 bucle · 0x104/0x106 historial
    *   ADPCM del punto de bucle · 0x114 inicio del bucle · 0x118 dirección en ARAM · 0x11C nº de muestras.
    * El estado interno (posición, fracción, historial) vive en this.jaSt porque no se sabe dónde lo guarda el ucode. */
@@ -1144,7 +1202,7 @@ class DspUcodeHle {
     const m = this.bus.mem8, ar = this.bus.aram8, base = this.jaPb & 0x01FFFFFF, nv = Math.min(this.jaVoices || 64, 128);
     const st = this.jaSt || (this.jaSt = []);
     const coefs = this.jaCoefs || (this.jaCoefs = this.jaReadCoefs());
-    const blk = this.jaBlk || (this.jaBlk = new Int16Array(16));
+    const hist = this.jaHist || (this.jaHist = new Int32Array(2));
     for (let v = 0; v < nv; v++) {
       const p = base + v * 0x180;
       if (p + 0x180 > m.length) break;
@@ -1173,10 +1231,14 @@ class DspUcodeHle {
         const g = k < 2 ? vol : vol * 0.35;
         if (k & 1) gr += g; else gl += g;
       }
-      // Mezclador automático (0x58 = 1, lo activa el juego junto con 0x50/0x52): volumen en el byte alto de 0x50 y
-      // panorama en el byte alto de 0x52, de 0 (izquierda) a 127 (derecha) con el centro en 64; potencia constante.
-      if (!gl && !gr && r16(0x50)) {
-        const vol = r16(0x50) / 32768, pan = Math.min(127, r16(0x52) >> 8) / 127, a = pan * Math.PI / 2;
+      // Mezclador automático (0x58 = 1): panorama en el byte alto de 0x50, de 0 (izquierda) a 127 (derecha) con el
+      // centro en 64, y volumen en 0x52; potencia constante. Se ve en Sunshine: los efectos de Mario y los objetos
+      // cercanos tienen 0x50 ≈ 0x38-0x40 y 0x52 variable con la distancia, un ambiente estéreo son dos voces iguales
+      // con 0x50 = 0x1E y 0x54, y el "Super Mario Sunshine!" del logo son dos copias que se abren de 0x40 a 0x00 y a
+      // 0x7F. Al revés (como estaba) los efectos sonaban por la derecha y el soplido del logo, que el juego manda con
+      // volumen 0, sonaba como ruido por la izquierda.
+      if (!gl && !gr && r16(0x52)) {
+        const vol = r16(0x52) / 32768, pan = Math.min(127, r16(0x50) >> 8) / 127, a = pan * Math.PI / 2;
         gl = vol * Math.cos(a); gr = vol * Math.sin(a);
       }
       // El DSP pasa del volumen del frame anterior al nuevo a lo largo del frame: sin esa rampa, cada cambio de
@@ -1196,9 +1258,11 @@ class DspUcodeHle {
           }
           if (b === loopBlk && s.lb < 0) { s.lb = b; s.l1 = s.y1; s.l2 = s.y2; }
           const off = (addr + b * afc) & 0xFFFFFF;
-          if (off + afc > ar.length) { blk.fill(0); s.blk = b; return 0; }
-          const h = [s.y1, s.y2]; afcDecodeBlock(ar, off, afc, coefs, h, blk); s.y1 = h[0]; s.y2 = h[1];
-          s.blk = b; s.cache = Array.from(blk);
+          // Bloque decodificado en el estado de la voz (sin crear arrays: antes eran dos por cada 16 muestras y voz)
+          const c = s.cache || (s.cache = new Int16Array(16));
+          if (off + afc > ar.length) { c.fill(0); s.blk = b; return 0; }
+          hist[0] = s.y1; hist[1] = s.y2; afcDecodeBlock(ar, off, afc, coefs, hist, c); s.y1 = hist[0]; s.y2 = hist[1];
+          s.blk = b;
         }
         return s.cache[i & 15];
       };
@@ -1270,7 +1334,7 @@ class CubeAudioCore {
   reset() {
     this.w = 0;                                      // frames escritos (absoluto)
     this.g0 = 0; this.g1 = 0; this.nom = 0; this.t = 0; // ventana vieja, nueva, posición nominal, muestra dentro del salto
-    this.started = false; this.avg = 0; this.r = 1; this.starve = 0;
+    this.started = false; this.avg = 0; this.r = 1; this.starve = 0; this.ga = 1; this.gb = 1;
     this.rp0 = 0;                                    // parado: desde dónde hay datos sin sonar
     this.fill = 0; this.q = [];
   }
@@ -1335,6 +1399,10 @@ class CubeAudioCore {
       if (++this.starve > 3) return false;
     } else this.starve = 0;
     this.g0 = this.g1; this.g1 = start;
+    // Volumen de la ventana: al repetir por falta de datos baja a 2/3, 1/3 y 0, y vuelve a 1 cuando llegan. Antes
+    // las repeticiones sonaban a todo volumen y el corte final era seco: cuando la emulación se atascaba un momento
+    // (al empezar una cinemática, por ejemplo) se oía un zumbido fuerte y un chasquido.
+    this.ga = this.gb; this.gb = this.starve ? Math.max(0, 1 - this.starve / 3) : 1;
     return true;
   }
   render(L, R) {
@@ -1346,7 +1414,7 @@ class CubeAudioCore {
       // Arrancar: la primera ventana deja "target" de margen por delante
       const s = Math.max(this.rp0, this.w - this.target - span);
       this.g1 = s; this.g0 = s - this.Ho * this.base; this.nom = s; this.t = 0; this.avg = this.target;
-      this.started = true; this.starve = 0;
+      this.started = true; this.starve = 0; this.ga = 0; this.gb = 1;   // entra con un fundido de una ventana
     }
     const win = this.win, Ho = this.Ho, base = this.base;
     for (let i = 0; i < n; i++) {
@@ -1358,7 +1426,7 @@ class CubeAudioCore {
           return;
         }
       }
-      const t = this.t, w0 = win[t + Ho], w1 = win[t];
+      const t = this.t, g = this.ga + (this.gb - this.ga) * t / Ho, w0 = win[t + Ho] * g, w1 = win[t] * g;
       const x0 = this.g0 + (t + Ho) * base, x1 = this.g1 + t * base;
       L[i] = this.at(x0, 0) * w0 + this.at(x1, 0) * w1;
       R[i] = this.at(x0, 1) * w0 + this.at(x1, 1) * w1;
@@ -1673,7 +1741,9 @@ class GcBusBridge {
     this.padState = { buttons: 0, stickX: 128, stickY: 128, cX: 128, cY: 128, l: 0, r: 0 };
     this.discGeneration = 0;
     this.insnsPerField = CPU_CLOCK_HZ / 60; this.nextFieldAt = this.insnsPerField;
-    this.aiDmaAt = AI_DMA_IDLE; this.arDmaAt = AI_DMA_IDLE; this.nextEventAt = this.nextFieldAt;
+    this.aiDmaAt = AI_DMA_IDLE; this.arDmaAt = AI_DMA_IDLE; this.diDmaAt = AI_DMA_IDLE; this.diPending = null;
+    this.nextEventAt = this.nextFieldAt;
+    this.onDiDone = null;      // el emulador lo pone cuando la CPU paró a esperar una lectura del archivo
     this.audioOut = null;      // salida de sonido (js/core/audio.js), la pone el emulador
     // Ritmo real del DMA de audio (un AIDINT por bloque, 5 ms con AX) y sonido. false = un AIDINT por campo de vídeo
     // (?audio=0). El emulador lo activa por defecto.
@@ -1688,8 +1758,9 @@ class GcBusBridge {
     this.devCounts = { vi: 0, pe: 0, gx: 0, dsp: 0, ai: 0, exi: 0, si: 0, di: 0 };
     this.mmioTrace = []; this.traceLimit = this.traceLimit || 6; this.dvdReads = 0; this.fieldCount = 0; this.wgpRam = false;
     this.dspQueue = []; this.dspRom = { active: true, cmd: 0, regs: {} }; this.dspUcode = null;
-    this.nextFieldAt = this.insnsPerField; this.aiDmaAt = AI_DMA_IDLE; this.arDmaAt = AI_DMA_IDLE; this.updateNextEvent();
-    this.discGeneration++; // descarta DMAs de DVD pendientes de una sesión anterior
+    this.nextFieldAt = this.insnsPerField; this.aiDmaAt = AI_DMA_IDLE; this.arDmaAt = AI_DMA_IDLE;
+    this.diDmaAt = AI_DMA_IDLE; this.diPending = null; this.updateNextEvent();
+    this.discGeneration++; this.diBusy = 0; // descarta DMAs de DVD pendientes de una sesión anterior
     this.regs = {
       pi_intsr: PI_INT.RSWST, // RSWST=1 → botón reset NO pulsado
       pi_intmr: 0, pi_fifo_base: 0, pi_fifo_end: 0, pi_fifo_wp: 0, pi_fifo_rp: 0, pi_console_type: 3,
@@ -1851,6 +1922,7 @@ class GcBusBridge {
   checkEvents(insns) {
     if (insns < this.nextEventAt) return;
     if (insns >= this.arDmaAt) this.aramDmaDone();
+    if (insns >= this.diDmaAt) this.diDmaDone();
     if (insns >= this.aiDmaAt) this.aiDmaDone(insns);
     if (insns >= this.nextFieldAt) {
       this.nextFieldAt += this.insnsPerField;
@@ -1862,7 +1934,7 @@ class GcBusBridge {
     }
     this.updateNextEvent();
   }
-  updateNextEvent() { this.nextEventAt = Math.min(this.nextFieldAt, this.aiDmaAt, this.arDmaAt); }
+  updateNextEvent() { this.nextEventAt = Math.min(this.nextFieldAt, this.aiDmaAt, this.arDmaAt, this.diDmaAt); }
 
   /* ---- DMA de audio (AI): reproduce bloques de 32 bytes de RAM (pares de 16 bits a 32 kHz) ----
    * Al arrancar (bit 15 de 0x0C005036) se toman dirección y longitud; cuando termina el bloque salta AIDINT y el DMA
@@ -1930,6 +2002,17 @@ class GcBusBridge {
     this.regs.di_sr |= error ? DISR.DEINT : DISR.TCINT;
     this.bootActivity.dvdCompletions++;
     this.updateDiInterrupt();
+  }
+  /* Fin de una lectura de DVD que ya estaba en la caché (evento temporizado de triggerDiDma). */
+  diDmaDone() {
+    const p = this.diPending;
+    this.diDmaAt = AI_DMA_IDLE; this.diPending = null; this.updateNextEvent();
+    if (!p) return;
+    this.mem8.set(p.bytes, p.memPhys);
+    this.notifyRange(p.memPhys, p.len);
+    this.regs.di_mar = (p.memPhys + p.len) >>> 0;
+    this.regs.di_length = 0;
+    this.completeDi(false);
   }
 
   /* DMA de ARAM. La copia se hace al arrancar, pero el fin (bit 0x200 de DSP_CSR a 0, contador a 0 y ARINT)
@@ -2303,9 +2386,22 @@ class GcBusBridge {
       const discOff = (this.regs.di_cmdbuf1 * 4) >>> 0;
       this.traceMmio("DI_READ " + hex32(discOff) + " -> " + hex32(memPhys) + " (" + len + "B)");
       if (memPhys + len <= MEM1_SIZE && discOff + len <= this.reader.size) {
+        if (this.diDmaAt !== AI_DMA_IDLE) this.diDmaDone();   // no se solapan: la anterior termina antes
+        // Datos ya en la caché (lo normal con la lectura adelantada): la CPU sigue corriendo y el fin llega como
+        // un evento tras el tiempo de la transferencia. Antes la CPU se paraba en cada lectura hasta el siguiente
+        // frame del navegador, así que una carga de RE4 (cientos de lecturas de 128 KB) se arrastraba a 3 VPS y
+        // el sonido se quedaba sin datos mientras tanto.
+        const ready = this.cpu && this.reader.peek ? this.reader.peek(discOff, len) : null;
+        if (ready) {
+          this.diPending = { bytes: ready, memPhys, len };
+          this.diDmaAt = this.cpu.totalInsns + Math.max(DI_DMA_MIN_CYCLES, len * DI_DMA_CYCLES_PER_BYTE);
+          this.updateNextEvent();
+          return;
+        }
         this.diBusy = (this.diBusy || 0) + 1;
         try {
-          const bytes = await this.reader.readBytes(discOff, len).finally(() => { this.diBusy--; });
+          // Una lectura de una sesión anterior (reset, estado cargado) no descuenta: el contador ya se puso a cero
+          const bytes = await this.reader.readBytes(discOff, len).finally(() => { if (gen === this.discGeneration) this.diBusy--; });
           if (gen !== this.discGeneration) return; // se cargó otra ISO / reset mientras leíamos
           this.mem8.set(bytes, memPhys);
           this.notifyRange(memPhys, len);
@@ -2315,6 +2411,8 @@ class GcBusBridge {
         } catch (e) {
           if (gen === this.discGeneration) this.completeDi(true);
         }
+        // La CPU paró a esperar estos datos: que siga ya, sin esperar al siguiente frame del navegador
+        if (gen === this.discGeneration && this.onDiDone) { const w = this.onDiDone; this.onDiDone = null; w(); }
       } else {
         this.traceMmio("DI_READ fuera de rango " + hex32(memPhys) + "+" + len);
         this.regs.di_length = 0;
@@ -3091,6 +3189,7 @@ class GekkoCPU {
     let checkCtr = 0, nowCtr = 0;
     if (this.hleLog.length > 40) this.hleLog.splice(0, this.hleLog.length - 20);
     const tags = this.blockTags, objs = this.blockObjs, gen = this.bus.pageGen, fns = this.blockFn;
+    this.discWait = false;
     while (!this.halted) {
       const pcCheck = this.pc >>> 0;
       // Camino rápido: bloque ya en caché y válido (un PC en caché siempre es código ejecutable)
@@ -3173,7 +3272,7 @@ class GekkoCPU {
       if (this.idleHit) {
         this.idleHit = false;
         // Esperando al DVD (lectura asíncrona del archivo): devolver el control para que termine
-        if (this.bus.diBusy > 0) break;
+        if (this.bus.diBusy > 0) { this.discWait = true; break; }
         this.skipIdle();
         checkCtr = CHECK; nowCtr = 7;
       }
@@ -3967,7 +4066,6 @@ function encodeGxTexture(mem, addr, w, h, copyFmt, intensity, strideBytes, src) 
 
 const HW_FLOATS = 36;                 // floats por vértice: x,y,z,1/w, color0, color1, (s,t,q)×8 (= V[0..35])
 const HW_ZMAX = 16777215;
-const RAW_FLOATS = 44;                // vértice "crudo" (transformado en la GPU): los atributos decodificados = _va[0..41]
 const RAW_MAX = 65536;
 
 class GxHardware {
@@ -3977,8 +4075,9 @@ class GxHardware {
     this.ok = false; this.error = "";
     this.progs = new Map(); this.samplers = new Map(); this.texByData = new Map();
     this.verts = new Float32Array(HW_FLOATS * 3 * 8192); this.nv = 0;
-    this.rawVerts = new Float32Array(RAW_FLOATS * RAW_MAX); this.rawIdx = new Uint32Array(RAW_MAX * 3); this.nr = 0; this.ni = 0;
-    this.xfWords = null; this.xfF32 = null; this.mtxVer = 0; this.xfDirty = 0x1FFFF; this.rawOk = false; this.rawStride = RAW_FLOATS;
+    this.rawVerts = new Float32Array(RAW_FLOATS * RAW_MAX); this.rawBytes = new Uint8ClampedArray(this.rawVerts.buffer);
+    this.rawWords = new Uint32Array(this.rawVerts.buffer); this.rawPairs = new Float64Array(this.rawVerts.buffer); this.rawIdx = new Uint32Array(RAW_MAX * 3); this.nr = 0; this.ni = 0;
+    this.xfWords = null; this.xfF32 = null; this.mtxVer = 0; this.xfDirty = 0x1FFFF; this.rawOk = false;
     this.cur = null; this.draws = 0; this.frame = 0; this.xfbs = new Map(); this.copies = new Map();
     // Shader universal del TEV (?uber=0 vuelve a un programa por configuración) y caché de texturas por unidad
     this.useUber = typeof location === "undefined" || new URLSearchParams(location.search).get("uber") !== "0";
@@ -4084,10 +4183,12 @@ class GxHardware {
     // Geometría cruda + memoria XF (matrices, luces, registros) como textura entera para el vertex shader
     this.rawVbo = gl.createBuffer(); this.ibo = gl.createBuffer(); this.rawVao = gl.createVertexArray();
     gl.bindVertexArray(this.rawVao); gl.bindBuffer(gl.ARRAY_BUFFER, this.rawVbo); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.ibo);
-    const rs = RAW_FLOATS * 4, ra = (loc, n, off) => { gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, n, gl.FLOAT, false, rs, off * 4); };
-    ra(0, 3, 0); ra(1, 3, 3); ra(2, 4, 6); ra(3, 4, 10);
-    for (let t = 0; t < 8; t++) ra(4 + t, 2, 14 + t * 2);
-    ra(12, 1, 30); ra(13, 4, 31); ra(14, 4, 35); ra(15, 3, 39);
+    // Formato compacto (gpu.js, RAW_FLOATS): los bytes llegan al shader como flotantes 0-255, igual que antes
+    const ra = (loc, n, off) => { gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, n, gl.FLOAT, false, RAW_BYTES, off * 4); };
+    const rb = (loc, n, off) => { gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, n, gl.UNSIGNED_BYTE, false, RAW_BYTES, off); };
+    ra(0, 3, 0); ra(1, 3, 3); rb(2, 4, RAW_COL); rb(3, 4, RAW_COL + 4);
+    for (let t = 0; t < 8; t++) ra(4 + t, 2, 6 + t * 2);
+    rb(12, 1, RAW_PM); rb(13, 4, RAW_PM + 1); rb(14, 4, RAW_PM + 5); rb(15, 3, RAW_FLAGS);
     gl.bindVertexArray(null);
     this.xfTex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, this.xfTex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
@@ -5091,6 +5192,22 @@ function rdColorTo(m, o, fmt, out, k) {
 }
 function s11(v) { return ((v & 0x7FF) << 21) >> 21; }
 
+/* Vértice compacto para la GPU (los vértices los transforma el vertex shader): RAW_FLOATS flotantes = RAW_BYTES bytes.
+ *   flotantes 0-2 posición, 3-5 normal, 6-21 (s,t)×8;  bytes 88-95 color0/color1 RGBA (0-255),
+ *   96 índice de la matriz de posición, 97-104 de las de textura, 105-107 ¿hay normal, color0, color1?, 108-111 libres.
+ * Con un número par de flotantes cada vértice empieza en múltiplo de 8 bytes: los pares (s,t) que faltan se ponen
+ * a cero con una sola escritura de 64 bits. */
+const RAW_FLOATS = 28, RAW_BYTES = RAW_FLOATS * 4, RAW_COL = 88, RAW_PM = 96, RAW_FLAGS = 105;
+/* Copia los atributos de _va (formato de la CPU) al formato compacto: solo si no se pudo compilar el decodificador */
+function packRawVertex(va, vb, ub, b) {
+  for (let k = 0; k < 6; k++) vb[b + k] = va[k];
+  for (let k = 0; k < 16; k++) vb[b + 6 + k] = va[14 + k];
+  const B = b * 4;
+  for (let k = 0; k < 8; k++) ub[B + RAW_COL + k] = va[6 + k];
+  for (let k = 0; k < 9; k++) ub[B + RAW_PM + k] = va[30 + k];
+  for (let k = 0; k < 3; k++) ub[B + RAW_FLAGS + k] = va[39 + k];
+}
+
 /* ---- Muestreo de texturas (global: lo llaman las funciones de rasterizado generadas) ---- */
 function gxWrap(x, n, mode) {
   if (mode === 1) { x %= n; return x < 0 ? x + n : x; }
@@ -5462,9 +5579,16 @@ class FlipperWebGL2 {
     return L;
   }
 
-  /* Genera un decodificador especializado para este formato de vértice (mismo resultado que decodeVertex). */
-  compileDecoder(L) {
+  /* Genera un decodificador especializado para este formato de vértice (mismo resultado que decodeVertex).
+   * raw = false: atributos en _va (Float64Array, lo usa la transformación en la CPU).
+   * raw = true: vértice compacto para la GPU (RAW_BYTES bytes, ver gxgl.js): posición, normal y coordenadas de
+   * textura en coma flotante y colores, índices de matriz y banderas en bytes. Con ~100 000 vértices por campo en RE4
+   * los 176 bytes de antes eran 17 MB por campo para bufferData; así son 11. */
+  compileDecoder(L, raw = false) {
     const S = [];
+    // Destino de cada atributo: flotantes en va[b+k], bytes en ub[B+k] (B = b*4) en el formato compacto
+    const NRM = 3, TEX = raw ? 6 : 14, col = c => raw ? `ub,B+${RAW_COL + c * 4}` : `va,b+${6 + c * 4}`;
+    const by = k => raw ? `ub[B+${k}]` : `va[b+${k}]`, FL = raw ? RAW_FLAGS : 39, PM = raw ? RAW_PM : 30;
     const rd = (src, p, fmt) => {
       switch (fmt) {
         case 0: return `${src}[${p}]`;
@@ -5479,51 +5603,68 @@ class FlipperWebGL2 {
     const used = new Set();
     const arr = (n, mode, off) => { used.add(n); return `(aB${n}+${idxExpr(mode, off)}*aS${n})>>>0`; };
     const sc = v => v === 1 ? "" : "*" + v;
-    S.push("let a=0,p=0;");
+    S.push(raw ? "let a=0,p=0;const B=b<<2;" : "let a=0,p=0;");
     // posición
-    S.push("va[b+0]=va[b+1]=va[b+2]=0;");
-    if (L.posMode) {
+    // Índices de matriz constantes (vienen de CP 0x30/0x40) en el formato compacto: tres palabras de 32 bits por
+    // vértice en vez de 12 bytes sueltos; las banderas de normal y colores van en la tercera.
+    const constIdx = raw && L.pmidx < 0 && L.tmidx.every(x => x < 0);
+    if (constIdx) S.push("uw[b+24]=w0;uw[b+25]=w1;uw[b+26]=w2;");
+    if (!L.posMode) S.push("va[b+0]=va[b+1]=va[b+2]=0;");
+    else {
       const cs = COMP_SIZE[L.posFmt], ps = sc(L.posScale);
       if (L.posMode === 1) {
         S.push(`va[b+0]=${rd("m", `o+${L.posOff}`, L.posFmt)}${ps};va[b+1]=${rd("m", `o+${L.posOff + cs}`, L.posFmt)}${ps};`);
-        if (L.posCnt === 3) S.push(`va[b+2]=${rd("m", `o+${L.posOff + 2 * cs}`, L.posFmt)}${ps};`);
+        S.push(L.posCnt === 3 ? `va[b+2]=${rd("m", `o+${L.posOff + 2 * cs}`, L.posFmt)}${ps};` : "va[b+2]=0;");
       } else {
         S.push(`a=${arr(0, L.posMode, L.posOff)};if(a+${cs * 3}<=${MEM1_SIZE}){va[b+0]=${rd("mem", "a", L.posFmt)}${ps};va[b+1]=${rd("mem", `a+${cs}`, L.posFmt)}${ps};` +
-          (L.posCnt === 3 ? `va[b+2]=${rd("mem", `a+${2 * cs}`, L.posFmt)}${ps};` : "") + "}");
+          (L.posCnt === 3 ? `va[b+2]=${rd("mem", `a+${2 * cs}`, L.posFmt)}${ps};` : "va[b+2]=0;") + "}else va[b+0]=va[b+1]=va[b+2]=0;");
       }
     }
     // normal
-    S.push("va[b+39]=0;");
-    if (L.nrmMode) {
+    const yes = constIdx ? "" : `${by(FL)}=1;`, no = constIdx ? (L.nrmMode ? `ub[B+${FL}]=0;` : "") : `${by(FL)}=0;`;
+    if (!L.nrmMode) S.push(no);
+    else {
       const cs = COMP_SIZE[L.nrmFmt], ns = sc(L.nrmScale);
-      if (L.nrmMode === 1) S.push(`va[b+3]=${rd("m", `o+${L.nrmOff}`, L.nrmFmt)}${ns};va[b+4]=${rd("m", `o+${L.nrmOff + cs}`, L.nrmFmt)}${ns};va[b+5]=${rd("m", `o+${L.nrmOff + 2 * cs}`, L.nrmFmt)}${ns};va[b+39]=1;`);
-      else S.push(`a=${arr(1, L.nrmMode, L.nrmOff)};if(a+${cs * 3}<=${MEM1_SIZE}){va[b+3]=${rd("mem", "a", L.nrmFmt)}${ns};va[b+4]=${rd("mem", `a+${cs}`, L.nrmFmt)}${ns};va[b+5]=${rd("mem", `a+${2 * cs}`, L.nrmFmt)}${ns};va[b+39]=1;}`);
+      if (L.nrmMode === 1) S.push(`va[b+${NRM}]=${rd("m", `o+${L.nrmOff}`, L.nrmFmt)}${ns};va[b+${NRM + 1}]=${rd("m", `o+${L.nrmOff + cs}`, L.nrmFmt)}${ns};va[b+${NRM + 2}]=${rd("m", `o+${L.nrmOff + 2 * cs}`, L.nrmFmt)}${ns};${yes}`);
+      else S.push(`a=${arr(1, L.nrmMode, L.nrmOff)};if(a+${cs * 3}<=${MEM1_SIZE}){va[b+${NRM}]=${rd("mem", "a", L.nrmFmt)}${ns};va[b+${NRM + 1}]=${rd("mem", `a+${cs}`, L.nrmFmt)}${ns};va[b+${NRM + 2}]=${rd("mem", `a+${2 * cs}`, L.nrmFmt)}${ns};${yes}}else{${no}}`);
     }
     // colores
     for (let c = 0; c < 2; c++) {
-      const k = 6 + c * 4, mode = L.colMode[c];
-      S.push(`va[b+${40 + c}]=${mode ? 1 : 0};`);
-      if (mode === 1) S.push(`rdColorTo(m,o+${L.colOff[c]},${L.colFmt[c]},va,b+${k});`);
-      else if (mode >= 2) S.push(`a=${arr(2 + c, mode, L.colOff[c])};if(a+4<=${MEM1_SIZE})rdColorTo(mem,a,${L.colFmt[c]},va,b+${k});else va[b+${k}]=va[b+${k + 1}]=va[b+${k + 2}]=va[b+${k + 3}]=255;`);
-      else S.push(`va[b+${k}]=va[b+${k + 1}]=va[b+${k + 2}]=va[b+${k + 3}]=255;`);
+      const mode = L.colMode[c], fmt = L.colFmt[c], w = raw ? "ub" : "va", k = raw ? `B+${RAW_COL + c * 4}` : `b+${6 + c * 4}`;
+      // En el formato compacto RGB8/RGBX8/RGBA8 se copian con una sola escritura de 32 bits (R en el byte bajo)
+      const word = (src, p) => fmt === 1 || fmt === 2 ? `uw[b+${(RAW_COL >> 2) + c}]=${src}[${p}]|${src}[${p}+1]<<8|${src}[${p}+2]<<16|0xFF000000;`
+        : `uw[b+${(RAW_COL >> 2) + c}]=${src}[${p}]|${src}[${p}+1]<<8|${src}[${p}+2]<<16|${src}[${p}+3]<<24;`;
+      const rdc = (src, p) => raw && fmt !== 0 && fmt !== 3 && fmt !== 4 ? word(src, p) : `rdColorTo(${src},${p},${fmt},${col(c)});`;
+      const white = raw ? `uw[b+${(RAW_COL >> 2) + c}]=-1;` : `${w}[${k}]=${w}[${k}+1]=${w}[${k}+2]=${w}[${k}+3]=255;`;
+      if (!constIdx) S.push(`${by(FL + 1 + c)}=${mode ? 1 : 0};`);
+      if (mode === 1) S.push(rdc("m", `o+${L.colOff[c]}`));
+      else if (mode >= 2) S.push(`a=${arr(2 + c, mode, L.colOff[c])};if(a+4<=${MEM1_SIZE})${rdc("mem", "a")}else ${white}`);
+      else S.push(white);
     }
     // coordenadas de textura
     for (let t = 0; t < 8; t++) {
-      const T = L.tex[t], k = 14 + t * 2;
-      if (!T.mode) { S.push(`va[b+${k}]=va[b+${k + 1}]=0;`); continue; }
+      const T = L.tex[t], k = TEX + t * 2;
+      // Sin esta coordenada: (0,0); en el formato compacto con una escritura de 64 bits (b es par)
+      const zero = raw ? `vd[(b>>1)+${k >> 1}]=0;` : `va[b+${k}]=va[b+${k + 1}]=0;`;
+      if (!T.mode) { S.push(zero); continue; }
       const cs = COMP_SIZE[T.fmt], ts = sc(T.scale);
       if (T.mode === 1) S.push(`va[b+${k}]=${rd("m", `o+${T.off}`, T.fmt)}${ts};va[b+${k + 1}]=${T.cnt === 2 ? rd("m", `o+${T.off + cs}`, T.fmt) + ts : "0"};`);
-      else S.push(`va[b+${k}]=va[b+${k + 1}]=0;a=${arr(4 + t, T.mode, T.off)};if(a+${cs * T.cnt}<=${MEM1_SIZE}){va[b+${k}]=${rd("mem", "a", T.fmt)}${ts};` +
-        (T.cnt === 2 ? `va[b+${k + 1}]=${rd("mem", `a+${cs}`, T.fmt)}${ts};` : "") + "}");
+      else S.push(`a=${arr(4 + t, T.mode, T.off)};if(a+${cs * T.cnt}<=${MEM1_SIZE}){va[b+${k}]=${rd("mem", "a", T.fmt)}${ts};` +
+        (T.cnt === 2 ? `va[b+${k + 1}]=${rd("mem", `a+${cs}`, T.fmt)}${ts};` : `va[b+${k + 1}]=0;`) + `}else ${zero}`);
     }
     // índices de matriz
-    S.push(`va[b+30]=${L.pmidx >= 0 ? `m[o+${L.pmidx}]` : "(mA&0x3F)"};`);
-    for (let t = 0; t < 8; t++) S.push(`va[b+${31 + t}]=${L.tmidx[t] >= 0 ? `m[o+${L.tmidx[t]}]` : (t < 4 ? `(mA>>>${6 + t * 6})&0x3F` : `(mB>>>${(t - 4) * 6})&0x3F`)};`);
+    if (!constIdx) {
+      S.push(`${by(PM)}=${L.pmidx >= 0 ? `m[o+${L.pmidx}]` : "(mA&0x3F)"};`);
+      for (let t = 0; t < 8; t++) S.push(`${by(PM + 1 + t)}=${L.tmidx[t] >= 0 ? `m[o+${L.tmidx[t]}]` : (t < 4 ? `(mA>>>${6 + t * 6})&0x3F` : `(mB>>>${(t - 4) * 6})&0x3F`)};`);
+    }
     // Decodifica `cnt` vértices seguidos (o += tamaño del vértice, b += paso en el destino) en una sola llamada
     const H = ["const cp=g.cp,mA=cp[0x30],mB=cp[0x40];"];
+    if (constIdx) H.push("const w0=(mA&63)|((mA>>>6)&63)<<8|((mA>>>12)&63)<<16|((mA>>>18)&63)<<24," +
+      "w1=((mA>>>24)&63)|(mB&63)<<8|((mB>>>6)&63)<<16|((mB>>>12)&63)<<24," +
+      `w2=((mB>>>18)&63)|${(L.nrmMode ? 1 << 8 : 0) | (L.colMode[0] ? 1 << 16 : 0) | (L.colMode[1] ? 1 << 24 : 0)};`);
     for (const n of used) H.push(`const aB${n}=cp[${0xA0 + n}]&0x01FFFFFF,aS${n}=cp[${0xB0 + n}]&0xFFFF;`);
     const body = H.join("\n") + `\nfor(let k=0;k<cnt;k++,o+=${L.size},b+=st){\n` + S.join("\n") + "\n}";
-    try { return new Function("g", "m", "o", "va", "mem", "b", "cnt", "st", body + "\n//# sourceURL=gx-vertex-decoder.js"); }
+    try { return new Function("g", "m", "o", "va", "mem", "b", "cnt", "st", "ub", "uw", "vd", body + "\n//# sourceURL=gx-vertex-decoder.js"); }
     catch (e) { console.warn("GX: decodificador de vértices", e); return null; }
   }
 
@@ -6117,9 +6258,11 @@ class FlipperWebGL2 {
     if (!this._V || this._V.length < need) this._V = new Float64Array(Math.max(need, 4096 * VS));
     if (st.hwRaw) {
       // Vértices transformados en la GPU: solo se decodifican los atributos al lote
-      const hw = this.hw, base = hw.reserveRaw(count), vb = hw.rawVerts, dec = L.decode || null, mem = this.bus.mem8;
-      if (dec !== null) dec(this, m, start, vb, mem, base * hw.rawStride, count, hw.rawStride);
-      else for (let i = 0; i < count; i++) { this.decodeVertex(m, start + i * L.size, L); vb.set(this._va.subarray(0, 42), (base + i) * hw.rawStride); }
+      const hw = this.hw, base = hw.reserveRaw(count), vb = hw.rawVerts, mem = this.bus.mem8;
+      if (L.decodeRaw === undefined) L.decodeRaw = L.decode ? this.compileDecoder(L, true) : null;
+      const dec = L.decodeRaw;
+      if (dec !== null) dec(this, m, start, vb, mem, base * RAW_FLOATS, count, RAW_FLOATS, hw.rawBytes, hw.rawWords, hw.rawPairs);
+      else for (let i = 0; i < count; i++) { this.decodeVertex(m, start + i * L.size, L); packRawVertex(this._va, vb, hw.rawBytes, (base + i) * RAW_FLOATS); }
       hw.pushIndices(prim, base, count);
       const nt = prim <= 1 ? (count >> 2) * 2 : prim === 2 ? (count / 3) | 0 : count - 2;
       this.trisTotal += nt; this.trisThisFrame += nt;
@@ -6652,6 +6795,11 @@ async function loadSavestate(emu, gz) {
   cpu.blockTags.fill(0); cpu.blockObjs.fill(undefined); cpu.blockFn.fill(null);
   bus.codePage.fill(0); bus.codeLine.fill(0); for (let i = 0; i < bus.pageGen.length; i++) bus.pageGen[i]++;
   bus.discGeneration++; bus.diBusy = 0; bus.updateWgpTarget();
+  // Lectura de DVD a medias al guardar (DI_CR con TSTART): la lectura asíncrona del archivo se perdió con la sesión
+  // anterior. Se vuelve a pedir con los mismos registros; si no, el juego espera un aviso que nunca llega y, tras
+  // la cinemática (RE4 lee el disco al terminarla), se queda en negro y acaba en "An error has occurred".
+  bus.diDmaAt = AI_DMA_IDLE; bus.diPending = null; bus.onDiDone = null;
+  if ((bus.regs.di_cr & 1) && bus.reader) bus.triggerDiDma();
   // DMA de audio: si el estado no lo traía (estados antiguos) o no cuadra con el reloj, se arranca de nuevo
   const aiNow = cpu.totalInsns;
   if (!(bus.regs.dsp[0x36 >> 1] & 0x8000)) bus.aiDmaAt = AI_DMA_IDLE;
@@ -6715,7 +6863,7 @@ class CubeEmulator {
     this.applySettings(this.settings);
     this.stats = { fps: 0, gameFps: 0, mips: 0, speedPct: 0 };
     this._t = { lastFrame: 0, lastStat: 0, lastInsns: 0, frames: 0, copies: 0, emaFrame: 16.7, emaRender: 1 };
-    this._loop = this._loop.bind(this);
+    this._loop = this._loop.bind(this); this._discResume = this._discResume.bind(this);
   }
 
   on(ev, fn) { (this.listeners[ev] || (this.listeners[ev] = [])).push(fn); }
@@ -6907,6 +7055,7 @@ class CubeEmulator {
       // se comía buena parte del tiempo. Si la emulación va por delante, el limitador corta antes y no se pierde nada.
       const budget = Math.max(2, Math.max(t.emaFrame, 1000 / 60) * this.preset.cpuShare - t.emaRender);
       gfx.skipEvery = this.frameSkip;
+      this.bus.onDiDone = null; t.cpuDeadline = performance.now() + budget;
       if (this.speedLimit) {
         // Limitador a velocidad real: como mucho las instrucciones que la consola ejecuta en el tiempo transcurrido.
         // Sin él, las escenas ligeras iban por encima del 100 % y la velocidad del juego subía y bajaba.
@@ -6916,6 +7065,8 @@ class CubeEmulator {
         t.credit = Math.max(-lim, Math.min(lim, (t.credit || 0) + CPU_CLOCK_HZ * Math.min(dt, 50) / 1000));
         if (t.credit > 0) { const i0 = cpu.totalInsns; cpu.runTimeBudget(budget, t.credit); t.credit -= cpu.totalInsns - i0; }
       } else cpu.runTimeBudget(budget);
+      // Paró a esperar una lectura de la ISO: en cuanto llegue sigue en este mismo frame (no al siguiente)
+      if (cpu.discWait) this.bus.onDiDone = this._discResume;
 
       if (this.audio) this.audio.flush();
       const r0 = performance.now();
@@ -6950,6 +7101,27 @@ class CubeEmulator {
         return;
       }
       this.rafId = requestAnimationFrame(this._loop);
+    } catch (err) {
+      this.running = false;
+      console.error(err);
+      this.emit("status", { level: "err", text: "Error interno en " + hex32(cpu.pc) + ": " + err.message });
+      this.emit("state", this.stateName());
+    }
+  }
+
+  /* La CPU paró a esperar una lectura del archivo de la ISO (cada una tarda 20-30 ms en el navegador) y los datos
+   * ya llegaron: sigue con lo que quede del presupuesto de este frame. */
+  _discResume() {
+    const t = this._t, cpu = this.cpu;
+    if (!this.running) return;
+    const left = t.cpuDeadline - performance.now();
+    if (left < 1) return;
+    try {
+      if (this.speedLimit) {
+        if (!(t.credit > 0)) return;
+        const i0 = cpu.totalInsns; cpu.runTimeBudget(left, t.credit); t.credit -= cpu.totalInsns - i0;
+      } else cpu.runTimeBudget(left);
+      if (cpu.discWait) this.bus.onDiDone = this._discResume;
     } catch (err) {
       this.running = false;
       console.error(err);

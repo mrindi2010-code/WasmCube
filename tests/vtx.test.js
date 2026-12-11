@@ -40,6 +40,15 @@ const N = +(process.env.N || 3000);
       const x = ref[i], y = va[i];
       if (!(x === y || (x !== x && y !== y))) { bad++; firstBad = firstBad || `caso ${n} va[${i}] ${x} != ${y}`; break; }
     }
+    // Formato compacto de la GPU (dos vértices seguidos) = el de la CPU empaquetado con packRawVertex
+    const RF = run("RAW_FLOATS"), rawDec = gx.compileDecoder(L, true);
+    const rv = new Float32Array(RF * 3), rb = new Uint8ClampedArray(rv.buffer), pv = new Float32Array(RF * 3), pb = new Uint8ClampedArray(pv.buffer);
+    rv.fill(-7); pv.fill(-7);
+    rawDec(gx, m, 0, rv, mem, RF, 2, RF, rb, new Uint32Array(rv.buffer), new Float64Array(rv.buffer));
+    for (let k = 0; k < 2; k++) { va.fill(-7); gx.decodeVertex(m, k * L.size, L); run("packRawVertex")(va, pv, pb, (k + 1) * RF); }
+    // Bit a bit (los bytes de color e índices pueden formar un NaN); solo se acepta NaN ≠ NaN en los flotantes
+    const rw = new Uint32Array(rv.buffer), pw = new Uint32Array(pv.buffer);
+    for (let i = 0; i < RF * 3; i++) if (rw[i] !== pw[i] && !(i % RF < 22 && rv[i] !== rv[i] && pv[i] !== pv[i])) { bad++; firstBad = firstBad || `caso ${n} compacto: [${i}] ${rw[i].toString(16)} != ${pw[i].toString(16)}`; break; }
   }
   if (bad) { console.error(`FALLO: ${bad}/${N} vértices distintos; primero: ${firstBad}`); process.exit(1); }
   console.log(`Decodificadores de vértices idénticos en ${N}/${N} formatos aleatorios`);
