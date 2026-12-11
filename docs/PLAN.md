@@ -1,6 +1,6 @@
 # WasmCube: estado y plan de acción
 
-Repositorio público `mrindi2010-code/WasmCube`, rama `main`. Versión 1.1.1 (archivo único: `node build/build.mjs`).
+Repositorio público `mrindi2010-code/WasmCube`, rama `main`. Versión 1.1.2 (archivo único: `node build/build.mjs`).
 Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documentación del hardware.
 
 ## Estado actual (diciembre de 2026)
@@ -17,7 +17,8 @@ Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documenta
   respeta AICR bit 6 (32 o 48 kHz) y el AudioWorklet remuestrea a esa frecuencia.
   1.1.1: abierto con doble clic (`file://`) Chrome/Brave rechazan el worklet desde `blob:` y no sonaba nada; ahora se
   carga desde `data:` y, si tampoco, se usa ScriptProcessor. Avanzado → Sonido muestra qué salida se usa.
-  Con la emulación muy por debajo del 100 % el sonido se oye a trozos (la cola se vacía): pendiente estirar el audio.
+  1.1.2: con la emulación por debajo del 100 % el audio ya no baja de tono (antes se reproducía más despacio: voces
+  lentas, jingles graves). Ahora se estira sin cambiar el tono (WSOLA, ventanas de 40 ms) desde ~25 % de velocidad.
 - Vídeos THP.
 - Velocidad (Brave sin ventana, mismo portátil con la RTX 3050 y con la Intel UHD integrada):
   - Sunshine, aeropuerto: 95-103 % en las dos gráficas.

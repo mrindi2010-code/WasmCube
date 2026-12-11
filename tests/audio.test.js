@@ -28,5 +28,18 @@ check("sin datos: silencio", run(`L.every(v => v === 0) && R.every(v => v === 0)
 // "clear" vacía la cola
 run(`c.msg("clear")`); check("clear vacía la cola", run(`c.fill === 0 && c.q.length === 0`));
 
+// Emulación al 75 %: el audio se estira pero el tono (1 kHz) no baja, y no hay cortes
+run(`globalThis.tone = speed => { const c = new Core(48000); let ph = 0, acc = 0;
+  const feed = n => { const d = new Float32Array(n * 2); for (let i = 0; i < n; i++) { const v = 0.5 * Math.sin(2 * Math.PI * 1000 * ph++ / 32000); d[2 * i] = v; d[2 * i + 1] = v; } c.msg(d); };
+  feed(4000); const L = new Float32Array(128), R = new Float32Array(128), out = [];
+  for (let k = 0; k < 2000; k++) { acc += 128 * 32000 / 48000 * speed; const n = Math.floor(acc); acc -= n; feed(n); c.render(L, R); if (k >= 1000) out.push(...L); }
+  let last = -1, sum = 0, cnt = 0, quiet = 0;
+  for (let i = 1; i < out.length; i++) if (out[i - 1] < 0 && out[i] >= 0) { if (last >= 0) { sum += i - last; cnt++; if (i - last > 100) quiet++; } last = i; }
+  return { hz: 48000 / (sum / cnt), quiet, r: c.r }; }`);
+for (const sp of [1, 0.75, 0.5]) {
+  const t = run(`tone(${sp})`);
+  check(`tono a ${sp * 100} % de velocidad`, Math.abs(t.hz - 1000) < 5 && t.quiet === 0, JSON.stringify(t));
+}
+
 if (failed) { console.error(`${failed} fallidas, ${passed} OK`); process.exit(1); }
 console.log(`Sonido OK (${passed} pruebas)`);

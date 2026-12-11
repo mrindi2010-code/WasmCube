@@ -1,59 +1,133 @@
 /* WasmCube — salida de sonido.
  * El DMA de audio (bus.js) entrega bloques de pares de 16 bits big-endian (derecho, izquierdo) a 32 kHz. Aquí se
  * pasan a flotante, se juntan por frame del navegador y se envían a un AudioWorklet que los remuestrea a la frecuencia
- * de la tarjeta de sonido. Si la emulación va más lenta que el tiempo real, el worklet reproduce un poco más despacio
- * (baja el tono) en vez de cortar a trozos; si se acumula demasiado, descarta lo más viejo para no ir con retraso. */
+ * de la tarjeta de sonido. Si la emulación va más lenta que el tiempo real, el audio se estira sin cambiar de tono
+ * (WSOLA) en vez de cortarse; si se acumula demasiado, salta hacia delante para no ir con retraso. */
 "use strict";
 
 const AUDIO_RATE = 32000;
 /* Margen de audio en cola (segundos): más margen = menos cortes si el PC va justo, pero más retraso */
 const AUDIO_LATENCY = { low: 0.05, normal: 0.08, high: 0.15 };
 
-/* Cola + remuestreo, compartidos por el AudioWorklet y por la salida de reserva (ScriptProcessor) */
+/* Cola + remuestreo + estirado de tiempo, compartidos por el AudioWorklet y por la salida de reserva (ScriptProcessor).
+ * Las muestras de la consola van a un anillo. La salida se construye con ventanas de 40 ms solapadas al 50 % (Hann,
+ * suman 1). Cada ventana lee el anillo a la frecuencia justa (el tono no cambia nunca) y la siguiente empieza "hop · r"
+ * muestras más adelante: r = 1 reconstruye la señal exacta; r < 1 la estira (emulación lenta: el audio dura más sin
+ * bajar de tono) y r > 1 la acorta para recuperar retraso. Con r ≠ 1 el inicio de cada ventana se ajusta unos pocos ms
+ * hacia donde la forma de onda encaja mejor con la anterior (WSOLA), para que no se oigan saltos de fase. */
 const AUDIO_CORE_SRC = `
 class CubeAudioCore {
   constructor(sampleRate) {
     this.sr = sampleRate;
-    this.q = []; this.qi = 0; this.fill = 0; this.avg = 0; this.started = false;
-    this.pos = 0; this.l0 = 0; this.r0 = 0; this.l1 = 0; this.r1 = 0;
+    this.N = 65536; this.mask = this.N - 1;          // anillo de frames estéreo (~1,4 s a 48 kHz)
+    this.buf = new Float32Array(this.N * 2);
     this.rate = ${AUDIO_RATE}; this.lat = 0.08;
-    this.base = this.rate / sampleRate;
-    this.target = this.rate * this.lat;              // ~80 ms en cola
+    this.Go = Math.max(256, Math.round(sampleRate * 0.04) & ~1); this.Ho = this.Go / 2;
+    this.win = new Float32Array(this.Go);
+    for (let i = 0; i < this.Go; i++) { const s = Math.sin(Math.PI * i / this.Go); this.win[i] = s * s; }
+    this.ref = new Float32Array(256);
+    this.setup();
+    this.reset();
+  }
+  setup() { this.base = this.rate / this.sr; this.target = this.rate * this.lat; this.maxFill = this.rate * Math.max(0.3, this.lat * 3); }
+  reset() {
+    this.w = 0;                                      // frames escritos (absoluto)
+    this.g0 = 0; this.g1 = 0; this.nom = 0; this.t = 0; // ventana vieja, nueva, posición nominal, muestra dentro del salto
+    this.started = false; this.avg = 0; this.r = 1; this.starve = 0;
+    this.rp0 = 0;                                    // parado: desde dónde hay datos sin sonar
+    this.fill = 0; this.q = [];
   }
   msg(d) {
-    if (d === "clear") { this.q = []; this.qi = 0; this.fill = 0; this.avg = 0; this.started = false; return; }
+    if (d === "clear") { this.buf.fill(0); this.reset(); return; }
     if (d && d.cfg) {                                // frecuencia de la consola (32/48 kHz) y latencia
       if (d.cfg.rate) this.rate = d.cfg.rate;
       if (d.cfg.latency) this.lat = d.cfg.latency;
-      this.base = this.rate / this.sr; this.target = this.rate * this.lat;
+      this.setup();
       return;
     }
-    this.q.push(d); this.fill += d.length / 2;
-    // Demasiado retraso (pestaña en segundo plano, tirón): tirar lo más viejo
-    while (this.fill > this.rate * Math.max(0.3, this.lat * 3) && this.q.length > 1) {
-      const c = this.q.shift(); this.fill -= (c.length - this.qi) / 2; this.qi = 0;
-    }
+    const b = this.buf, m = this.mask, n = d.length >> 1;
+    let w = this.w;
+    for (let i = 0; i < n; i++, w++) { const k = (w & m) * 2; b[k] = d[2 * i]; b[k + 1] = d[2 * i + 1]; }
+    this.w = w;
+    this.fill = this.w - (this.started ? this.g1 + this.t * this.base : this.rp0);
   }
-  next() {
-    while (this.q.length && this.qi >= this.q[0].length) { this.q.shift(); this.qi = 0; }
-    this.l0 = this.l1; this.r0 = this.r1;
-    if (!this.q.length) { this.l1 *= 0.995; this.r1 *= 0.995; this.started = false; return; }
-    const c = this.q[0]; this.l1 = c[this.qi]; this.r1 = c[this.qi + 1]; this.qi += 2; this.fill--;
+  /* Muestra interpolada del anillo en la posición x (frames); c = 0 izquierdo, 1 derecho */
+  at(x, c) {
+    const i = Math.floor(x), f = x - i, b = this.buf, m = this.mask;
+    const a = b[((i & m) << 1) + c], z = b[(((i + 1) & m) << 1) + c];
+    return a + (z - a) * f;
+  }
+  mono(i) { const b = this.buf, k = (i & this.mask) << 1; return b[k] + b[k + 1]; }
+  /* Mejor inicio cerca de "nom" para continuar la ventana actual (correlación normalizada) */
+  align(nom, hi) {
+    const M = 256, S = Math.min(128, Math.floor(this.Ho * this.base / 2)), cont = Math.floor(this.g1 + this.Ho * this.base);
+    const ref = this.ref;
+    for (let j = 0; j < M; j++) ref[j] = this.mono(cont + j);
+    const n0 = Math.floor(nom);
+    let best = nom, bestScore = -Infinity;
+    for (let d = -S; d <= S; d += 2) {
+      const x = n0 + d;
+      if (x < this.g1 || x > hi) continue;
+      let xy = 0, yy = 1e-9;
+      for (let j = 0; j < M; j += 2) { const y = this.mono(x + j); xy += ref[j] * y; yy += y * y; }
+      const sc = xy / Math.sqrt(yy);
+      if (sc > bestScore) { bestScore = sc; best = x + (nom - n0); }
+    }
+    return best;
+  }
+  /* Elige dónde empieza la siguiente ventana */
+  nextGrain() {
+    const span = this.Go * this.base + 2, avail = this.w - span;
+    const fill = this.w - (this.g1 + this.Ho * this.base) - span;   // margen más allá de lo que necesita la ventana
+    this.avg += (fill - this.avg) * 0.15;
+    const ratio = this.avg / this.target;
+    let r = ratio < 0.7 ? Math.max(0.25, ratio / 0.7) : ratio > 1.5 ? Math.min(1.5, 1 + (ratio - 1.5) * 0.5) : 1;
+    if (Math.abs(r - 1) < 0.02) r = 1;
+    this.r = r;
+    let start;
+    if (fill > this.maxFill) {                       // demasiado retraso (pestaña en segundo plano): saltar hacia delante
+      start = this.w - this.target - span; this.nom = start; this.avg = this.target; this.starve = 0;
+    } else {
+      this.nom += this.Ho * this.base * r;
+      if (r === 1) start = this.g1 + this.Ho * this.base;
+      else start = this.align(this.nom, avail);
+      if (r === 1) this.nom = start;
+    }
+    if (start > avail) {                             // sin datos: repetir lo último un poco y luego callar
+      start = Math.max(this.g1, avail);
+      if (++this.starve > 3) return false;
+    } else this.starve = 0;
+    this.g0 = this.g1; this.g1 = start;
+    return true;
   }
   render(L, R) {
     const n = L.length;
-    if (!this.started && this.fill < this.target * 0.5) { L.fill(0); if (R !== L) R.fill(0); return; }
-    this.started = true;
-    this.avg += (this.fill - this.avg) * 0.01;
-    const ratio = this.avg / this.target;
-    const k = ratio < 0.6 ? Math.max(0.5, ratio / 0.6) : ratio > 1.6 ? Math.min(1.04, 1 + (ratio - 1.6) * 0.05) : 1;
-    const step = this.base * k;
-    for (let i = 0; i < n; i++) {
-      this.pos += step;
-      while (this.pos >= 1) { this.pos -= 1; this.next(); }
-      L[i] = this.l0 + (this.l1 - this.l0) * this.pos;
-      R[i] = this.r0 + (this.r1 - this.r0) * this.pos;
+    if (!this.started) {
+      const span = this.Go * this.base + 2;
+      this.fill = this.w - this.rp0;
+      if (this.fill < this.target * 0.5 + span) { L.fill(0); if (R !== L) R.fill(0); return; }
+      // Arrancar: la primera ventana deja "target" de margen por delante
+      const s = Math.max(this.rp0, this.w - this.target - span);
+      this.g1 = s; this.g0 = s - this.Ho * this.base; this.nom = s; this.t = 0; this.avg = this.target;
+      this.started = true; this.starve = 0;
     }
+    const win = this.win, Ho = this.Ho, base = this.base;
+    for (let i = 0; i < n; i++) {
+      if (this.t >= Ho) {
+        this.t = 0;
+        if (!this.nextGrain()) {                     // cola vacía: silencio hasta que se vuelva a llenar
+          this.started = false; this.rp0 = Math.min(this.w, this.g1 + this.Ho * this.base); this.fill = this.w - this.rp0;
+          for (let j = i; j < n; j++) { L[j] = 0; if (R !== L) R[j] = 0; }
+          return;
+        }
+      }
+      const t = this.t, w0 = win[t + Ho], w1 = win[t];
+      const x0 = this.g0 + (t + Ho) * base, x1 = this.g1 + t * base;
+      L[i] = this.at(x0, 0) * w0 + this.at(x1, 0) * w1;
+      R[i] = this.at(x0, 1) * w0 + this.at(x1, 1) * w1;
+      this.t++;
+    }
+    this.fill = this.w - (this.g1 + this.t * base);
   }
 }`;
 const AUDIO_WORKLET_SRC = AUDIO_CORE_SRC + `

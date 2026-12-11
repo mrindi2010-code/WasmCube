@@ -1,12 +1,12 @@
 # WasmCube — Emulador de GameCube en el navegador
 
-**Versión 1.1.1.** WasmCube es un emulador de GameCube escrito desde cero en JavaScript y WebGL2. Funciona en
+**Versión 1.1.2.** WasmCube es un emulador de GameCube escrito desde cero en JavaScript y WebGL2. Funciona en
 **Chrome, Brave o Edge** sin instalar nada y sin servidor, también en Chromebook. Las imágenes de disco nunca
 salen de tu equipo.
 
 ## Uso rápido
 
-1. Descarga `build/WasmCube-1.1.1.html`: es el emulador completo en un solo archivo.
+1. Descarga `build/WasmCube-1.1.2.html`: es el emulador completo en un solo archivo.
 2. Ábrelo con doble clic.
 3. Arrastra una imagen `.iso` / `.gcm` **sin comprimir** (RVZ/GCZ/WIA/CISO no: conviértelas antes a ISO).
 4. Pulsa **▶ Jugar**. El perfil de rendimiento se elige solo; puedes cambiarlo debajo de la pantalla.
@@ -37,7 +37,7 @@ Genera `build/WasmCube-<versión>.html` con el CSS y todos los scripts en línea
 |---|---|
 | CPU Gekko | Enteros, FPU, paired singles, excepciones (incluida "FPU no disponible"), decrementador, DMA de la caché bloqueada. Recompilador JIT a JavaScript con superbloques, más intérprete de referencia. |
 | Vídeo | GX en la GPU con WebGL2: texturas (todos los formatos), TEV, iluminación, texgen, alpha test, Z, mezcla, niebla, texturas indirectas y copias EFB→textura/XFB. Faltan líneas y puntos. |
-| Audio | DMA de audio temporizado y AudioWorklet. HLE de los dos microcódigos del DSP más usados: AX (p. ej. Resident Evil 4) y JAudio (p. ej. Super Mario Sunshine), con ADPCM/AFC y PCM. DMA a 32 o 48 kHz según el juego; volumen, silencio y margen ajustables. Falta la reverberación. |
+| Audio | DMA de audio temporizado y AudioWorklet. HLE de los dos microcódigos del DSP más usados: AX (p. ej. Resident Evil 4) y JAudio (p. ej. Super Mario Sunshine), con ADPCM/AFC y PCM. DMA a 32 o 48 kHz según el juego; si la emulación va lenta el audio se estira sin cambiar de tono; volumen, silencio y margen ajustables. Falta la reverberación. |
 | Memory Card (EXI) | Una tarjeta por juego en la ranura A. Se crea ya formateada y acepta tarjetas .raw de otros emuladores (59 a 2043 bloques). Se guarda en IndexedDB y, si eliges carpeta, en `<carpeta>/<ID de juego>/card_A.raw`. |
 | Estados guardados | RAM, ARAM, CPU, GX y periféricos; se pueden exportar e importar (.cwss). |
 | DVD, ARAM, PI/VI/PE/SI | Emulados con interrupciones; mando en el puerto 1. |
