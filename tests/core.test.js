@@ -103,16 +103,17 @@ function check(name, cond, extra = "") {
        for (let k = 0; k < 20000 && cpu.pc !== 0x8000500C; k++) cpu.stepBlock();`);
   check("bucle memset completo", R(0x80100000 + 4999 * 4) === 0xAABBCCDD && R(0x80100000 + 5000 * 4) === 0);
 
-  // FPU no disponible: con MSR[FP] apagado, un bloque con lfs salta al vector 0x800 sin ejecutar nada del bloque
+  // FPU no disponible: con MSR[FP] apagado la excepción salta en la primera instrucción de coma flotante (SRR0 = lfs);
+  // lo anterior del bloque ya se ha ejecutado, como en el hardware (puede ser el cambio de contexto del hilo)
   run(`cpu.reset(0x80007000)`);
   W(0x80000800, 0x4C000064); // rfi (manejador instalado)
   W(0x80007000, 0x38600005); // li r3,5
   W(0x80007004, 0xC0230000); // lfs f1,0(r3)
   W(0x80007008, 0x4E800020);
   run(`cpu.msr = 0x8000 | 0x0030; cpu.gpr[3] = 0; cpu.stepBlock();`);
-  check("FPU no disponible → 0x800", run(`cpu.pc`) === 0x80000800 && run(`cpu.srr0`) === 0x80007000 &&
-    run(`cpu.gpr[3]`) === 0 && (run(`cpu.srr1`) & 0x2000) === 0 && (run(`cpu.msr`) & 0xA000) === 0);
-  run(`cpu.msr = 0x2030; cpu.pc = 0x80007000; cpu.stepBlock();`);
+  check("FPU no disponible → 0x800 en el lfs", run(`cpu.pc`) === 0x80000800 && run(`cpu.srr0`) === 0x80007004 &&
+    run(`cpu.gpr[3]`) === 5 && (run(`cpu.srr1`) & 0x2000) === 0 && (run(`cpu.msr`) & 0xA000) === 0);
+  run(`cpu.msr = 0x2030; cpu.gpr[3] = 0; cpu.pc = 0x80007000; cpu.stepBlock();`);
   check("con MSR[FP] el bloque se ejecuta", run(`cpu.gpr[3]`) === 5 && run(`cpu.pc`) !== 0x80000800);
 
   // JAudio (HLE): preparación, búferes de salida y un frame con una voz AFC en ARAM → muestras en el búfer izquierdo

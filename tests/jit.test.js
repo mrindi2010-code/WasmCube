@@ -105,7 +105,8 @@ const MID = [
       bus.mem8.fill(0, ${DATA - 0x80000000 - 0x2000}, ${DATA - 0x80000000 + 0x2000}); bus.mem8.set(${JSON.stringify(mem)}, ${DATA - 0x80000000 - 512});
       __st.x = [0x80001234, 0x9032, 0, 0x9032, 11, 22, 33, 44, ...cpu.gqr];
       __st.m = bus.mem8.slice(${DATA - 0x80000000 - 0x2000}, ${DATA - 0x80000000 + 0x2000});`);
-    run(`globalThis.__insns = []; for (let i = 0; i < ${words.length}; i++) { const d = cpu.decode(${CODE} + i * 4, bus.read32(${CODE} + i * 4)); __insns.push(d); if (d.isTerm && !isSoftExit(d)) break; }`);
+    // Mismo decodificado que el emulador (superbloque)
+    run(`globalThis.__insns = cpu.decodeBlock(${CODE});`);
     // Se compila primero: el JIT marca (d._jin) los saltos que resuelve dentro del bloque
     const ok = run(`(() => { globalThis.__fn = jitCompileBlock(cpu, __insns); return !!__fn; })()`);
     // Intérprete: sigue los saltos internos que el JIT resuelve dentro del bloque; los de vuelta atrás, mientras

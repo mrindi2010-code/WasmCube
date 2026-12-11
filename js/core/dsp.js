@@ -159,7 +159,9 @@ class DspUcodeHle {
       let cur = r32(p, 0x7A), frac = r16(p, 0xAA), ps = r16(p, 0xA0), yn1 = s16(p, 0xA2), yn2 = s16(p, 0xA4);
       let sa = s16(p, 0xB0), sb = s16(p, 0xB2), playing = true;
       let ve = r16(p, 0x64); const dve = s16(p, 0x66);
-      const vl = r16(p, 0x12) / 32768, vr = r16(p, 0x16) / 32768;
+      // Volúmenes izq./der. con su incremento por muestra (vDeltaL 0x14, vDeltaR 0x18): el DSP los suma en cada
+      // muestra y devuelve el volumen final a la PB. Sin la rampa, los fundidos iban a saltos (chasquidos).
+      let vl = r16(p, 0x12), vr = r16(p, 0x16); const dl = s16(p, 0x14), dr = s16(p, 0x18);
       const coef = this.axCoef || (this.axCoef = new Int16Array(16));
       for (let i = 0; i < 16; i++) coef[i] = s16(p, 0x7E + i * 2);
       // Siguiente muestra de la voz (0 si ya terminó)
@@ -185,12 +187,16 @@ class DspUcodeHle {
         return v;
       };
       for (let i = 0; i < N; i++) {
-        const smp = (sa + (sb - sa) * (frac / 65536)) * (ve / 32768);
+        const smp = (sa + (sb - sa) * (frac / 65536)) * (ve / 32768) / 32768;
         mix[2 * i] += smp * vl; mix[2 * i + 1] += smp * vr;
         frac += ratio;
         while (frac >= 0x10000) { frac -= 0x10000; sa = sb; sb = next(); }
         if (dve) { ve += dve; ve = ve < 0 ? 0 : ve > 0x7FFF ? 0x7FFF : ve; }
+        if (dl) { vl += dl; vl = vl < 0 ? 0 : vl > 0x7FFF ? 0x7FFF : vl; }
+        if (dr) { vr += dr; vr = vr < 0 ? 0 : vr > 0x7FFF ? 0x7FFF : vr; }
       }
+      if (dl) w16(p, 0x12, vl);
+      if (dr) w16(p, 0x16, vr);
       if (!playing) sa = sb = 0;
       w32(p, 0x7A, cur); w16(p, 0xAA, frac & 0xFFFF); w16(p, 0xA0, ps & 0xFFFF); w16(p, 0xA2, yn1 & 0xFFFF); w16(p, 0xA4, yn2 & 0xFFFF);
       w16(p, 0xB0, sa & 0xFFFF); w16(p, 0xB2, sb & 0xFFFF); w16(p, 0x64, ve);
@@ -266,17 +272,27 @@ class DspUcodeHle {
       const afc = fmt === 9 ? 9 : fmt === 5 ? 5 : 0;
       if (!afc && fmt !== 8 && fmt !== 0x10) continue;            // formatos sin soportar (sintetizados, etc.)
       // Volúmenes: directos por búfer, o volumen + ángulo
+      // El canal lo da la ranura, no el identificador: la 0 es la izquierda (0x0D00 o, en muchas voces de Sunshine,
+      // 0x24BC), la 1 la derecha (0x0D60) y la 2/3 los envíos de reverberación izq./der. (0x0DC0/0x0E20). Antes solo
+      // se reconocía 0x0D00 y las voces con 0x24BC sonaban solo por la derecha: el canal derecho iba al doble y saturaba.
       let gl = 0, gr = 0;
       for (let k = 0; k < 4; k++) {
-        const id = r16(0x10 + 8 * k), vol = r16(0x12 + 8 * k) / 32768;
+        const vol = r16(0x12 + 8 * k) / 32768;
         if (!vol) continue;
-        if (id === 0x0D00) gl += vol; else if (id === 0x0D60) gr += vol;
-        else if (id === 0x0DC0) gl += vol * 0.35; else if (id === 0x0E20) gr += vol * 0.35;
+        const g = k < 2 ? vol : vol * 0.35;
+        if (k & 1) gr += g; else gl += g;
       }
+      // Mezclador automático (0x58 = 1, lo activa el juego junto con 0x50/0x52): volumen en el byte alto de 0x50 y
+      // panorama en el byte alto de 0x52, de 0 (izquierda) a 127 (derecha) con el centro en 64; potencia constante.
       if (!gl && !gr && r16(0x50)) {
-        const vol = r16(0x50) / 32768, ang = ((r16(0x52) << 16) >> 24) / 128 * Math.PI, pan = Math.sin(ang);
-        gl = vol * Math.sqrt((1 - pan) / 2); gr = vol * Math.sqrt((1 + pan) / 2);
+        const vol = r16(0x50) / 32768, pan = Math.min(127, r16(0x52) >> 8) / 127, a = pan * Math.PI / 2;
+        gl = vol * Math.cos(a); gr = vol * Math.sin(a);
       }
+      // El DSP pasa del volumen del frame anterior al nuevo a lo largo del frame: sin esa rampa, cada cambio de
+      // volumen (envolventes, fundidos, panorama de un objeto que se mueve) era un escalón audible
+      const gl0 = s.gl === undefined ? gl : s.gl, gr0 = s.gr === undefined ? gr : s.gr;
+      s.gl = gl; s.gr = gr;
+      const dgl = (gl - gl0) / n, dgr = (gr - gr0) / n;
       const step = r16(0x04) / 4096, loop = r16(0x102) !== 0, loopStart = r32(0x114);
       const loopBlk = loopStart >> 4;
       const sample = i => {                                        // muestra i de la fuente (con historial ADPCM)
@@ -300,7 +316,7 @@ class DspUcodeHle {
       for (let i = 0; i < n; i++) {
         if (live) {
           const x = a + (b - a) * frac;
-          mix[2 * i] += x * gl; mix[2 * i + 1] += x * gr;
+          mix[2 * i] += x * (gl0 + dgl * i); mix[2 * i + 1] += x * (gr0 + dgr * i);
         }
         frac += step;
         while (frac >= 1 && live) {

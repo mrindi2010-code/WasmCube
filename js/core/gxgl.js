@@ -635,6 +635,14 @@ void main(){
       if (prog) U = this.uberUniforms(key, stages, coordProj, swaps, pe);
     }
     if (!prog) prog = this.program(stages, coordProj, swaps, pe, key, raw && this.rawOk);
+    // Texturas indirectas con su shader aún compilándose en segundo plano (o que no enlazó): se dibuja ya con el
+    // shader universal, sin el desplazamiento indirecto, en vez de saltar el dibujo. Antes esos objetos desaparecían
+    // varios frames cada vez que salía una configuración nueva (en RE4, los asientos de cuero del coche y la chaqueta
+    // de Leon, que usan relieve por textura indirecta, "aparecían y desaparecían").
+    if (!prog && pe.ind && this.useUber) {
+      prog = this.program(null, null, null, null, "#uber", raw && this.rawOk, false, this.uberSrc || (this.uberSrc = GxHardware.uberSource()));
+      if (prog) U = this.uberUniforms(key, stages, coordProj, swaps, pe);
+    }
     if (!prog) { this.cur = null; return false; }
     const blend = pe.blend, hasDstAlpha = pe.pixFmt === 1;
     const zEn = pe.zmode & 1, zUpd = zEn && ((pe.zmode >>> 4) & 1);

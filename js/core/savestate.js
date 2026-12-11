@@ -7,7 +7,7 @@ const SAVESTATE_VERSION = 1;
 
 const SS_CPU_FIELDS = ["gpr", "fpr", "ps1", "gqr", "sprg", "sr", "sprMisc", "cr", "xer", "lr", "ctr", "msr", "pc", "npc", "fpscr",
   "hid0", "hid2", "l2cr", "srr0", "srr1", "wpar", "dec", "decPending", "tb", "tbAcc", "totalInsns", "eeRaised", "idleInsns", "irqCount"];
-const SS_BUS_FIELDS = ["mem8", "aram8", "lc8", "regs", "dspQueue", "dspRom", "dspUcode", "fieldCount", "nextFieldAt", "aiDmaAt", "aiDmaLen", "aiDmaFrom", "insnsPerField",
+const SS_BUS_FIELDS = ["mem8", "aram8", "lc8", "regs", "dspQueue", "dspRom", "dspUcode", "fieldCount", "nextFieldAt", "aiDmaAt", "aiDmaLen", "aiDmaFrom", "arDmaAt", "insnsPerField",
   "bootActivity", "devCounts", "dvdReads", "gxWgp", "gxWgpPos", "memCard", "ipl"];
 const SS_GFX_FIELDS = ["bp", "cp", "xf", "tevReg", "konst", "tmem", "bpMask", "clearColor", "clearZ", "efbCopies", "frameNo"];
 const SS_SKIP = new Set(["bus", "data", "onDirty"]);      // referencias que no se guardan (la tarjeta tiene su propio guardado)
@@ -83,12 +83,16 @@ async function loadSavestate(emu, gz) {
   head.cardBytes = head.card !== undefined && blobs[head.card] ? blobs[head.card].slice() : null;
   // Todo lo derivado se reconstruye: código JIT, cachés de vértices/texturas/estado, lecturas de DVD en curso
   cpu.blockTags.fill(0); cpu.blockObjs.fill(undefined); cpu.blockFn.fill(null);
-  bus.codePage.fill(0); for (let i = 0; i < bus.pageGen.length; i++) bus.pageGen[i]++;
+  bus.codePage.fill(0); bus.codeLine.fill(0); for (let i = 0; i < bus.pageGen.length; i++) bus.pageGen[i]++;
   bus.discGeneration++; bus.diBusy = 0; bus.updateWgpTarget();
   // DMA de audio: si el estado no lo traía (estados antiguos) o no cuadra con el reloj, se arranca de nuevo
   const aiNow = cpu.totalInsns;
   if (!(bus.regs.dsp[0x36 >> 1] & 0x8000)) bus.aiDmaAt = AI_DMA_IDLE;
   else if (!(bus.aiDmaAt >= aiNow - CPU_CLOCK_HZ && bus.aiDmaAt <= aiNow + CPU_CLOCK_HZ)) { bus.aiDmaAt = AI_DMA_IDLE; bus.aiDmaControl(); }
+  // DMA de ARAM a medias: si el estado no lo traía o no cuadra con el reloj, se da por terminado ahora
+  if (head.bus.arDmaAt === undefined) bus.arDmaAt = AI_DMA_IDLE;
+  if (!(bus.arDmaAt === AI_DMA_IDLE || (bus.arDmaAt >= aiNow - CPU_CLOCK_HZ && bus.arDmaAt <= aiNow + CPU_CLOCK_HZ))) bus.aramDmaDone();
+  else if (bus.arDmaAt === AI_DMA_IDLE) bus.regs.dsp[DSP_CSR] &= ~0x0200;
   // La frecuencia de campo sale de la temporización del VI guardada (p. ej. un juego PAL que eligió 60 Hz)
   bus.tvMode = Math.round(CPU_CLOCK_HZ / bus.insnsPerField) === 50 ? 1 : 0;
   bus.updateNextEvent();

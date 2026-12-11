@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <!--
-  WasmCube 1.2.1 — emulador de GameCube en un solo archivo.
+  WasmCube 1.2.2 — emulador de GameCube en un solo archivo.
   Código abierto bajo licencia MIT: https://github.com/mrindi2010-code/WasmCube
   Generado con build/build.mjs; no editar a mano.
 -->
@@ -546,7 +546,7 @@ tbody tr:hover { background: rgba(139, 92, 246, .08); }
  * tiene que funcionar con doble clic sin servidor. */
 "use strict";
 
-const WASMCUBE_VERSION = "1.2.1";
+const WASMCUBE_VERSION = "1.2.2";
 const GC_MAGIC_WORD = 0xC2339F3D, WII_MAGIC_WORD = 0x5D1C9EA3;
 const BOOT_HEADER_SIZE = 0x0440, BI2_OFFSET = 0x0440, BI2_FULL_SIZE = 0x2000;
 const APPLOADER_OFFSET = 0x2440, DOL_HEADER_SIZE = 0x0100;
@@ -558,6 +558,7 @@ const PAGE_SHIFT = 12, PAGE_COUNT = MEM1_SIZE >>> PAGE_SHIFT;
  * Asumimos ~1 instrucción por ciclo. */
 const CPU_CLOCK_HZ = 486000000, TB_DIVIDER = 12;
 const AI_DMA_IDLE = Number.MAX_SAFE_INTEGER;   // bus.aiDmaAt cuando el DMA de audio está parado
+const ARAM_DMA_CYCLES_PER_BYTE = 6;              // DMA de ARAM: ~81 MB/s frente a la CPU a 486 MHz
 
 const HOST_RAM_GB = (typeof navigator !== "undefined" && navigator.deviceMemory) || 4;
 const HOST_CORES = (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 2;
@@ -1049,7 +1050,9 @@ class DspUcodeHle {
       let cur = r32(p, 0x7A), frac = r16(p, 0xAA), ps = r16(p, 0xA0), yn1 = s16(p, 0xA2), yn2 = s16(p, 0xA4);
       let sa = s16(p, 0xB0), sb = s16(p, 0xB2), playing = true;
       let ve = r16(p, 0x64); const dve = s16(p, 0x66);
-      const vl = r16(p, 0x12) / 32768, vr = r16(p, 0x16) / 32768;
+      // Volúmenes izq./der. con su incremento por muestra (vDeltaL 0x14, vDeltaR 0x18): el DSP los suma en cada
+      // muestra y devuelve el volumen final a la PB. Sin la rampa, los fundidos iban a saltos (chasquidos).
+      let vl = r16(p, 0x12), vr = r16(p, 0x16); const dl = s16(p, 0x14), dr = s16(p, 0x18);
       const coef = this.axCoef || (this.axCoef = new Int16Array(16));
       for (let i = 0; i < 16; i++) coef[i] = s16(p, 0x7E + i * 2);
       // Siguiente muestra de la voz (0 si ya terminó)
@@ -1075,12 +1078,16 @@ class DspUcodeHle {
         return v;
       };
       for (let i = 0; i < N; i++) {
-        const smp = (sa + (sb - sa) * (frac / 65536)) * (ve / 32768);
+        const smp = (sa + (sb - sa) * (frac / 65536)) * (ve / 32768) / 32768;
         mix[2 * i] += smp * vl; mix[2 * i + 1] += smp * vr;
         frac += ratio;
         while (frac >= 0x10000) { frac -= 0x10000; sa = sb; sb = next(); }
         if (dve) { ve += dve; ve = ve < 0 ? 0 : ve > 0x7FFF ? 0x7FFF : ve; }
+        if (dl) { vl += dl; vl = vl < 0 ? 0 : vl > 0x7FFF ? 0x7FFF : vl; }
+        if (dr) { vr += dr; vr = vr < 0 ? 0 : vr > 0x7FFF ? 0x7FFF : vr; }
       }
+      if (dl) w16(p, 0x12, vl);
+      if (dr) w16(p, 0x16, vr);
       if (!playing) sa = sb = 0;
       w32(p, 0x7A, cur); w16(p, 0xAA, frac & 0xFFFF); w16(p, 0xA0, ps & 0xFFFF); w16(p, 0xA2, yn1 & 0xFFFF); w16(p, 0xA4, yn2 & 0xFFFF);
       w16(p, 0xB0, sa & 0xFFFF); w16(p, 0xB2, sb & 0xFFFF); w16(p, 0x64, ve);
@@ -1156,17 +1163,27 @@ class DspUcodeHle {
       const afc = fmt === 9 ? 9 : fmt === 5 ? 5 : 0;
       if (!afc && fmt !== 8 && fmt !== 0x10) continue;            // formatos sin soportar (sintetizados, etc.)
       // Volúmenes: directos por búfer, o volumen + ángulo
+      // El canal lo da la ranura, no el identificador: la 0 es la izquierda (0x0D00 o, en muchas voces de Sunshine,
+      // 0x24BC), la 1 la derecha (0x0D60) y la 2/3 los envíos de reverberación izq./der. (0x0DC0/0x0E20). Antes solo
+      // se reconocía 0x0D00 y las voces con 0x24BC sonaban solo por la derecha: el canal derecho iba al doble y saturaba.
       let gl = 0, gr = 0;
       for (let k = 0; k < 4; k++) {
-        const id = r16(0x10 + 8 * k), vol = r16(0x12 + 8 * k) / 32768;
+        const vol = r16(0x12 + 8 * k) / 32768;
         if (!vol) continue;
-        if (id === 0x0D00) gl += vol; else if (id === 0x0D60) gr += vol;
-        else if (id === 0x0DC0) gl += vol * 0.35; else if (id === 0x0E20) gr += vol * 0.35;
+        const g = k < 2 ? vol : vol * 0.35;
+        if (k & 1) gr += g; else gl += g;
       }
+      // Mezclador automático (0x58 = 1, lo activa el juego junto con 0x50/0x52): volumen en el byte alto de 0x50 y
+      // panorama en el byte alto de 0x52, de 0 (izquierda) a 127 (derecha) con el centro en 64; potencia constante.
       if (!gl && !gr && r16(0x50)) {
-        const vol = r16(0x50) / 32768, ang = ((r16(0x52) << 16) >> 24) / 128 * Math.PI, pan = Math.sin(ang);
-        gl = vol * Math.sqrt((1 - pan) / 2); gr = vol * Math.sqrt((1 + pan) / 2);
+        const vol = r16(0x50) / 32768, pan = Math.min(127, r16(0x52) >> 8) / 127, a = pan * Math.PI / 2;
+        gl = vol * Math.cos(a); gr = vol * Math.sin(a);
       }
+      // El DSP pasa del volumen del frame anterior al nuevo a lo largo del frame: sin esa rampa, cada cambio de
+      // volumen (envolventes, fundidos, panorama de un objeto que se mueve) era un escalón audible
+      const gl0 = s.gl === undefined ? gl : s.gl, gr0 = s.gr === undefined ? gr : s.gr;
+      s.gl = gl; s.gr = gr;
+      const dgl = (gl - gl0) / n, dgr = (gr - gr0) / n;
       const step = r16(0x04) / 4096, loop = r16(0x102) !== 0, loopStart = r32(0x114);
       const loopBlk = loopStart >> 4;
       const sample = i => {                                        // muestra i de la fuente (con historial ADPCM)
@@ -1190,7 +1207,7 @@ class DspUcodeHle {
       for (let i = 0; i < n; i++) {
         if (live) {
           const x = a + (b - a) * frac;
-          mix[2 * i] += x * gl; mix[2 * i + 1] += x * gr;
+          mix[2 * i] += x * (gl0 + dgl * i); mix[2 * i + 1] += x * (gr0 + dgr * i);
         }
         frac += step;
         while (frac >= 1 && live) {
@@ -1646,12 +1663,17 @@ class GcBusBridge {
     this.mem8 = null; this.mem32 = null; this.aram8 = null; this.lc8 = null; this.lc32 = null;
     this.reader = null; this.cpu = null; this.gx = null;
     this.gxWgp = new Uint8Array(1024 * 1024); this.gxWgpPos = 0; this.wgpRam = false;
-    // Invalidación de código JIT/caché de bloques por página de 4 KB
+    // Invalidación de código JIT/caché de bloques: la generación va por página de 4 KB, pero lo que dispara la
+    // invalidación es escribir en una línea de 32 bytes que contiene código ya decodificado (codeLine). Con solo la
+    // página, la página 0 (vectores de excepción en 0x500/0x900/0xC00 junto a las globales del SO en 0xC0-0xFF, que
+    // se escriben en cada cambio de hilo) se invalidaba cientos de veces por segundo y el JIT recompilaba los
+    // manejadores sin parar: Sunshine caía al 2-10 % en las escenas con voces.
     this.codePage = new Uint8Array(PAGE_COUNT); this.pageGen = new Uint32Array(PAGE_COUNT);
+    this.codeLine = new Uint8Array(MEM1_SIZE >>> 5);
     this.padState = { buttons: 0, stickX: 128, stickY: 128, cX: 128, cY: 128, l: 0, r: 0 };
     this.discGeneration = 0;
     this.insnsPerField = CPU_CLOCK_HZ / 60; this.nextFieldAt = this.insnsPerField;
-    this.aiDmaAt = AI_DMA_IDLE; this.nextEventAt = this.nextFieldAt;
+    this.aiDmaAt = AI_DMA_IDLE; this.arDmaAt = AI_DMA_IDLE; this.nextEventAt = this.nextFieldAt;
     this.audioOut = null;      // salida de sonido (js/core/audio.js), la pone el emulador
     // Ritmo real del DMA de audio (un AIDINT por bloque, 5 ms con AX) y sonido. false = un AIDINT por campo de vídeo
     // (?audio=0). El emulador lo activa por defecto.
@@ -1666,7 +1688,7 @@ class GcBusBridge {
     this.devCounts = { vi: 0, pe: 0, gx: 0, dsp: 0, ai: 0, exi: 0, si: 0, di: 0 };
     this.mmioTrace = []; this.traceLimit = this.traceLimit || 6; this.dvdReads = 0; this.fieldCount = 0; this.wgpRam = false;
     this.dspQueue = []; this.dspRom = { active: true, cmd: 0, regs: {} }; this.dspUcode = null;
-    this.nextFieldAt = this.insnsPerField; this.aiDmaAt = AI_DMA_IDLE; this.updateNextEvent();
+    this.nextFieldAt = this.insnsPerField; this.aiDmaAt = AI_DMA_IDLE; this.arDmaAt = AI_DMA_IDLE; this.updateNextEvent();
     this.discGeneration++; // descarta DMAs de DVD pendientes de una sesión anterior
     this.regs = {
       pi_intsr: PI_INT.RSWST, // RSWST=1 → botón reset NO pulsado
@@ -1713,20 +1735,26 @@ class GcBusBridge {
       this.lc32 = new Uint32Array(this.memory.buffer, MEM1_SIZE + ARAM_SIZE, 4096);
     }
     this.mem32.fill(0); this.aram8.fill(0); this.lc32.fill(0); this.gxWgpPos = 0;
-    this.codePage.fill(0); for (let i = 0; i < PAGE_COUNT; i++) this.pageGen[i]++; if (this.blockFn) this.blockFn.fill(null);
+    this.codePage.fill(0); this.codeLine.fill(0); for (let i = 0; i < PAGE_COUNT; i++) this.pageGen[i]++; if (this.blockFn) this.blockFn.fill(null);
     this.resetRegs();
   }
 
   /* ---- invalidación de código ---- */
   invalidatePage(pg) {
-    this.pageGen[pg]++; this.codePage[pg] = 0;
+    this.pageGen[pg]++; this.codePage[pg] = 0; this.codeLine.fill(0, pg << (PAGE_SHIFT - 5), (pg + 1) << (PAGE_SHIFT - 5));
     const f = this.blockFn;                                  // ranuras del encadenado JIT de esta página y la anterior
     if (f) { const M = f.length - 1, s = ((pg - 1) << 10) & M; for (let k = 0; k < 2048; k++) f[(s + k) & M] = null; }
   }
+  /* Escritura de la CPU en `p` (física, en MEM1) de una página con código: invalida solo si toca una línea con código. */
+  codeWrite(p) { if (this.codeLine[p >>> 5]) this.invalidatePage(p >>> PAGE_SHIFT); }
   notifyRange(phys, len) {
     if (len <= 0) return;
-    const a = phys >>> PAGE_SHIFT, b = Math.min(PAGE_COUNT - 1, (phys + len - 1) >>> PAGE_SHIFT);
-    for (let pg = a; pg <= b; pg++) if (this.codePage[pg]) this.invalidatePage(pg);
+    const a = phys >>> PAGE_SHIFT, b = Math.min(PAGE_COUNT - 1, (phys + len - 1) >>> PAGE_SHIFT), L = this.codeLine;
+    for (let pg = a; pg <= b; pg++) {
+      if (!this.codePage[pg]) continue;
+      const l0 = Math.max(phys, pg << PAGE_SHIFT) >>> 5, l1 = (Math.min(phys + len, (pg + 1) << PAGE_SHIFT) - 1) >>> 5;
+      for (let l = l0; l <= l1; l++) if (L[l]) { this.invalidatePage(pg); break; }
+    }
   }
 
   /* ---- accesos CPU ---- */
@@ -1757,7 +1785,7 @@ class GcBusBridge {
     const u = a >>> 0, v = val & 0xFF, p = (u & 0x1FFFFFFF) >>> 0;
     if ((u >>> 29) !== 7 && p < MEM1_SIZE) {
       this.mem8[p] = v;
-      if (this.codePage[p >>> PAGE_SHIFT]) this.invalidatePage(p >>> PAGE_SHIFT);
+      if (this.codePage[p >>> PAGE_SHIFT]) this.codeWrite(p);
       return;
     }
     if ((u & 0xFFFFC000) >>> 0 === 0xE0000000) { this.lc8[u & 0x3FFF] = v; return; }
@@ -1767,7 +1795,7 @@ class GcBusBridge {
     const u = a >>> 0, v = val & 0xFFFF, p = (u & 0x1FFFFFFF) >>> 0;
     if ((u >>> 29) !== 7 && p + 1 < MEM1_SIZE) {
       this.mem8[p] = v >>> 8; this.mem8[p + 1] = v & 0xFF;
-      if (this.codePage[p >>> PAGE_SHIFT]) this.invalidatePage(p >>> PAGE_SHIFT);
+      if (this.codePage[p >>> PAGE_SHIFT]) this.codeWrite(p);
       return;
     }
     if ((u & 0xFFFFC000) >>> 0 === 0xE0000000) { const lp = u & 0x3FFE; this.lc8[lp] = v >>> 8; this.lc8[lp + 1] = v & 0xFF; return; }
@@ -1783,7 +1811,7 @@ class GcBusBridge {
       if ((p & 3) === 0) this.mem32[p >>> 2] = bswap32(v);
       else { const m = this.mem8; m[p] = v >>> 24; m[p + 1] = (v >>> 16) & 0xFF; m[p + 2] = (v >>> 8) & 0xFF; m[p + 3] = v & 0xFF; }
       if (p === 0x0500) this.bootActivity.vectorsSet = true;
-      if (this.codePage[p >>> PAGE_SHIFT]) this.invalidatePage(p >>> PAGE_SHIFT);
+      if (this.codePage[p >>> PAGE_SHIFT]) this.codeWrite(p);
       return;
     }
     if ((u & 0xFFFFC000) >>> 0 === 0xE0000000) { this.lc32[(u & 0x3FFC) >>> 2] = bswap32(v); return; }
@@ -1811,16 +1839,18 @@ class GcBusBridge {
     const r = this.regs, m = this.mem8, base = r.pi_fifo_base & 0x03FFFFE0, end = r.pi_fifo_end & 0x03FFFFE0;
     let wp = r.pi_fifo_wp & 0x03FFFFFF, wrap = r.pi_fifo_wp & 0x04000000;
     for (let k = n - 1; k >= 0; k--) {
-      if (wp < MEM1_SIZE) { m[wp] = (v >>> (k * 8)) & 0xFF; if (this.codePage[wp >>> PAGE_SHIFT]) this.invalidatePage(wp >>> PAGE_SHIFT); }
+      if (wp < MEM1_SIZE) { m[wp] = (v >>> (k * 8)) & 0xFF; if (this.codePage[wp >>> PAGE_SHIFT]) this.codeWrite(wp); }
       if (++wp >= end && end > base) { wp = base; wrap = 0x04000000; }
     }
     r.pi_fifo_wp = (wp | wrap) >>> 0;
   }
 
   /* ---- eventos temporizados (llamado por la CPU cada ~256 instrucciones) ---- */
-  /* Eventos temporizados: campo de vídeo y fin de cada bloque del DMA de audio. La CPU no pasa de nextEventAt. */
+  /* Eventos temporizados: campo de vídeo, fin de cada bloque del DMA de audio y fin del DMA de ARAM.
+   * La CPU no pasa de nextEventAt. */
   checkEvents(insns) {
     if (insns < this.nextEventAt) return;
+    if (insns >= this.arDmaAt) this.aramDmaDone();
     if (insns >= this.aiDmaAt) this.aiDmaDone(insns);
     if (insns >= this.nextFieldAt) {
       this.nextFieldAt += this.insnsPerField;
@@ -1832,7 +1862,7 @@ class GcBusBridge {
     }
     this.updateNextEvent();
   }
-  updateNextEvent() { this.nextEventAt = Math.min(this.nextFieldAt, this.aiDmaAt); }
+  updateNextEvent() { this.nextEventAt = Math.min(this.nextFieldAt, this.aiDmaAt, this.arDmaAt); }
 
   /* ---- DMA de audio (AI): reproduce bloques de 32 bytes de RAM (pares de 16 bits a 32 kHz) ----
    * Al arrancar (bit 15 de 0x0C005036) se toman dirección y longitud; cuando termina el bloque salta AIDINT y el DMA
@@ -1902,7 +1932,14 @@ class GcBusBridge {
     this.updateDiInterrupt();
   }
 
+  /* DMA de ARAM. La copia se hace al arrancar, pero el fin (bit 0x200 de DSP_CSR a 0, contador a 0 y ARINT)
+   * llega después del tiempo que tarda en el hardware: la ARAM es DRAM de 8 bits a 81 MHz, unos 81 MB/s, o sea
+   * ~6 ciclos de CPU por byte (16 KB ≈ 200 µs). Si terminara al instante, la interrupción entraría en cuanto el
+   * juego reactiva las interrupciones dentro de ARQPostRequest, antes de que el que pidió la copia marque
+   * "copia en curso": el streaming de RE4 se quedaba esperando un aviso que ya había pasado y las escenas
+   * se quedaban mudas. */
   executeAramDma() {
+    if (this.arDmaAt !== AI_DMA_IDLE) this.aramDmaDone();      // no se solapan: la anterior termina antes
     const len = (this.regs.arDmaCnt & 0x03FFFFE0) >>> 0;
     const aramToMem1 = (this.regs.arDmaCnt & 0x80000000) !== 0;
     const mm = (this.regs.arDmaMm & 0x01FFFFE0) >>> 0, ar = (this.regs.arDmaAr & 0x03FFFFE0) >>> 0;
@@ -1916,9 +1953,17 @@ class GcBusBridge {
       }
       this.bootActivity.aramReady = true;
     }
+    if (!this.cpu) { this.aramDmaDone(); return; }
+    this.regs.dsp[DSP_CSR] |= 0x0200;                          // DMA de ARAM en curso (ARGetDMAStatus)
+    this.arDmaAt = this.cpu.totalInsns + Math.max(64, len * ARAM_DMA_CYCLES_PER_BYTE);
+    this.updateNextEvent();
+  }
+  aramDmaDone() {
+    this.arDmaAt = AI_DMA_IDLE;
     this.regs.arDmaCnt &= 0x80000000; // contador a 0 = DMA terminado
     this.regs.dsp[DSP_CSR] = (this.regs.dsp[DSP_CSR] & ~0x0200) | DSPCSR.ARINT;
     this.updateDspInterrupt();
+    this.updateNextEvent();
   }
 
   /* ---- DSP (HLE) ----
@@ -2036,7 +2081,7 @@ class GcBusBridge {
       if (pa === 0x0C005002) return this.regs.dspMboxInL;
       if (pa === 0x0C005004) return this.regs.dspMboxOutH;
       if (pa === 0x0C005006) { const lo = this.regs.dspMboxOutL; this.regs.dspMboxOutH &= ~0x8000; this.dspPump(); return lo; }
-      if (pa === 0x0C00500A) return (this.regs.dsp[r] || 0) & ~0x0201;
+      if (pa === 0x0C00500A) return (this.regs.dsp[r] || 0) & ~0x0001;
       if (pa === 0x0C005016) return (this.regs.dsp[r] || 0) | 0x0001;
       if (pa === 0x0C00503A) return this.aiDmaBlocksLeft();                       // bloques de audio por enviar
       if (pa === 0x0C005020) return this.regs.arDmaMm >>> 16; if (pa === 0x0C005022) return this.regs.arDmaMm & 0xFFFF;
@@ -2097,7 +2142,7 @@ class GcBusBridge {
       else if (pa === 0x0C00500A) {
         const cur = this.regs.dsp[r], wasHalted = (cur & 0x0004) !== 0, nowUnhalted = (val & 0x0004) === 0;
         const w1c = val & 0x00A8;
-        this.regs.dsp[r] = ((cur & ~w1c) & 0x00A8) | (val & 0x0154);
+        this.regs.dsp[r] = ((cur & ~w1c) & 0x02A8) | (val & 0x0154);   // 0x200 (DMA de ARAM en curso) es de solo lectura
         // Reset del DSP, o quitar HALT → la IROM arranca de nuevo y saluda con 0x8071FEED
         if ((val & 0x0001) || (wasHalted && nowUnhalted) || ((val & 0x0800) && nowUnhalted)) this.dspReset();
         this.updateDspInterrupt();
@@ -2337,17 +2382,18 @@ const OP = {
   FPU_S: 123, FPU_D: 124, PS: 125, PSQ_L: 126, PSQ_LU: 127, PSQ_ST: 128, PSQ_STU: 129,
   STFIWX: 130, LSWI: 131, STSWI: 132, ICBI: 133
 };
-/* ¿Usa el bloque la FPU antes de cambiar el MSR? Cargas/almacenes FP (también indexados y psq), aritmética FP y
- * paired singles. Si antes aparece mtmsr/rfi/sc (p. ej. el propio manejador que enciende FP) no se comprueba. */
-function blockUsesFpu(insns) {
-  for (const d of insns) {
-    const op = d.raw >>> 26, xo = (d.raw >>> 1) & 0x3FF;
-    if (d.kind === OP.MTMSR || d.kind === OP.RFI || d.kind === OP.SC) return false;
-    if ((op >= 48 && op <= 63 && op !== 58 && op !== 62) || (op === 4 && xo !== 1014)) return true;
+/* Índice de la primera instrucción del bloque que usa la FPU antes de cambiar el MSR, o -1. Cargas/almacenes FP
+ * (también indexados y psq), aritmética FP y paired singles. Si antes aparece mtmsr/rfi/sc (p. ej. el propio
+ * manejador que enciende FP) no se comprueba. */
+function blockFpuIndex(insns) {
+  for (let i = 0; i < insns.length; i++) {
+    const d = insns[i], op = d.raw >>> 26, xo = (d.raw >>> 1) & 0x3FF;
+    if (d.kind === OP.MTMSR || d.kind === OP.RFI || d.kind === OP.SC) return -1;
+    if ((op >= 48 && op <= 63 && op !== 58 && op !== 62) || (op === 4 && xo !== 1014)) return i;
     if (op === 31 && (xo === 535 || xo === 567 || xo === 599 || xo === 631 || xo === 663 || xo === 695 ||
-                      xo === 727 || xo === 759 || xo === 983)) return true;
+                      xo === 727 || xo === 759 || xo === 983)) return i;
   }
-  return false;
+  return -1;
 }
 /* Salto condicional que puede seguir de largo sin efectos (sin LK): no termina un superbloque. */
 function isSoftExit(d) {
@@ -2529,22 +2575,32 @@ class GekkoCPU {
       if (gen[b.p0] === b.g0 && gen[b.p1] === b.g1) { this.cacheHits++; return b.insns; }
     }
     this.cacheMisses++;
+    const insns = this.decodeBlock(startPc);
+    const bus = this.bus, pg = pc => ((pc & 0x1FFFFFFF) >>> PAGE_SHIFT) % PAGE_COUNT, CL = bus.codeLine;
+    const p0 = pg(startPc), p1 = pg(insns[insns.length - 1].pc);
+    bus.codePage[p0] = 1; bus.codePage[p1] = 1;
+    for (const d of insns) CL[((d.pc & 0x1FFFFFFF) >>> 5) % CL.length] = 1;   // líneas de 32 bytes con código (bus.codeWrite)
+    if (this.blockTags[slot] === 0) this.compiledBlocks++;
+    this.blockTags[slot] = startPc; this.blockFn[slot] = null;
+    insns.jit = undefined; insns.hits = 0;            // JIT: función compilada (o false si no se pudo) y contador de uso
+    insns.fpAt = blockFpuIndex(insns);                // ¿necesita MSR[FP]? (excepción "FPU no disponible")
+    insns.fp = insns.fpAt >= 0;
+    this.blockObjs[slot] = { insns, p0, g0: gen[p0], p1, g1: gen[p1] };
+    return insns;
+  }
+
+  /* Instrucciones de un bloque desde startPc.
+   * Superbloque: un salto condicional sin enlace (bc/bclr que puede no tomarse) no corta el bloque; el camino
+   * que sigue de largo continúa dentro. Así un bucle con varias salidas es una sola función del JIT.
+   * Los saltos incondicionales (b, bl) sí lo cortan: seguirlos (copiar el destino dentro del bloque) duplica el
+   * código de las funciones llamadas en cada llamador y en V8 resultó más lento (medido en Sunshine). */
+  decodeBlock(startPc) {
     const insns = []; let cur = startPc >>> 0;
-    // Superbloque: un salto condicional sin enlace (bc/bclr que puede no tomarse) no corta el bloque; el camino
-    // que sigue de largo continúa dentro. Así un bucle con varias salidas es una sola función del JIT.
     for (let i = 0; i < 64; i++) {
       const d = this.decode(cur, this.bus.read32(cur));
       insns.push(d); cur = (cur + 4) >>> 0;
       if (d.isTerm && !isSoftExit(d)) break;
     }
-    const p0 = ((startPc & 0x1FFFFFFF) >>> PAGE_SHIFT) % PAGE_COUNT;
-    const p1 = ((((cur - 4) >>> 0) & 0x1FFFFFFF) >>> PAGE_SHIFT) % PAGE_COUNT;
-    this.bus.codePage[p0] = 1; this.bus.codePage[p1] = 1;
-    if (this.blockTags[slot] === 0) this.compiledBlocks++;
-    this.blockTags[slot] = startPc; this.blockFn[slot] = null;
-    insns.jit = undefined; insns.hits = 0;            // JIT: función compilada (o false si no se pudo) y contador de uso
-    insns.fp = blockUsesFpu(insns);                   // ¿necesita MSR[FP]? (excepción "FPU no disponible")
-    this.blockObjs[slot] = { insns, p0, g0: gen[p0], p1, g1: gen[p1] };
     return insns;
   }
 
@@ -2686,19 +2742,19 @@ class GekkoCPU {
       case 68: /*LHAUX*/ { const ea = (g[d.ra] + g[d.rb]) >>> 0; g[d.rd] = ((this.bus.read16(ea) << 16) >> 16) >>> 0; g[d.ra] = ea; break; }
       case 84: /*STW*/ {
         const ea = ((d.ra === 0 ? 0 : g[d.ra]) + d.simm) >>> 0, p = (ea - MEM1_BASE) >>> 0;
-        if (p < MEM1_SIZE && (p & 3) === 0) { const v = g[d.rd]; mem32[p >>> 2] = (((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | (v >>> 24)) >>> 0; if (p === 0x0500) this.bus.bootActivity.vectorsSet = true; if (this.bus.codePage[p >>> PAGE_SHIFT]) this.bus.invalidatePage(p >>> PAGE_SHIFT); }
+        if (p < MEM1_SIZE && (p & 3) === 0) { const v = g[d.rd]; mem32[p >>> 2] = (((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | (v >>> 24)) >>> 0; if (p === 0x0500) this.bus.bootActivity.vectorsSet = true; if (this.bus.codePage[p >>> PAGE_SHIFT]) this.bus.codeWrite(p); }
         else this.bus.write32(ea, g[d.rd]);
         break;
       }
       case 85: /*STWU*/ {
         const ea = (g[d.ra] + d.simm) >>> 0, p = (ea - MEM1_BASE) >>> 0;
-        if (p < MEM1_SIZE && (p & 3) === 0) { const v = g[d.rd]; mem32[p >>> 2] = (((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | (v >>> 24)) >>> 0; if (this.bus.codePage[p >>> PAGE_SHIFT]) this.bus.invalidatePage(p >>> PAGE_SHIFT); }
+        if (p < MEM1_SIZE && (p & 3) === 0) { const v = g[d.rd]; mem32[p >>> 2] = (((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | (v >>> 24)) >>> 0; if (this.bus.codePage[p >>> PAGE_SHIFT]) this.bus.codeWrite(p); }
         else this.bus.write32(ea, g[d.rd]);
         g[d.ra] = ea; break;
       }
       case 86: /*STWX*/ {
         const ea = ((d.ra === 0 ? 0 : g[d.ra]) + g[d.rb]) >>> 0, p = (ea - MEM1_BASE) >>> 0;
-        if (p < MEM1_SIZE && (p & 3) === 0) { const v = g[d.rd]; mem32[p >>> 2] = (((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | (v >>> 24)) >>> 0; if (this.bus.codePage[p >>> PAGE_SHIFT]) this.bus.invalidatePage(p >>> PAGE_SHIFT); }
+        if (p < MEM1_SIZE && (p & 3) === 0) { const v = g[d.rd]; mem32[p >>> 2] = (((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | (v >>> 24)) >>> 0; if (this.bus.codePage[p >>> PAGE_SHIFT]) this.bus.codeWrite(p); }
         else this.bus.write32(ea, g[d.rd]);
         break;
       }
@@ -2949,7 +3005,7 @@ class GekkoCPU {
   stepBlock() {
     if (this.halted) return;
     const blk = this.getOrCompileBlock(this.pc);
-    if (blk.fp && !(this.msr & 0x2000) && this.fpuUnavailable()) return;
+    if (blk.fp && !(this.msr & 0x2000)) { this.advance(this.fpuGate(blk)); return; }
     let i = 0;
     for (const n = blk.length; i < n; i++) {
       if (this.halted) break;
@@ -2999,11 +3055,26 @@ class GekkoCPU {
     this.msr = (this.msr & ~0x0000EF00) >>> 0; this.pc = vector; this.npc = (vector + 4) >>> 0;
     this.irqCount++;
   }
-  /* Bloque con instrucciones de coma flotante y MSR[FP] apagado → excepción 0x800 "FPU no disponible" en el inicio
-   * del bloque (aún no se ha ejecutado nada de él; tras el rfi se repite entero). El sistema operativo de GameCube cambia
-   * de hilo con FP apagado y, en esta excepción, guarda los registros FP del hilo anterior y carga los del actual.
-   * Sin ella todos los hilos compartían los mismos registros FP y una interrupción a mitad de un cálculo lo
-   * estropeaba (RE4 acababa con infinitos y un hilo girando sin fin). Sin manejador instalado no se lanza. */
+  /* Bloque con instrucciones de coma flotante y MSR[FP] apagado → excepción 0x800 "FPU no disponible". El sistema
+   * operativo de GameCube cambia de hilo con FP apagado y, en esta excepción, guarda los registros FP del hilo
+   * anterior y carga los del actual. Sin ella todos los hilos compartían los mismos registros FP y una interrupción a
+   * mitad de un cálculo lo estropeaba (RE4 acababa con infinitos y un hilo girando sin fin).
+   * La excepción salta en la primera instrucción de coma flotante, con SRR0 apuntando a ella, como en el hardware;
+   * las anteriores del bloque se ejecutan antes en el intérprete. Si una de ellas cambia el contexto del hilo
+   * (OSSetCurrentContext), el manejador tiene que ver ya el contexto nuevo para dar los registros FP al hilo
+   * correcto: con la excepción al inicio de un bloque largo, Sunshine llegó a esperar para siempre un mail del DSP.
+   * Devuelve las instrucciones ejecutadas. */
+  fpuGate(blk) {
+    const at = blk.fpAt;
+    for (let i = 0; i < at; i++) {
+      const d = blk[i];
+      this.execDecoded(d);
+      if (this.halted || this.pc !== blk[i + 1].pc) return i + 1;    // salió del bloque antes de llegar
+    }
+    this.fpuUnavailable();                 // excepción (o, sin manejador instalado, enciende FP y sigue desde aquí)
+    return at;
+  }
+  /* Sin manejador instalado (vector 0x800 vacío) no se lanza: solo se enciende FP. */
   fpuUnavailable() {
     if (this.bus.read32(0x80000800) === 0) { this.msr = (this.msr | 0x2000) >>> 0; return false; }
     this.takeException(0x80000800);
@@ -3065,9 +3136,11 @@ class GekkoCPU {
       }
       blk = this.getOrCompileBlock(this.pc);
       }
-      if (blk.fp && !(this.msr & 0x2000) && this.fpuUnavailable()) continue;
       let i = 0;
-      if (blk.jit) {
+      if (blk.fp && !(this.msr & 0x2000)) i = this.fpuGate(blk);
+      else if (blk.jit) {
+        // Los bloques del JIT nunca contienen palabras a cero ni ilegales: cortan las rachas que vigila el intérprete
+        this._zeroRun = 0; this._illRun = 0;
         i = blk.jit(this);
         // Encadenado: si el siguiente bloque ya está compilado y no hay nada que atender, se ejecuta sin
         // volver a pasar por la recuperación de PC, el vector de IRQ ni la compilación. El reloj se adelanta
@@ -3355,7 +3428,7 @@ function jitCompileBlock(cpu, insns) {
   };
   // Lectura de 32 bits big-endian con camino rápido en MEM1 (alineada)
   const ld32 = (dst) => `p=(ea-0x80000000)>>>0;if(p<${SZ}&&(p&3)===0){v=m32[p>>>2];${dst}=${BS}>>>0;}else ${dst}=b.read32(ea);`;
-  const st32 = (val) => `p=(ea-0x80000000)>>>0;if(p<${SZ}&&(p&3)===0){v=${val};m32[p>>>2]=${BS};if(p===0x500)b.bootActivity.vectorsSet=true;if(cp[p>>>${PS}])b.invalidatePage(p>>>${PS});}else b.write32(ea,${val});`;
+  const st32 = (val) => `p=(ea-0x80000000)>>>0;if(p<${SZ}&&(p&3)===0){v=${val};m32[p>>>2]=${BS};if(p===0x500)b.bootActivity.vectorsSet=true;if(cp[p>>>${PS}])b.codeWrite(p);}else b.write32(ea,${val});`;
   const ldF32 = (dst) => `p=(ea-0x80000000)>>>0;if(p<${SZ}&&(p&3)===0){v=m32[p>>>2];H.u32[0]=${BS};${dst}=H.f32[0];}else ${dst}=c.readF32Mem(ea);`;
 
   // Los bloques con relleno de ceros dependen de la heurística de recuperación del intérprete: no se compilan
@@ -3381,7 +3454,8 @@ function jitCompileBlock(cpu, insns) {
     if (j !== undefined && j > 0 && !cacheLoop[k] && cpu.isCodeAddr(t)) inner.add(j);
   }
   const useSwitch = inner.size > 0;
-  const jumpTo = (k, j, t) => `cnt+=${k + 1}-e0;e0=${j};ip=${j};` +
+  let jumps = false;                                 // ¿hay algún salto interno? (si no, sin bucle ni contador)
+  const jumpTo = (k, j, t) => (jumps = true, `cnt+=${k + 1}-e0;e0=${j};ip=${j};`) +
     (j <= k ? `if(cnt<${JIT_LOOP_LIMIT}&&${genOk})continue;c.pc=${t};return(cnt);` : "continue;");
   for (let k = 0; k < n; k++) {
     const d = insns[k];
@@ -3516,13 +3590,13 @@ function jitCompileBlock(cpu, insns) {
       case OP.STWU: src.push(`ea=(g[${ra}]+${d.simm})>>>0;` + st32(`g[${rd}]`) + `g[${ra}]=ea;`); break;
       case OP.STB: case OP.STBX: case OP.STBU: {
         const off = d.kind === OP.STBX ? `g[${rb}]` : `${d.simm}`, bb = d.kind === OP.STBU ? `g[${ra}]` : base(d);
-        src.push(`ea=(${bb}+${off})>>>0;p=(ea-0x80000000)>>>0;if(p<${SZ}){m8[p]=g[${rd}]&0xFF;if(cp[p>>>${PS}])b.invalidatePage(p>>>${PS});}else b.write8(ea,g[${rd}]);` +
+        src.push(`ea=(${bb}+${off})>>>0;p=(ea-0x80000000)>>>0;if(p<${SZ}){m8[p]=g[${rd}]&0xFF;if(cp[p>>>${PS}])b.codeWrite(p);}else b.write8(ea,g[${rd}]);` +
           (d.kind === OP.STBU ? `g[${ra}]=ea;` : ""));
         break;
       }
       case OP.STH: case OP.STHX: case OP.STHU: {
         const off = d.kind === OP.STHX ? `g[${rb}]` : `${d.simm}`, bb = d.kind === OP.STHU ? `g[${ra}]` : base(d);
-        src.push(`ea=(${bb}+${off})>>>0;p=(ea-0x80000000)>>>0;if(p<${SZ - 1}){v=g[${rd}];m8[p]=(v>>>8)&0xFF;m8[p+1]=v&0xFF;if(cp[p>>>${PS}])b.invalidatePage(p>>>${PS});}else b.write16(ea,g[${rd}]);` +
+        src.push(`ea=(${bb}+${off})>>>0;p=(ea-0x80000000)>>>0;if(p<${SZ - 1}){v=g[${rd}];m8[p]=(v>>>8)&0xFF;m8[p+1]=v&0xFF;if(cp[p>>>${PS}])b.codeWrite(p);}else b.write16(ea,g[${rd}]);` +
           (d.kind === OP.STHU ? `g[${ra}]=ea;` : ""));
         break;
       }
@@ -3546,7 +3620,7 @@ function jitCompileBlock(cpu, insns) {
       }
       case OP.STFD: case OP.STFDX: case OP.STFDU: {
         const off = d.kind === OP.STFDX ? `g[${rb}]` : `${d.simm}`, bb = d.kind === OP.STFDU ? `g[${ra}]` : base(d);
-        src.push(`ea=(${bb}+${off})>>>0;p=(ea-0x80000000)>>>0;H.f64[0]=f[${rd}];if(p<${SZ - 7}&&(p&3)===0){v=H.u64[1];m32[p>>>2]=${BS};v=H.u64[0];m32[(p>>>2)+1]=${BS};if(cp[p>>>${PS}])b.invalidatePage(p>>>${PS});if(cp[(p+4)>>>${PS}])b.invalidatePage((p+4)>>>${PS});}else c.writeF64Mem(ea,f[${rd}]);` +
+        src.push(`ea=(${bb}+${off})>>>0;p=(ea-0x80000000)>>>0;H.f64[0]=f[${rd}];if(p<${SZ - 7}&&(p&3)===0){v=H.u64[1];m32[p>>>2]=${BS};v=H.u64[0];m32[(p>>>2)+1]=${BS};if(cp[p>>>${PS}])b.codeWrite(p);if(cp[(p+4)>>>${PS}])b.codeWrite(p+4);}else c.writeF64Mem(ea,f[${rd}]);` +
           (d.kind === OP.STFDU ? `g[${ra}]=ea;` : ""));
         break;
       }
@@ -3574,7 +3648,7 @@ function jitCompileBlock(cpu, insns) {
         const bb = (!u && ra === 0) ? "0" : `g[${ra}]`;
         src.push(`ea=(${bb}+${off})>>>0;p=(ea-0x80000000)>>>0;t=c.gqr[${i}]&7;if((t===0||t>7||t<4)&&p<${SZ - 7}&&(p&3)===0){H.f32[0]=f[${rd}];v=H.u32[0];m32[p>>>2]=${BS};` +
           (w ? "" : `H.f32[0]=q[${rd}];v=H.u32[0];m32[(p>>>2)+1]=${BS};`) +
-          `if(cp[p>>>${PS}])b.invalidatePage(p>>>${PS});if(cp[(p+4)>>>${PS}])b.invalidatePage((p+4)>>>${PS});}else c.psqStore(${rd},ea,${w},${i});` + (u ? `g[${ra}]=ea;` : ""));
+          `if(cp[p>>>${PS}])b.codeWrite(p);if(cp[(p+4)>>>${PS}])b.codeWrite(p+4);}else c.psqStore(${rd},ea,${w},${i});` + (u ? `g[${ra}]=ea;` : ""));
         break;
       }
 
@@ -3688,12 +3762,16 @@ function jitCompileBlock(cpu, insns) {
   src.push(`c.pc=${(last.pc + 4) >>> 0};return ${n};`);
   const body =
     // Entre paréntesis: V8 compila la función de una vez en vez de pre-analizarla y volver a analizarla en la primera llamada
+    // Los registros y las vistas de memoria se capturan una vez, al compilar: nunca se sustituyen (la CPU y el bus
+    // los crean al construirse y los estados guardados los rellenan en su sitio). Así cada llamada se ahorra ocho
+    // lecturas de propiedades y V8 puede tratarlos como constantes del bloque.
     `return (function blk_${insns[0].pc.toString(16)}(c){` +
-    `const g=c.gpr,f=c.fpr,q=c.ps1,b=c.bus,m32=b.mem32,m8=b.mem8,L8=b.lc8,cp=b.codePage;let v=0,ea=0,p=0,s=0,t=0,x=0,M=null;` +
-    "c._zeroRun=0;c._illRun=0;let cnt=0,ip=0,e0=0;for(;;){" + (useSwitch ? "switch(ip){" : "") +
-    src.join("\n").replace(/return /g, "return cnt-e0+") + (useSwitch ? "}" : "") + "}});";
+    `let v=0,ea=0,p=0,s=0,t=0,x=0,M=null;` +
+    (jumps || useSwitch ? "let cnt=0,ip=0,e0=0;for(;;){" + (useSwitch ? "switch(ip){" : "") +
+      src.join("\n").replace(/return /g, "return cnt-e0+") + (useSwitch ? "}" : "") + "}" : src.join("\n")) + "});";
   try {
-    return new Function("D", "H", "mulhs32", "mulhu32", body + "\n//# sourceURL=jit-blocks.js")(insns, JIT_H, mulhs32, mulhu32);
+    return new Function("D", "H", "mulhs32", "mulhu32", "g", "f", "q", "b", "m32", "m8", "L8", "cp", body + "\n//# sourceURL=jit-blocks.js")(
+      insns, JIT_H, mulhs32, mulhu32, cpu.gpr, cpu.fpr, cpu.ps1, bus, bus.mem32, bus.mem8, bus.lc8, bus.codePage);
   } catch (e) {
     cpu.jitErrors = (cpu.jitErrors || 0) + 1;
     return null;
@@ -4509,6 +4587,14 @@ void main(){
       if (prog) U = this.uberUniforms(key, stages, coordProj, swaps, pe);
     }
     if (!prog) prog = this.program(stages, coordProj, swaps, pe, key, raw && this.rawOk);
+    // Texturas indirectas con su shader aún compilándose en segundo plano (o que no enlazó): se dibuja ya con el
+    // shader universal, sin el desplazamiento indirecto, en vez de saltar el dibujo. Antes esos objetos desaparecían
+    // varios frames cada vez que salía una configuración nueva (en RE4, los asientos de cuero del coche y la chaqueta
+    // de Leon, que usan relieve por textura indirecta, "aparecían y desaparecían").
+    if (!prog && pe.ind && this.useUber) {
+      prog = this.program(null, null, null, null, "#uber", raw && this.rawOk, false, this.uberSrc || (this.uberSrc = GxHardware.uberSource()));
+      if (prog) U = this.uberUniforms(key, stages, coordProj, swaps, pe);
+    }
     if (!prog) { this.cur = null; return false; }
     const blend = pe.blend, hasDstAlpha = pe.pixFmt === 1;
     const zEn = pe.zmode & 1, zUpd = zEn && ((pe.zmode >>> 4) & 1);
@@ -6488,7 +6574,7 @@ const SAVESTATE_VERSION = 1;
 
 const SS_CPU_FIELDS = ["gpr", "fpr", "ps1", "gqr", "sprg", "sr", "sprMisc", "cr", "xer", "lr", "ctr", "msr", "pc", "npc", "fpscr",
   "hid0", "hid2", "l2cr", "srr0", "srr1", "wpar", "dec", "decPending", "tb", "tbAcc", "totalInsns", "eeRaised", "idleInsns", "irqCount"];
-const SS_BUS_FIELDS = ["mem8", "aram8", "lc8", "regs", "dspQueue", "dspRom", "dspUcode", "fieldCount", "nextFieldAt", "aiDmaAt", "aiDmaLen", "aiDmaFrom", "insnsPerField",
+const SS_BUS_FIELDS = ["mem8", "aram8", "lc8", "regs", "dspQueue", "dspRom", "dspUcode", "fieldCount", "nextFieldAt", "aiDmaAt", "aiDmaLen", "aiDmaFrom", "arDmaAt", "insnsPerField",
   "bootActivity", "devCounts", "dvdReads", "gxWgp", "gxWgpPos", "memCard", "ipl"];
 const SS_GFX_FIELDS = ["bp", "cp", "xf", "tevReg", "konst", "tmem", "bpMask", "clearColor", "clearZ", "efbCopies", "frameNo"];
 const SS_SKIP = new Set(["bus", "data", "onDirty"]);      // referencias que no se guardan (la tarjeta tiene su propio guardado)
@@ -6564,12 +6650,16 @@ async function loadSavestate(emu, gz) {
   head.cardBytes = head.card !== undefined && blobs[head.card] ? blobs[head.card].slice() : null;
   // Todo lo derivado se reconstruye: código JIT, cachés de vértices/texturas/estado, lecturas de DVD en curso
   cpu.blockTags.fill(0); cpu.blockObjs.fill(undefined); cpu.blockFn.fill(null);
-  bus.codePage.fill(0); for (let i = 0; i < bus.pageGen.length; i++) bus.pageGen[i]++;
+  bus.codePage.fill(0); bus.codeLine.fill(0); for (let i = 0; i < bus.pageGen.length; i++) bus.pageGen[i]++;
   bus.discGeneration++; bus.diBusy = 0; bus.updateWgpTarget();
   // DMA de audio: si el estado no lo traía (estados antiguos) o no cuadra con el reloj, se arranca de nuevo
   const aiNow = cpu.totalInsns;
   if (!(bus.regs.dsp[0x36 >> 1] & 0x8000)) bus.aiDmaAt = AI_DMA_IDLE;
   else if (!(bus.aiDmaAt >= aiNow - CPU_CLOCK_HZ && bus.aiDmaAt <= aiNow + CPU_CLOCK_HZ)) { bus.aiDmaAt = AI_DMA_IDLE; bus.aiDmaControl(); }
+  // DMA de ARAM a medias: si el estado no lo traía o no cuadra con el reloj, se da por terminado ahora
+  if (head.bus.arDmaAt === undefined) bus.arDmaAt = AI_DMA_IDLE;
+  if (!(bus.arDmaAt === AI_DMA_IDLE || (bus.arDmaAt >= aiNow - CPU_CLOCK_HZ && bus.arDmaAt <= aiNow + CPU_CLOCK_HZ))) bus.aramDmaDone();
+  else if (bus.arDmaAt === AI_DMA_IDLE) bus.regs.dsp[DSP_CSR] &= ~0x0200;
   // La frecuencia de campo sale de la temporización del VI guardada (p. ej. un juego PAL que eligió 60 Hz)
   bus.tvMode = Math.round(CPU_CLOCK_HZ / bus.insnsPerField) === 50 ? 1 : 0;
   bus.updateNextEvent();

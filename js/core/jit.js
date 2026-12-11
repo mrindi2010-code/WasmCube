@@ -39,7 +39,7 @@ function jitCompileBlock(cpu, insns) {
   };
   // Lectura de 32 bits big-endian con camino rápido en MEM1 (alineada)
   const ld32 = (dst) => `p=(ea-0x80000000)>>>0;if(p<${SZ}&&(p&3)===0){v=m32[p>>>2];${dst}=${BS}>>>0;}else ${dst}=b.read32(ea);`;
-  const st32 = (val) => `p=(ea-0x80000000)>>>0;if(p<${SZ}&&(p&3)===0){v=${val};m32[p>>>2]=${BS};if(p===0x500)b.bootActivity.vectorsSet=true;if(cp[p>>>${PS}])b.invalidatePage(p>>>${PS});}else b.write32(ea,${val});`;
+  const st32 = (val) => `p=(ea-0x80000000)>>>0;if(p<${SZ}&&(p&3)===0){v=${val};m32[p>>>2]=${BS};if(p===0x500)b.bootActivity.vectorsSet=true;if(cp[p>>>${PS}])b.codeWrite(p);}else b.write32(ea,${val});`;
   const ldF32 = (dst) => `p=(ea-0x80000000)>>>0;if(p<${SZ}&&(p&3)===0){v=m32[p>>>2];H.u32[0]=${BS};${dst}=H.f32[0];}else ${dst}=c.readF32Mem(ea);`;
 
   // Los bloques con relleno de ceros dependen de la heurística de recuperación del intérprete: no se compilan
@@ -65,7 +65,8 @@ function jitCompileBlock(cpu, insns) {
     if (j !== undefined && j > 0 && !cacheLoop[k] && cpu.isCodeAddr(t)) inner.add(j);
   }
   const useSwitch = inner.size > 0;
-  const jumpTo = (k, j, t) => `cnt+=${k + 1}-e0;e0=${j};ip=${j};` +
+  let jumps = false;                                 // ¿hay algún salto interno? (si no, sin bucle ni contador)
+  const jumpTo = (k, j, t) => (jumps = true, `cnt+=${k + 1}-e0;e0=${j};ip=${j};`) +
     (j <= k ? `if(cnt<${JIT_LOOP_LIMIT}&&${genOk})continue;c.pc=${t};return(cnt);` : "continue;");
   for (let k = 0; k < n; k++) {
     const d = insns[k];
@@ -200,13 +201,13 @@ function jitCompileBlock(cpu, insns) {
       case OP.STWU: src.push(`ea=(g[${ra}]+${d.simm})>>>0;` + st32(`g[${rd}]`) + `g[${ra}]=ea;`); break;
       case OP.STB: case OP.STBX: case OP.STBU: {
         const off = d.kind === OP.STBX ? `g[${rb}]` : `${d.simm}`, bb = d.kind === OP.STBU ? `g[${ra}]` : base(d);
-        src.push(`ea=(${bb}+${off})>>>0;p=(ea-0x80000000)>>>0;if(p<${SZ}){m8[p]=g[${rd}]&0xFF;if(cp[p>>>${PS}])b.invalidatePage(p>>>${PS});}else b.write8(ea,g[${rd}]);` +
+        src.push(`ea=(${bb}+${off})>>>0;p=(ea-0x80000000)>>>0;if(p<${SZ}){m8[p]=g[${rd}]&0xFF;if(cp[p>>>${PS}])b.codeWrite(p);}else b.write8(ea,g[${rd}]);` +
           (d.kind === OP.STBU ? `g[${ra}]=ea;` : ""));
         break;
       }
       case OP.STH: case OP.STHX: case OP.STHU: {
         const off = d.kind === OP.STHX ? `g[${rb}]` : `${d.simm}`, bb = d.kind === OP.STHU ? `g[${ra}]` : base(d);
-        src.push(`ea=(${bb}+${off})>>>0;p=(ea-0x80000000)>>>0;if(p<${SZ - 1}){v=g[${rd}];m8[p]=(v>>>8)&0xFF;m8[p+1]=v&0xFF;if(cp[p>>>${PS}])b.invalidatePage(p>>>${PS});}else b.write16(ea,g[${rd}]);` +
+        src.push(`ea=(${bb}+${off})>>>0;p=(ea-0x80000000)>>>0;if(p<${SZ - 1}){v=g[${rd}];m8[p]=(v>>>8)&0xFF;m8[p+1]=v&0xFF;if(cp[p>>>${PS}])b.codeWrite(p);}else b.write16(ea,g[${rd}]);` +
           (d.kind === OP.STHU ? `g[${ra}]=ea;` : ""));
         break;
       }
@@ -230,7 +231,7 @@ function jitCompileBlock(cpu, insns) {
       }
       case OP.STFD: case OP.STFDX: case OP.STFDU: {
         const off = d.kind === OP.STFDX ? `g[${rb}]` : `${d.simm}`, bb = d.kind === OP.STFDU ? `g[${ra}]` : base(d);
-        src.push(`ea=(${bb}+${off})>>>0;p=(ea-0x80000000)>>>0;H.f64[0]=f[${rd}];if(p<${SZ - 7}&&(p&3)===0){v=H.u64[1];m32[p>>>2]=${BS};v=H.u64[0];m32[(p>>>2)+1]=${BS};if(cp[p>>>${PS}])b.invalidatePage(p>>>${PS});if(cp[(p+4)>>>${PS}])b.invalidatePage((p+4)>>>${PS});}else c.writeF64Mem(ea,f[${rd}]);` +
+        src.push(`ea=(${bb}+${off})>>>0;p=(ea-0x80000000)>>>0;H.f64[0]=f[${rd}];if(p<${SZ - 7}&&(p&3)===0){v=H.u64[1];m32[p>>>2]=${BS};v=H.u64[0];m32[(p>>>2)+1]=${BS};if(cp[p>>>${PS}])b.codeWrite(p);if(cp[(p+4)>>>${PS}])b.codeWrite(p+4);}else c.writeF64Mem(ea,f[${rd}]);` +
           (d.kind === OP.STFDU ? `g[${ra}]=ea;` : ""));
         break;
       }
@@ -258,7 +259,7 @@ function jitCompileBlock(cpu, insns) {
         const bb = (!u && ra === 0) ? "0" : `g[${ra}]`;
         src.push(`ea=(${bb}+${off})>>>0;p=(ea-0x80000000)>>>0;t=c.gqr[${i}]&7;if((t===0||t>7||t<4)&&p<${SZ - 7}&&(p&3)===0){H.f32[0]=f[${rd}];v=H.u32[0];m32[p>>>2]=${BS};` +
           (w ? "" : `H.f32[0]=q[${rd}];v=H.u32[0];m32[(p>>>2)+1]=${BS};`) +
-          `if(cp[p>>>${PS}])b.invalidatePage(p>>>${PS});if(cp[(p+4)>>>${PS}])b.invalidatePage((p+4)>>>${PS});}else c.psqStore(${rd},ea,${w},${i});` + (u ? `g[${ra}]=ea;` : ""));
+          `if(cp[p>>>${PS}])b.codeWrite(p);if(cp[(p+4)>>>${PS}])b.codeWrite(p+4);}else c.psqStore(${rd},ea,${w},${i});` + (u ? `g[${ra}]=ea;` : ""));
         break;
       }
 
@@ -372,12 +373,16 @@ function jitCompileBlock(cpu, insns) {
   src.push(`c.pc=${(last.pc + 4) >>> 0};return ${n};`);
   const body =
     // Entre paréntesis: V8 compila la función de una vez en vez de pre-analizarla y volver a analizarla en la primera llamada
+    // Los registros y las vistas de memoria se capturan una vez, al compilar: nunca se sustituyen (la CPU y el bus
+    // los crean al construirse y los estados guardados los rellenan en su sitio). Así cada llamada se ahorra ocho
+    // lecturas de propiedades y V8 puede tratarlos como constantes del bloque.
     `return (function blk_${insns[0].pc.toString(16)}(c){` +
-    `const g=c.gpr,f=c.fpr,q=c.ps1,b=c.bus,m32=b.mem32,m8=b.mem8,L8=b.lc8,cp=b.codePage;let v=0,ea=0,p=0,s=0,t=0,x=0,M=null;` +
-    "c._zeroRun=0;c._illRun=0;let cnt=0,ip=0,e0=0;for(;;){" + (useSwitch ? "switch(ip){" : "") +
-    src.join("\n").replace(/return /g, "return cnt-e0+") + (useSwitch ? "}" : "") + "}});";
+    `let v=0,ea=0,p=0,s=0,t=0,x=0,M=null;` +
+    (jumps || useSwitch ? "let cnt=0,ip=0,e0=0;for(;;){" + (useSwitch ? "switch(ip){" : "") +
+      src.join("\n").replace(/return /g, "return cnt-e0+") + (useSwitch ? "}" : "") + "}" : src.join("\n")) + "});";
   try {
-    return new Function("D", "H", "mulhs32", "mulhu32", body + "\n//# sourceURL=jit-blocks.js")(insns, JIT_H, mulhs32, mulhu32);
+    return new Function("D", "H", "mulhs32", "mulhu32", "g", "f", "q", "b", "m32", "m8", "L8", "cp", body + "\n//# sourceURL=jit-blocks.js")(
+      insns, JIT_H, mulhs32, mulhu32, cpu.gpr, cpu.fpr, cpu.ps1, bus, bus.mem32, bus.mem8, bus.lc8, bus.codePage);
   } catch (e) {
     cpu.jitErrors = (cpu.jitErrors || 0) + 1;
     return null;

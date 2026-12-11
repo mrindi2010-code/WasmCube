@@ -4,7 +4,7 @@
  * tiene que funcionar con doble clic sin servidor. */
 "use strict";
 
-const WASMCUBE_VERSION = "1.2.1";
+const WASMCUBE_VERSION = "1.2.2";
 const GC_MAGIC_WORD = 0xC2339F3D, WII_MAGIC_WORD = 0x5D1C9EA3;
 const BOOT_HEADER_SIZE = 0x0440, BI2_OFFSET = 0x0440, BI2_FULL_SIZE = 0x2000;
 const APPLOADER_OFFSET = 0x2440, DOL_HEADER_SIZE = 0x0100;
@@ -16,6 +16,7 @@ const PAGE_SHIFT = 12, PAGE_COUNT = MEM1_SIZE >>> PAGE_SHIFT;
  * Asumimos ~1 instrucción por ciclo. */
 const CPU_CLOCK_HZ = 486000000, TB_DIVIDER = 12;
 const AI_DMA_IDLE = Number.MAX_SAFE_INTEGER;   // bus.aiDmaAt cuando el DMA de audio está parado
+const ARAM_DMA_CYCLES_PER_BYTE = 6;              // DMA de ARAM: ~81 MB/s frente a la CPU a 486 MHz
 
 const HOST_RAM_GB = (typeof navigator !== "undefined" && navigator.deviceMemory) || 4;
 const HOST_CORES = (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 2;

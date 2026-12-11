@@ -23,17 +23,18 @@ const OP = {
   FPU_S: 123, FPU_D: 124, PS: 125, PSQ_L: 126, PSQ_LU: 127, PSQ_ST: 128, PSQ_STU: 129,
   STFIWX: 130, LSWI: 131, STSWI: 132, ICBI: 133
 };
-/* ¿Usa el bloque la FPU antes de cambiar el MSR? Cargas/almacenes FP (también indexados y psq), aritmética FP y
- * paired singles. Si antes aparece mtmsr/rfi/sc (p. ej. el propio manejador que enciende FP) no se comprueba. */
-function blockUsesFpu(insns) {
-  for (const d of insns) {
-    const op = d.raw >>> 26, xo = (d.raw >>> 1) & 0x3FF;
-    if (d.kind === OP.MTMSR || d.kind === OP.RFI || d.kind === OP.SC) return false;
-    if ((op >= 48 && op <= 63 && op !== 58 && op !== 62) || (op === 4 && xo !== 1014)) return true;
+/* Índice de la primera instrucción del bloque que usa la FPU antes de cambiar el MSR, o -1. Cargas/almacenes FP
+ * (también indexados y psq), aritmética FP y paired singles. Si antes aparece mtmsr/rfi/sc (p. ej. el propio
+ * manejador que enciende FP) no se comprueba. */
+function blockFpuIndex(insns) {
+  for (let i = 0; i < insns.length; i++) {
+    const d = insns[i], op = d.raw >>> 26, xo = (d.raw >>> 1) & 0x3FF;
+    if (d.kind === OP.MTMSR || d.kind === OP.RFI || d.kind === OP.SC) return -1;
+    if ((op >= 48 && op <= 63 && op !== 58 && op !== 62) || (op === 4 && xo !== 1014)) return i;
     if (op === 31 && (xo === 535 || xo === 567 || xo === 599 || xo === 631 || xo === 663 || xo === 695 ||
-                      xo === 727 || xo === 759 || xo === 983)) return true;
+                      xo === 727 || xo === 759 || xo === 983)) return i;
   }
-  return false;
+  return -1;
 }
 /* Salto condicional que puede seguir de largo sin efectos (sin LK): no termina un superbloque. */
 function isSoftExit(d) {
@@ -215,22 +216,32 @@ class GekkoCPU {
       if (gen[b.p0] === b.g0 && gen[b.p1] === b.g1) { this.cacheHits++; return b.insns; }
     }
     this.cacheMisses++;
+    const insns = this.decodeBlock(startPc);
+    const bus = this.bus, pg = pc => ((pc & 0x1FFFFFFF) >>> PAGE_SHIFT) % PAGE_COUNT, CL = bus.codeLine;
+    const p0 = pg(startPc), p1 = pg(insns[insns.length - 1].pc);
+    bus.codePage[p0] = 1; bus.codePage[p1] = 1;
+    for (const d of insns) CL[((d.pc & 0x1FFFFFFF) >>> 5) % CL.length] = 1;   // líneas de 32 bytes con código (bus.codeWrite)
+    if (this.blockTags[slot] === 0) this.compiledBlocks++;
+    this.blockTags[slot] = startPc; this.blockFn[slot] = null;
+    insns.jit = undefined; insns.hits = 0;            // JIT: función compilada (o false si no se pudo) y contador de uso
+    insns.fpAt = blockFpuIndex(insns);                // ¿necesita MSR[FP]? (excepción "FPU no disponible")
+    insns.fp = insns.fpAt >= 0;
+    this.blockObjs[slot] = { insns, p0, g0: gen[p0], p1, g1: gen[p1] };
+    return insns;
+  }
+
+  /* Instrucciones de un bloque desde startPc.
+   * Superbloque: un salto condicional sin enlace (bc/bclr que puede no tomarse) no corta el bloque; el camino
+   * que sigue de largo continúa dentro. Así un bucle con varias salidas es una sola función del JIT.
+   * Los saltos incondicionales (b, bl) sí lo cortan: seguirlos (copiar el destino dentro del bloque) duplica el
+   * código de las funciones llamadas en cada llamador y en V8 resultó más lento (medido en Sunshine). */
+  decodeBlock(startPc) {
     const insns = []; let cur = startPc >>> 0;
-    // Superbloque: un salto condicional sin enlace (bc/bclr que puede no tomarse) no corta el bloque; el camino
-    // que sigue de largo continúa dentro. Así un bucle con varias salidas es una sola función del JIT.
     for (let i = 0; i < 64; i++) {
       const d = this.decode(cur, this.bus.read32(cur));
       insns.push(d); cur = (cur + 4) >>> 0;
       if (d.isTerm && !isSoftExit(d)) break;
     }
-    const p0 = ((startPc & 0x1FFFFFFF) >>> PAGE_SHIFT) % PAGE_COUNT;
-    const p1 = ((((cur - 4) >>> 0) & 0x1FFFFFFF) >>> PAGE_SHIFT) % PAGE_COUNT;
-    this.bus.codePage[p0] = 1; this.bus.codePage[p1] = 1;
-    if (this.blockTags[slot] === 0) this.compiledBlocks++;
-    this.blockTags[slot] = startPc; this.blockFn[slot] = null;
-    insns.jit = undefined; insns.hits = 0;            // JIT: función compilada (o false si no se pudo) y contador de uso
-    insns.fp = blockUsesFpu(insns);                   // ¿necesita MSR[FP]? (excepción "FPU no disponible")
-    this.blockObjs[slot] = { insns, p0, g0: gen[p0], p1, g1: gen[p1] };
     return insns;
   }
 
@@ -372,19 +383,19 @@ class GekkoCPU {
       case 68: /*LHAUX*/ { const ea = (g[d.ra] + g[d.rb]) >>> 0; g[d.rd] = ((this.bus.read16(ea) << 16) >> 16) >>> 0; g[d.ra] = ea; break; }
       case 84: /*STW*/ {
         const ea = ((d.ra === 0 ? 0 : g[d.ra]) + d.simm) >>> 0, p = (ea - MEM1_BASE) >>> 0;
-        if (p < MEM1_SIZE && (p & 3) === 0) { const v = g[d.rd]; mem32[p >>> 2] = (((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | (v >>> 24)) >>> 0; if (p === 0x0500) this.bus.bootActivity.vectorsSet = true; if (this.bus.codePage[p >>> PAGE_SHIFT]) this.bus.invalidatePage(p >>> PAGE_SHIFT); }
+        if (p < MEM1_SIZE && (p & 3) === 0) { const v = g[d.rd]; mem32[p >>> 2] = (((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | (v >>> 24)) >>> 0; if (p === 0x0500) this.bus.bootActivity.vectorsSet = true; if (this.bus.codePage[p >>> PAGE_SHIFT]) this.bus.codeWrite(p); }
         else this.bus.write32(ea, g[d.rd]);
         break;
       }
       case 85: /*STWU*/ {
         const ea = (g[d.ra] + d.simm) >>> 0, p = (ea - MEM1_BASE) >>> 0;
-        if (p < MEM1_SIZE && (p & 3) === 0) { const v = g[d.rd]; mem32[p >>> 2] = (((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | (v >>> 24)) >>> 0; if (this.bus.codePage[p >>> PAGE_SHIFT]) this.bus.invalidatePage(p >>> PAGE_SHIFT); }
+        if (p < MEM1_SIZE && (p & 3) === 0) { const v = g[d.rd]; mem32[p >>> 2] = (((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | (v >>> 24)) >>> 0; if (this.bus.codePage[p >>> PAGE_SHIFT]) this.bus.codeWrite(p); }
         else this.bus.write32(ea, g[d.rd]);
         g[d.ra] = ea; break;
       }
       case 86: /*STWX*/ {
         const ea = ((d.ra === 0 ? 0 : g[d.ra]) + g[d.rb]) >>> 0, p = (ea - MEM1_BASE) >>> 0;
-        if (p < MEM1_SIZE && (p & 3) === 0) { const v = g[d.rd]; mem32[p >>> 2] = (((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | (v >>> 24)) >>> 0; if (this.bus.codePage[p >>> PAGE_SHIFT]) this.bus.invalidatePage(p >>> PAGE_SHIFT); }
+        if (p < MEM1_SIZE && (p & 3) === 0) { const v = g[d.rd]; mem32[p >>> 2] = (((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >>> 8) & 0xFF00) | (v >>> 24)) >>> 0; if (this.bus.codePage[p >>> PAGE_SHIFT]) this.bus.codeWrite(p); }
         else this.bus.write32(ea, g[d.rd]);
         break;
       }
@@ -635,7 +646,7 @@ class GekkoCPU {
   stepBlock() {
     if (this.halted) return;
     const blk = this.getOrCompileBlock(this.pc);
-    if (blk.fp && !(this.msr & 0x2000) && this.fpuUnavailable()) return;
+    if (blk.fp && !(this.msr & 0x2000)) { this.advance(this.fpuGate(blk)); return; }
     let i = 0;
     for (const n = blk.length; i < n; i++) {
       if (this.halted) break;
@@ -685,11 +696,26 @@ class GekkoCPU {
     this.msr = (this.msr & ~0x0000EF00) >>> 0; this.pc = vector; this.npc = (vector + 4) >>> 0;
     this.irqCount++;
   }
-  /* Bloque con instrucciones de coma flotante y MSR[FP] apagado → excepción 0x800 "FPU no disponible" en el inicio
-   * del bloque (aún no se ha ejecutado nada de él; tras el rfi se repite entero). El sistema operativo de GameCube cambia
-   * de hilo con FP apagado y, en esta excepción, guarda los registros FP del hilo anterior y carga los del actual.
-   * Sin ella todos los hilos compartían los mismos registros FP y una interrupción a mitad de un cálculo lo
-   * estropeaba (RE4 acababa con infinitos y un hilo girando sin fin). Sin manejador instalado no se lanza. */
+  /* Bloque con instrucciones de coma flotante y MSR[FP] apagado → excepción 0x800 "FPU no disponible". El sistema
+   * operativo de GameCube cambia de hilo con FP apagado y, en esta excepción, guarda los registros FP del hilo
+   * anterior y carga los del actual. Sin ella todos los hilos compartían los mismos registros FP y una interrupción a
+   * mitad de un cálculo lo estropeaba (RE4 acababa con infinitos y un hilo girando sin fin).
+   * La excepción salta en la primera instrucción de coma flotante, con SRR0 apuntando a ella, como en el hardware;
+   * las anteriores del bloque se ejecutan antes en el intérprete. Si una de ellas cambia el contexto del hilo
+   * (OSSetCurrentContext), el manejador tiene que ver ya el contexto nuevo para dar los registros FP al hilo
+   * correcto: con la excepción al inicio de un bloque largo, Sunshine llegó a esperar para siempre un mail del DSP.
+   * Devuelve las instrucciones ejecutadas. */
+  fpuGate(blk) {
+    const at = blk.fpAt;
+    for (let i = 0; i < at; i++) {
+      const d = blk[i];
+      this.execDecoded(d);
+      if (this.halted || this.pc !== blk[i + 1].pc) return i + 1;    // salió del bloque antes de llegar
+    }
+    this.fpuUnavailable();                 // excepción (o, sin manejador instalado, enciende FP y sigue desde aquí)
+    return at;
+  }
+  /* Sin manejador instalado (vector 0x800 vacío) no se lanza: solo se enciende FP. */
   fpuUnavailable() {
     if (this.bus.read32(0x80000800) === 0) { this.msr = (this.msr | 0x2000) >>> 0; return false; }
     this.takeException(0x80000800);
@@ -751,9 +777,11 @@ class GekkoCPU {
       }
       blk = this.getOrCompileBlock(this.pc);
       }
-      if (blk.fp && !(this.msr & 0x2000) && this.fpuUnavailable()) continue;
       let i = 0;
-      if (blk.jit) {
+      if (blk.fp && !(this.msr & 0x2000)) i = this.fpuGate(blk);
+      else if (blk.jit) {
+        // Los bloques del JIT nunca contienen palabras a cero ni ilegales: cortan las rachas que vigila el intérprete
+        this._zeroRun = 0; this._illRun = 0;
         i = blk.jit(this);
         // Encadenado: si el siguiente bloque ya está compilado y no hay nada que atender, se ejecuta sin
         // volver a pasar por la recuperación de PC, el vector de IRQ ni la compilación. El reloj se adelanta

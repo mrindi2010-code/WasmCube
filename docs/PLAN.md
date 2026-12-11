@@ -1,6 +1,6 @@
 # WasmCube: estado y plan de acción
 
-Repositorio público `mrindi2010-code/WasmCube`, rama `main`. Versión 1.2.1 (archivo único: `npm run build`; pruebas: `npm test`).
+Repositorio público `mrindi2010-code/WasmCube`, rama `main`. Versión 1.2.2 (archivo único: `npm run build`; pruebas: `npm test`).
 Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documentación del hardware.
 
 ## Estado actual (diciembre de 2026)
@@ -37,6 +37,23 @@ Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documenta
   - **Pantalla negra infinita tras los vídeos de Sunshine**: el token del PE y el draw done saltaban juntos (la FIFO se
     procesa a ráfagas) y el manejador del token (PE_CTRL |= 4) borraba el FINISH pendiente; GXWaitDrawDone esperaba
     para siempre. La FIFO espera a que la CPU confirme la interrupción del PE anterior (`pePending`).
+- 1.2.2:
+  - **Sonido de las cinemáticas de RE4** (voces, música y efectos de la escena del coche): el DMA de ARAM terminaba en
+    el acto y la librería ARQ llamaba a su callback dentro de ARQPostRequest, antes de que el reproductor de streams
+    marcara la petición como pendiente; el stream se quedaba parado para siempre. Ahora el DMA tarda (6 ciclos por
+    byte, bit 0x200 de DSP_CSR mientras dura) y ARINT llega como evento temporizado (`arDmaAt`).
+  - **Chasquidos**: AX aplica las rampas de volumen de cada voz (vDeltaL/R) muestra a muestra y JAudio interpola la
+    ganancia de cada voz a lo largo del frame en vez de saltar de golpe.
+  - **Asientos y chaqueta de Leon que aparecían y desaparecían (RE4)**: los dibujos con texturas indirectas cuyo shader
+    aún se compilaba se saltaban; ahora se dibujan con el shader universal mientras tanto.
+  - **Sunshine al 2-10 % en escenas con voces**: escribir en la página 0 (vectores de excepción junto a globales del
+    SO) invalidaba todo el código de la página en cada cambio de hilo. La invalidación ya mira líneas de 32 bytes
+    con código (`codeLine`, `bus.codeWrite`).
+  - **Excepción "FPU no disponible" precisa**: salta en la primera instrucción de coma flotante del bloque (SRR0 = esa
+    instrucción) y no al inicio; si antes el bloque cambiaba de hilo, los registros FP iban al hilo equivocado.
+  - **JIT**: cada bloque captura al compilarse los registros y las vistas de memoria en vez de leerlos en cada llamada
+    (Sunshine, aeropuerto: ~78 % → ~87 % en Brave sin ventana). Seguir los saltos b/bl dentro de un bloque
+    (bloques más largos) se probó y resultó igual o más lento en V8: duplica el código de las funciones llamadas.
 - Vídeos THP.
 - Velocidad (Brave sin ventana, mismo portátil con la RTX 3050 y con la Intel UHD integrada):
   - Sunshine, aeropuerto: 95-103 % en las dos gráficas.

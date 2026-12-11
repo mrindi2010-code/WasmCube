@@ -29,12 +29,17 @@ class GcBusBridge {
     this.mem8 = null; this.mem32 = null; this.aram8 = null; this.lc8 = null; this.lc32 = null;
     this.reader = null; this.cpu = null; this.gx = null;
     this.gxWgp = new Uint8Array(1024 * 1024); this.gxWgpPos = 0; this.wgpRam = false;
-    // Invalidación de código JIT/caché de bloques por página de 4 KB
+    // Invalidación de código JIT/caché de bloques: la generación va por página de 4 KB, pero lo que dispara la
+    // invalidación es escribir en una línea de 32 bytes que contiene código ya decodificado (codeLine). Con solo la
+    // página, la página 0 (vectores de excepción en 0x500/0x900/0xC00 junto a las globales del SO en 0xC0-0xFF, que
+    // se escriben en cada cambio de hilo) se invalidaba cientos de veces por segundo y el JIT recompilaba los
+    // manejadores sin parar: Sunshine caía al 2-10 % en las escenas con voces.
     this.codePage = new Uint8Array(PAGE_COUNT); this.pageGen = new Uint32Array(PAGE_COUNT);
+    this.codeLine = new Uint8Array(MEM1_SIZE >>> 5);
     this.padState = { buttons: 0, stickX: 128, stickY: 128, cX: 128, cY: 128, l: 0, r: 0 };
     this.discGeneration = 0;
     this.insnsPerField = CPU_CLOCK_HZ / 60; this.nextFieldAt = this.insnsPerField;
-    this.aiDmaAt = AI_DMA_IDLE; this.nextEventAt = this.nextFieldAt;
+    this.aiDmaAt = AI_DMA_IDLE; this.arDmaAt = AI_DMA_IDLE; this.nextEventAt = this.nextFieldAt;
     this.audioOut = null;      // salida de sonido (js/core/audio.js), la pone el emulador
     // Ritmo real del DMA de audio (un AIDINT por bloque, 5 ms con AX) y sonido. false = un AIDINT por campo de vídeo
     // (?audio=0). El emulador lo activa por defecto.
@@ -49,7 +54,7 @@ class GcBusBridge {
     this.devCounts = { vi: 0, pe: 0, gx: 0, dsp: 0, ai: 0, exi: 0, si: 0, di: 0 };
     this.mmioTrace = []; this.traceLimit = this.traceLimit || 6; this.dvdReads = 0; this.fieldCount = 0; this.wgpRam = false;
     this.dspQueue = []; this.dspRom = { active: true, cmd: 0, regs: {} }; this.dspUcode = null;
-    this.nextFieldAt = this.insnsPerField; this.aiDmaAt = AI_DMA_IDLE; this.updateNextEvent();
+    this.nextFieldAt = this.insnsPerField; this.aiDmaAt = AI_DMA_IDLE; this.arDmaAt = AI_DMA_IDLE; this.updateNextEvent();
     this.discGeneration++; // descarta DMAs de DVD pendientes de una sesión anterior
     this.regs = {
       pi_intsr: PI_INT.RSWST, // RSWST=1 → botón reset NO pulsado
@@ -96,20 +101,26 @@ class GcBusBridge {
       this.lc32 = new Uint32Array(this.memory.buffer, MEM1_SIZE + ARAM_SIZE, 4096);
     }
     this.mem32.fill(0); this.aram8.fill(0); this.lc32.fill(0); this.gxWgpPos = 0;
-    this.codePage.fill(0); for (let i = 0; i < PAGE_COUNT; i++) this.pageGen[i]++; if (this.blockFn) this.blockFn.fill(null);
+    this.codePage.fill(0); this.codeLine.fill(0); for (let i = 0; i < PAGE_COUNT; i++) this.pageGen[i]++; if (this.blockFn) this.blockFn.fill(null);
     this.resetRegs();
   }
 
   /* ---- invalidación de código ---- */
   invalidatePage(pg) {
-    this.pageGen[pg]++; this.codePage[pg] = 0;
+    this.pageGen[pg]++; this.codePage[pg] = 0; this.codeLine.fill(0, pg << (PAGE_SHIFT - 5), (pg + 1) << (PAGE_SHIFT - 5));
     const f = this.blockFn;                                  // ranuras del encadenado JIT de esta página y la anterior
     if (f) { const M = f.length - 1, s = ((pg - 1) << 10) & M; for (let k = 0; k < 2048; k++) f[(s + k) & M] = null; }
   }
+  /* Escritura de la CPU en `p` (física, en MEM1) de una página con código: invalida solo si toca una línea con código. */
+  codeWrite(p) { if (this.codeLine[p >>> 5]) this.invalidatePage(p >>> PAGE_SHIFT); }
   notifyRange(phys, len) {
     if (len <= 0) return;
-    const a = phys >>> PAGE_SHIFT, b = Math.min(PAGE_COUNT - 1, (phys + len - 1) >>> PAGE_SHIFT);
-    for (let pg = a; pg <= b; pg++) if (this.codePage[pg]) this.invalidatePage(pg);
+    const a = phys >>> PAGE_SHIFT, b = Math.min(PAGE_COUNT - 1, (phys + len - 1) >>> PAGE_SHIFT), L = this.codeLine;
+    for (let pg = a; pg <= b; pg++) {
+      if (!this.codePage[pg]) continue;
+      const l0 = Math.max(phys, pg << PAGE_SHIFT) >>> 5, l1 = (Math.min(phys + len, (pg + 1) << PAGE_SHIFT) - 1) >>> 5;
+      for (let l = l0; l <= l1; l++) if (L[l]) { this.invalidatePage(pg); break; }
+    }
   }
 
   /* ---- accesos CPU ---- */
@@ -140,7 +151,7 @@ class GcBusBridge {
     const u = a >>> 0, v = val & 0xFF, p = (u & 0x1FFFFFFF) >>> 0;
     if ((u >>> 29) !== 7 && p < MEM1_SIZE) {
       this.mem8[p] = v;
-      if (this.codePage[p >>> PAGE_SHIFT]) this.invalidatePage(p >>> PAGE_SHIFT);
+      if (this.codePage[p >>> PAGE_SHIFT]) this.codeWrite(p);
       return;
     }
     if ((u & 0xFFFFC000) >>> 0 === 0xE0000000) { this.lc8[u & 0x3FFF] = v; return; }
@@ -150,7 +161,7 @@ class GcBusBridge {
     const u = a >>> 0, v = val & 0xFFFF, p = (u & 0x1FFFFFFF) >>> 0;
     if ((u >>> 29) !== 7 && p + 1 < MEM1_SIZE) {
       this.mem8[p] = v >>> 8; this.mem8[p + 1] = v & 0xFF;
-      if (this.codePage[p >>> PAGE_SHIFT]) this.invalidatePage(p >>> PAGE_SHIFT);
+      if (this.codePage[p >>> PAGE_SHIFT]) this.codeWrite(p);
       return;
     }
     if ((u & 0xFFFFC000) >>> 0 === 0xE0000000) { const lp = u & 0x3FFE; this.lc8[lp] = v >>> 8; this.lc8[lp + 1] = v & 0xFF; return; }
@@ -166,7 +177,7 @@ class GcBusBridge {
       if ((p & 3) === 0) this.mem32[p >>> 2] = bswap32(v);
       else { const m = this.mem8; m[p] = v >>> 24; m[p + 1] = (v >>> 16) & 0xFF; m[p + 2] = (v >>> 8) & 0xFF; m[p + 3] = v & 0xFF; }
       if (p === 0x0500) this.bootActivity.vectorsSet = true;
-      if (this.codePage[p >>> PAGE_SHIFT]) this.invalidatePage(p >>> PAGE_SHIFT);
+      if (this.codePage[p >>> PAGE_SHIFT]) this.codeWrite(p);
       return;
     }
     if ((u & 0xFFFFC000) >>> 0 === 0xE0000000) { this.lc32[(u & 0x3FFC) >>> 2] = bswap32(v); return; }
@@ -194,16 +205,18 @@ class GcBusBridge {
     const r = this.regs, m = this.mem8, base = r.pi_fifo_base & 0x03FFFFE0, end = r.pi_fifo_end & 0x03FFFFE0;
     let wp = r.pi_fifo_wp & 0x03FFFFFF, wrap = r.pi_fifo_wp & 0x04000000;
     for (let k = n - 1; k >= 0; k--) {
-      if (wp < MEM1_SIZE) { m[wp] = (v >>> (k * 8)) & 0xFF; if (this.codePage[wp >>> PAGE_SHIFT]) this.invalidatePage(wp >>> PAGE_SHIFT); }
+      if (wp < MEM1_SIZE) { m[wp] = (v >>> (k * 8)) & 0xFF; if (this.codePage[wp >>> PAGE_SHIFT]) this.codeWrite(wp); }
       if (++wp >= end && end > base) { wp = base; wrap = 0x04000000; }
     }
     r.pi_fifo_wp = (wp | wrap) >>> 0;
   }
 
   /* ---- eventos temporizados (llamado por la CPU cada ~256 instrucciones) ---- */
-  /* Eventos temporizados: campo de vídeo y fin de cada bloque del DMA de audio. La CPU no pasa de nextEventAt. */
+  /* Eventos temporizados: campo de vídeo, fin de cada bloque del DMA de audio y fin del DMA de ARAM.
+   * La CPU no pasa de nextEventAt. */
   checkEvents(insns) {
     if (insns < this.nextEventAt) return;
+    if (insns >= this.arDmaAt) this.aramDmaDone();
     if (insns >= this.aiDmaAt) this.aiDmaDone(insns);
     if (insns >= this.nextFieldAt) {
       this.nextFieldAt += this.insnsPerField;
@@ -215,7 +228,7 @@ class GcBusBridge {
     }
     this.updateNextEvent();
   }
-  updateNextEvent() { this.nextEventAt = Math.min(this.nextFieldAt, this.aiDmaAt); }
+  updateNextEvent() { this.nextEventAt = Math.min(this.nextFieldAt, this.aiDmaAt, this.arDmaAt); }
 
   /* ---- DMA de audio (AI): reproduce bloques de 32 bytes de RAM (pares de 16 bits a 32 kHz) ----
    * Al arrancar (bit 15 de 0x0C005036) se toman dirección y longitud; cuando termina el bloque salta AIDINT y el DMA
@@ -285,7 +298,14 @@ class GcBusBridge {
     this.updateDiInterrupt();
   }
 
+  /* DMA de ARAM. La copia se hace al arrancar, pero el fin (bit 0x200 de DSP_CSR a 0, contador a 0 y ARINT)
+   * llega después del tiempo que tarda en el hardware: la ARAM es DRAM de 8 bits a 81 MHz, unos 81 MB/s, o sea
+   * ~6 ciclos de CPU por byte (16 KB ≈ 200 µs). Si terminara al instante, la interrupción entraría en cuanto el
+   * juego reactiva las interrupciones dentro de ARQPostRequest, antes de que el que pidió la copia marque
+   * "copia en curso": el streaming de RE4 se quedaba esperando un aviso que ya había pasado y las escenas
+   * se quedaban mudas. */
   executeAramDma() {
+    if (this.arDmaAt !== AI_DMA_IDLE) this.aramDmaDone();      // no se solapan: la anterior termina antes
     const len = (this.regs.arDmaCnt & 0x03FFFFE0) >>> 0;
     const aramToMem1 = (this.regs.arDmaCnt & 0x80000000) !== 0;
     const mm = (this.regs.arDmaMm & 0x01FFFFE0) >>> 0, ar = (this.regs.arDmaAr & 0x03FFFFE0) >>> 0;
@@ -299,9 +319,17 @@ class GcBusBridge {
       }
       this.bootActivity.aramReady = true;
     }
+    if (!this.cpu) { this.aramDmaDone(); return; }
+    this.regs.dsp[DSP_CSR] |= 0x0200;                          // DMA de ARAM en curso (ARGetDMAStatus)
+    this.arDmaAt = this.cpu.totalInsns + Math.max(64, len * ARAM_DMA_CYCLES_PER_BYTE);
+    this.updateNextEvent();
+  }
+  aramDmaDone() {
+    this.arDmaAt = AI_DMA_IDLE;
     this.regs.arDmaCnt &= 0x80000000; // contador a 0 = DMA terminado
     this.regs.dsp[DSP_CSR] = (this.regs.dsp[DSP_CSR] & ~0x0200) | DSPCSR.ARINT;
     this.updateDspInterrupt();
+    this.updateNextEvent();
   }
 
   /* ---- DSP (HLE) ----
@@ -419,7 +447,7 @@ class GcBusBridge {
       if (pa === 0x0C005002) return this.regs.dspMboxInL;
       if (pa === 0x0C005004) return this.regs.dspMboxOutH;
       if (pa === 0x0C005006) { const lo = this.regs.dspMboxOutL; this.regs.dspMboxOutH &= ~0x8000; this.dspPump(); return lo; }
-      if (pa === 0x0C00500A) return (this.regs.dsp[r] || 0) & ~0x0201;
+      if (pa === 0x0C00500A) return (this.regs.dsp[r] || 0) & ~0x0001;
       if (pa === 0x0C005016) return (this.regs.dsp[r] || 0) | 0x0001;
       if (pa === 0x0C00503A) return this.aiDmaBlocksLeft();                       // bloques de audio por enviar
       if (pa === 0x0C005020) return this.regs.arDmaMm >>> 16; if (pa === 0x0C005022) return this.regs.arDmaMm & 0xFFFF;
@@ -480,7 +508,7 @@ class GcBusBridge {
       else if (pa === 0x0C00500A) {
         const cur = this.regs.dsp[r], wasHalted = (cur & 0x0004) !== 0, nowUnhalted = (val & 0x0004) === 0;
         const w1c = val & 0x00A8;
-        this.regs.dsp[r] = ((cur & ~w1c) & 0x00A8) | (val & 0x0154);
+        this.regs.dsp[r] = ((cur & ~w1c) & 0x02A8) | (val & 0x0154);   // 0x200 (DMA de ARAM en curso) es de solo lectura
         // Reset del DSP, o quitar HALT → la IROM arranca de nuevo y saluda con 0x8071FEED
         if ((val & 0x0001) || (wasHalted && nowUnhalted) || ((val & 0x0800) && nowUnhalted)) this.dspReset();
         this.updateDspInterrupt();

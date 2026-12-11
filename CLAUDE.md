@@ -66,14 +66,18 @@ con doble clic (`file://`). Licencia MIT.
   no se usa `Date.now()` ni `performance.now()`.
 - **Toda escritura en MEM1 que no pase por `bus.write*`** (DMA, por ejemplo) debe llamar a `bus.notifyRange`, para
   que el JIT invalide los bloques afectados.
+- **No sustituyas `cpu.gpr`, `cpu.fpr`, `cpu.ps1` ni las vistas de memoria del bus** (`mem8`, `mem32`, `lc8`,
+  `codePage`): los bloques del JIT las capturan al compilarse. Rellénalas en su sitio (`.set`, `.fill`).
 - **No cambies las claves internas de almacenamiento** (`CubeWasmSaves`, `CubeWasmSettings_v2`): guardan las
   partidas de los usuarios.
 - **Mantén iguales el shader universal y el generado.** `uberSource` y `fragmentSource` tienen que dar
   exactamente el mismo resultado. Si cambias uno, cambia el otro.
 - **Prueba también desde `file://`.** Ahí el AudioWorklet no carga desde `blob:`, por eso existe el respaldo `data:`.
 
-## Estado y pendientes (versión 1.2.1)
-- En gameplay, RE4 va al 60-70 % y las cinemáticas al 100 %. El cuello de botella es la CPU emulada (el JIT a JS).
+## Estado y pendientes (versión 1.2.2)
+- En gameplay, RE4 va al 60-70 % y las cinemáticas al 100 %. El cuello de botella es la CPU emulada (el JIT a JS):
+  en Brave, ~30 % del tiempo está en los bloques y ~20 % en despacharlos (una llamada cada 7-9 instrucciones).
+  Seguir saltos b/bl para alargar los bloques se midió y no mejora (duplica código y V8 tarda más en optimizarlo).
 - Faltan:
   - líneas y puntos;
   - el `zEarly` en la GPU;
