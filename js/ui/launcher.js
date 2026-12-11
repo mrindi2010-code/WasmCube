@@ -251,7 +251,7 @@
     $("btnMute").classList.toggle("off", !!off);
     const a = emu.audio;
     kv($("audioInfo"), [
-      ["Salida", a && a.ctx ? (a.ctx.sampleRate / 1000).toFixed(1) + " kHz (" + a.ctx.state + ")" : "se activa al pulsar Jugar"],
+      ["Salida", a && a.ctx ? (a.ctx.sampleRate / 1000).toFixed(1) + " kHz (" + a.ctx.state + ")" + (a.mode ? " • " + a.mode : "") : "se activa al pulsar Jugar"],
       ["Consola", a ? (a.rate / 1000) + " kHz" : "—"],
       ["Microcódigo DSP", emu.bus.dspUcode ? emu.bus.dspUcode.name : "—"]
     ]);

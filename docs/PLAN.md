@@ -1,6 +1,6 @@
 # WasmCube: estado y plan de acción
 
-Repositorio público `mrindi2010-code/WasmCube`, rama `main`. Versión 1.1.0 (archivo único: `node build/build.mjs`).
+Repositorio público `mrindi2010-code/WasmCube`, rama `main`. Versión 1.1.1 (archivo único: `node build/build.mjs`).
 Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documentación del hardware.
 
 ## Estado actual (diciembre de 2026)
@@ -15,6 +15,9 @@ Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documenta
 - Mandos y teclado reasignables (ventana **🎮 Controles**, `settings.controls`); el mando de Xbox viene asignado con LT/RT analógicos.
 - Sonido configurable: sí/no, volumen, silencio y margen de audio (`settings.sound/volume/muted/audioLatency`). El DMA de audio
   respeta AICR bit 6 (32 o 48 kHz) y el AudioWorklet remuestrea a esa frecuencia.
+  1.1.1: abierto con doble clic (`file://`) Chrome/Brave rechazan el worklet desde `blob:` y no sonaba nada; ahora se
+  carga desde `data:` y, si tampoco, se usa ScriptProcessor. Avanzado → Sonido muestra qué salida se usa.
+  Con la emulación muy por debajo del 100 % el sonido se oye a trozos (la cola se vacía): pendiente estirar el audio.
 - Vídeos THP.
 - Velocidad (Brave sin ventana, mismo portátil con la RTX 3050 y con la Intel UHD integrada):
   - Sunshine, aeropuerto: 95-103 % en las dos gráficas.
