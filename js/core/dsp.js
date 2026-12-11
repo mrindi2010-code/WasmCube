@@ -1,6 +1,6 @@
 /* WasmCube — HLE del microcódigo del DSP.
  * El DSP de audio ejecuta un ucode que trae cada juego. No se ejecuta: se reproduce su protocolo de buzones
- * para que el juego no se quede esperando. Con AX también se genera el sonido; con JAudio todavía no.
+ * para que el juego no se quede esperando, y las voces se mezclan aquí (AX y JAudio). Falta la reverb/AUX de JAudio.
  *   - "ax":    ucode AX del SDK (la mayoría de juegos, p. ej. Resident Evil 4). Listas de comandos 0xBABExxxx + dirección,
  *              al terminar cada lista responde DSP_YIELD. Las voces se mezclan aquí (ver axCommandList).
  *   - "jaudio": ucode de JSystem/JAudio ("familia Zelda": Mario Sunshine, Zelda WW, Pikmin…). Saludo 0xF3551111 tras

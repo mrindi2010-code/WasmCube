@@ -1,12 +1,12 @@
 # WasmCube — Emulador de GameCube en el navegador
 
-**Versión 1.1.2.** WasmCube es un emulador de GameCube escrito desde cero en JavaScript y WebGL2. Funciona en
+**Versión 1.2.0.** WasmCube es un emulador de GameCube escrito desde cero en JavaScript y WebGL2. Funciona en
 **Chrome, Brave o Edge** sin instalar nada y sin servidor, también en Chromebook. Las imágenes de disco nunca
 salen de tu equipo.
 
 ## Uso rápido
 
-1. Descarga `build/WasmCube-1.1.2.html`: es el emulador completo en un solo archivo.
+1. Descarga `build/WasmCube-1.2.0.html`: es el emulador completo en un solo archivo.
 2. Ábrelo con doble clic.
 3. Arrastra una imagen `.iso` / `.gcm` **sin comprimir** (RVZ/GCZ/WIA/CISO no: conviértelas antes a ISO).
 4. Pulsa **▶ Jugar**. El perfil de rendimiento se elige solo; puedes cambiarlo debajo de la pantalla.
@@ -15,6 +15,11 @@ Controles por defecto: stick WASD/flechas · C-stick IJKL · A=Z · B=X · X=C �
 Z=Espacio · cruceta TFGH. Los mandos USB/Bluetooth se detectan solos; uno de Xbox (o compatible) viene ya
 asignado: A→A, X→B, B→X, Y→Y, RB/LB→Z, Menú→Start, LT/RT→L/R analógicos, sticks y cruceta. Todo se puede
 cambiar en **🎮 Controles** (dos teclas y dos entradas del mando por botón, y la zona muerta de los sticks).
+
+El contador de la imagen muestra **VPS** (campos de vídeo por segundo: 60, o 50 en PAL, es la velocidad real de la
+consola = 100 %) y **FPS del juego** (imágenes nuevas por segundo; RE4 y Sunshine dibujan 30 en una GameCube real).
+**Resolución** (junto a la pantalla) dibuja el juego a 2×, 3× o 4× para quitar los bordes dentados; "Auto" usa 2× con gráfica dedicada y la nativa con la integrada.
+Los juegos europeos que lo admiten (p. ej. Sunshine) arrancan en modo 60 Hz.
 
 El volumen está junto a la pantalla; en **Avanzado → Sonido** se puede apagar el sonido (algunos juegos van algo
 más rápido) y elegir el margen de audio. Doble clic en la imagen = pantalla completa. F2 guarda el estado de la
@@ -36,7 +41,7 @@ Genera `build/WasmCube-<versión>.html` con el CSS y todos los scripts en línea
 | Parte | Estado |
 |---|---|
 | CPU Gekko | Enteros, FPU, paired singles, excepciones (incluida "FPU no disponible"), decrementador, DMA de la caché bloqueada. Recompilador JIT a JavaScript con superbloques, más intérprete de referencia. |
-| Vídeo | GX en la GPU con WebGL2: texturas (todos los formatos), TEV, iluminación, texgen, alpha test, Z, mezcla, niebla, texturas indirectas y copias EFB→textura/XFB. Faltan líneas y puntos. |
+| Vídeo | GX en la GPU con WebGL2: texturas (todos los formatos), TEV, iluminación, texgen, alpha test, Z, mezcla, niebla, texturas indirectas y copias EFB→textura/XFB. Un shader universal del TEV evita los tirones al compilar shaders. Resolución interna de 1× a 4× con suavizado al presentar. VI a 50 o 60 Hz según lo que programe el juego (PAL60). Faltan líneas y puntos. |
 | Audio | DMA de audio temporizado y AudioWorklet. HLE de los dos microcódigos del DSP más usados: AX (p. ej. Resident Evil 4) y JAudio (p. ej. Super Mario Sunshine), con ADPCM/AFC y PCM. DMA a 32 o 48 kHz según el juego; si la emulación va lenta el audio se estira sin cambiar de tono; volumen, silencio y margen ajustables. Falta la reverberación. |
 | Memory Card (EXI) | Una tarjeta por juego en la ranura A. Se crea ya formateada y acepta tarjetas .raw de otros emuladores (59 a 2043 bloques). Se guarda en IndexedDB y, si eliges carpeta, en `<carpeta>/<ID de juego>/card_A.raw`. |
 | Estados guardados | RAM, ARAM, CPU, GX y periféricos; se pueden exportar e importar (.cwss). |
@@ -65,7 +70,7 @@ js/core/              núcleo del emulador, independiente de la interfaz
 js/ui/launcher.js     interfaz: conecta el HTML con CubeEmulator
 build/                build.mjs y el archivo único generado
 native/               stubs C++ para un futuro núcleo Wasm (build_wasm.sh, requiere Emscripten)
-tests/                pruebas en Node: core, gpu, jit, vtx, input, audio, memcard, savestate, launcher.smoke
+tests/                pruebas en Node (npm test = tests/run-all.js): core, gpu, jit, vtx, input, audio, memcard, savestate, launcher.smoke
 ```
 
 Se usan scripts clásicos (no `type="module"`) a propósito: Chrome y Brave bloquean los módulos ES cuando la

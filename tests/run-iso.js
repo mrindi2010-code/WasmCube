@@ -36,7 +36,7 @@ function writePng(file, W, H, raw, zlib) {
     globalThis.dol = parseDolHeader(await reader.readView(boot.dolOffset, DOL_HEADER_SIZE), boot.dolOffset);
     const fstBytes = await reader.readBytes(boot.fstOffset, boot.fstSize);
     globalThis.bus = new GcBusBridge(); globalThis.cpu = new GekkoCPU(bus); globalThis.gx = new FlipperWebGL2(null, bus);
-    await bus.init(reader); bus.traceLimit = +(globalThis.TRACE||6); bus.setVideoStandard(boot.regionInfo.tvMode);
+    await bus.init(reader); bus.traceLimit = +(globalThis.TRACE||6); bus.setVideoStandard(boot.regionInfo.tvMode); if (boot.regionInfo.tvMode === 1) bus.ipl.setEuRgb60(true);
     bus.initOsLowMem(bootBytes, await reader.readBytes(BI2_OFFSET, BI2_FULL_SIZE), fstBytes, boot, bi2);
     if (dol.bssSize) bus.mem8.fill(0, dol.bssAddr - MEM1_BASE, dol.bssAddr - MEM1_BASE + dol.bssSize);
     for (const s of dol.sections) bus.mem8.set(await reader.readBytes(s.discOffset, s.size), s.ramAddr - MEM1_BASE);

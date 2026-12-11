@@ -144,6 +144,9 @@ class ExiIpl {
       s[0x3A + k] = (c ^ 0xFF) & 0xFF;
     }
   }
+  /** Modo EuRGB60 ("PAL60", bit 6 del byte 0x11): los juegos PAL que lo admiten preguntan al arrancar si se quiere
+   * jugar a 60 Hz (Sunshine: "Would you like to display in 60Hz mode?", Sí por defecto). */
+  setEuRgb60(on) { this.sram[0x11] = on ? (this.sram[0x11] | 0x40) : (this.sram[0x11] & ~0x40); this.fixChecksums(); }
   /** Copia el flash ID de la tarjeta de la ranura `slot` a la SRAM (0x14 + slot·12) y rehace las sumas. */
   setCardFlashId(slot, id) { this.sram.set(id, 0x14 + slot * 12); this.fixChecksums(); }
   select() { this.cmd = 0; this.n = 0; this.pos = 0; }

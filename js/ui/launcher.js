@@ -10,6 +10,7 @@
   emu.input.attach(window);
   window.cubewasm = window.wasmcube = emu; // acceso desde la consola para depurar
   if (typeof WASMCUBE_VERSION !== "undefined" && $("appVersion")) $("appVersion").textContent = "v" + WASMCUBE_VERSION;
+  if (typeof WASMCUBE_VERSION !== "undefined" && $("noticeVersion")) $("noticeVersion").textContent = WASMCUBE_VERSION;
 
   const ui = { fstFiltered: [], fstPage: 1 };
 
@@ -52,7 +53,7 @@
       ["CPU por frame", Math.round(p.cpuShare * 100) + "% del refresco"],
       ["Gráficos", emu.gfx.renderMode === "soft" ? "Software" + (emu.gfx.hwError ? " (GPU no disponible: " + emu.gfx.hwError + ")" : "") : emu.gfx.renderMode === "gpu" ? "GPU (WebGL2)" : "Comparación GPU/software"],
       ["Triángulos/frame", Number.isFinite(emu.gfx.triBudget) ? String(emu.gfx.triBudget) : "sin límite"],
-      ["Frameskip", String(emu.frameSkip)],
+      ["Frameskip", String(emu.frameSkip)], ["Resolución interna", (emu.resScale || 1) + "×"],
       ["Caché de disco", p.discCache * 256 / 1024 + " MB"]
     ]);
   }
@@ -62,6 +63,7 @@
   $("selPreset").value = s.perfPreset; $("selFrameSkip").value = String(s.frameSkip);
   $("selTriCap").value = String(s.triCap || 0); $("selScale").value = s.scale;
   $("selRenderer").value = emu.gfx.renderMode === "soft" ? "soft" : "gpu";
+  $("selRes").value = String(s.resScale || "auto");
   $("chkViIrq").checked = s.viIrq !== false; $("chkHud").checked = s.showHud !== false;
   applyScale(s.scale); refreshPresetUi();
   $("chkSound").checked = s.sound !== false; $("selLatency").value = s.audioLatency || "normal";
@@ -181,7 +183,10 @@
   emu.on("stats", st => {
     const speed = st.speedPct < 10 ? st.speedPct.toFixed(1) : Math.round(st.speedPct);
     chip($("chipSpeed"), "Velocidad: " + speed + "%", st.speedPct >= 90 ? "ok" : (st.speedPct >= 40 ? "warn" : "err"));
-    $("hud").textContent = `${st.gameFps} FPS juego • ${speed}% • ${st.mips.toFixed(1)} MIPS`;
+    // VPS = campos de vídeo por segundo (60, o 50 en PAL, = 100 %). FPS = imágenes distintas del juego:
+    // RE4 y Sunshine dibujan 30 por segundo en una GameCube real aunque la tele refresque a 60.
+    $("hud").textContent = `${st.vps}/${st.hz} VPS • ${st.gameFps} FPS juego • ${speed}%`;
+    $("hud").title = "VPS: refrescos de la consola por segundo (" + st.hz + " = velocidad real). FPS juego: imágenes nuevas por segundo (muchos juegos de GameCube van a 30). MIPS: " + st.mips.toFixed(1);
     if (st.hasVideo) setOverlay(false);
     else setOverlay(true, st.boot.text, "PC " + hex32(emu.cpu.pc) + " • " + st.mips.toFixed(1) + " MIPS • " + speed + "% de una GameCube", st.boot.pct, true);
     const pad = emu.input.gamepadName;
@@ -230,6 +235,7 @@
   $("selPreset").addEventListener("change", e => { emu.applySettings({ perfPreset: e.target.value }); refreshPresetUi(); });
   $("selRenderer").addEventListener("change", e => { emu.applySettings({ renderer: e.target.value }); e.target.value = emu.gfx.renderMode === "soft" ? "soft" : "gpu"; refreshPresetUi(); });
   $("selScale").addEventListener("change", e => { emu.applySettings({ scale: e.target.value }); applyScale(e.target.value); });
+  $("selRes").addEventListener("change", e => { emu.applySettings({ resScale: e.target.value }); refreshPresetUi(); });
   $("chkHud").addEventListener("change", e => { emu.applySettings({ showHud: e.target.checked }); $("hud").classList.toggle("hidden", !(e.target.checked && emu.running)); });
   $("selFrameSkip").addEventListener("change", e => { emu.applySettings({ frameSkip: e.target.value }); refreshPresetUi(); });
   $("selTriCap").addEventListener("change", e => { emu.applySettings({ triCap: parseInt(e.target.value, 10) || 0 }); refreshPresetUi(); });
@@ -406,7 +412,7 @@
   function renderMetrics(st) {
     const bus = emu.bus, mb = bus.memory ? bus.memory.buffer.byteLength / 1048576 : 0;
     const items = [
-      ["GPU", emu.gfx.gpuName], ["FPS pantalla", st.fps], ["FPS del juego", st.gameFps],
+      ["GPU", emu.gfx.gpuName], ["FPS pantalla", st.fps], ["VPS (campos de vídeo)", (st.vps || 0) + " / " + (st.hz || 60)], ["FPS del juego", st.gameFps],
       ["MIPS", st.mips.toFixed(2)], ["Velocidad", st.speedPct.toFixed(1) + "%"], ["Modo de vídeo", st.mode],
       ["Triángulos (frame)", st.tris], ["Triángulos descartados", st.dropped], ["Campos VI", st.fields],
       ["Interrupciones", st.irqs], ["Caché de bloques", (st.cacheRate * 100).toFixed(1) + "%"],
@@ -425,7 +431,7 @@
     $("fstBody").innerHTML = slice.map(e => `<tr><td>${e.index}</td><td>${e.isDir ? "DIR" : "FILE"}</td><td>${escapeHtml(e.fullPath)}</td><td>${e.isDir ? "-" : hex32(e.offset)}</td><td>${e.isDir ? "-" : formatBytes(e.size)}</td></tr>`).join("");
   }
 
-  const EMPTY_STATS = { fps: 0, gameFps: 0, mips: 0, speedPct: 0, mode: "-", tris: 0, dropped: 0, fields: 0, irqs: 0, cacheRate: 0 };
+  const EMPTY_STATS = { fps: 0, vps: 0, hz: 60, gameFps: 0, mips: 0, speedPct: 0, mode: "-", tris: 0, dropped: 0, fields: 0, irqs: 0, cacheRate: 0 };
   $("advanced").addEventListener("toggle", () => {
     if ($("advanced").open) { renderCpu(); renderMem(); renderMetrics(Object.assign({}, EMPTY_STATS, emu.stats)); }
   });

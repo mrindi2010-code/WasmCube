@@ -63,9 +63,22 @@ class GcBusBridge {
     };
   }
 
-  setVideoStandard(tvMode) {
+  /* Frecuencia de campo según la temporización que programa el juego (no la región del disco): medias líneas por
+   * campo = 3·EQU + PRB + 2·ACV + PSB (VTR 0x2000, VTO 0x200C/0x200E). 525 → 60 Hz (NTSC, PAL60/EuRGB60);
+   * 625 → 50 Hz (PAL). Así un juego PAL que elige 60 Hz va de verdad a 60 campos por segundo. */
+  updateViTiming() {
+    const vi = this.regs.vi, vtr = vi[0], equ = vtr & 15, acv = (vtr >>> 4) & 0x3FF;
+    const prb = vi[7] & 0x3FF, psb = vi[6] & 0x3FF, half = 3 * equ + prb + 2 * acv + psb;
+    if (!equ || acv < 100 || half < 400 || half > 760) return;    // a medio programar: esperar al resto
+    const mode = half <= 570 ? 0 : 1;
+    if (mode !== this.tvMode) this.setVideoStandard(mode, true);
+  }
+
+  setVideoStandard(tvMode, keepPhase) {
+    this.tvMode = tvMode;
     this.insnsPerField = CPU_CLOCK_HZ / (tvMode === 1 ? 50 : 60);
-    this.nextFieldAt = this.insnsPerField; this.updateNextEvent();
+    const now = keepPhase && this.cpu ? this.cpu.totalInsns : 0;
+    this.nextFieldAt = now + this.insnsPerField; this.updateNextEvent();
   }
 
   traceMmio(msg) { if (this.mmioTrace.length >= this.traceLimit) this.mmioTrace.shift(); this.mmioTrace.push(msg); }
@@ -196,6 +209,7 @@ class GcBusBridge {
       this.nextFieldAt += this.insnsPerField;
       if (this.nextFieldAt <= insns) this.nextFieldAt = insns + this.insnsPerField; // muy atrasados: no acumular
       this.fieldCount++;
+      if (this.gx) this.gx.onField();
       if (this.viIrqEnabled) this.raiseViRetrace();
       this.tickPeripherals();
     }
@@ -390,8 +404,10 @@ class GcBusBridge {
     const b = pa & 0xFF00, r = (pa & 0xFF) >> 1;
     if (b === 0x2000) {
       if ((pa === 0x0C00202C || pa === 0x0C00202E) && this.cpu) {
-        const f = this.bus_fieldPos(), line = Math.floor(f * 525);
-        return pa === 0x0C00202C ? (line + 1) : (Math.floor((f * 525 - line) * 858) + 1);
+        // Línea y punto actuales del VI: 525 líneas de 858 puntos en NTSC, 625 de 864 en PAL
+        const pal = this.tvMode === 1, lines = pal ? 625 : 525, dots = pal ? 864 : 858;
+        const f = this.bus_fieldPos(), line = Math.floor(f * lines);
+        return pa === 0x0C00202C ? (line + 1) : (Math.floor((f * lines - line) * dots) + 1);
       }
       return this.regs.vi[r] || 0;
     }
@@ -437,6 +453,7 @@ class GcBusBridge {
         if (!anyVi) this.regs.pi_intsr &= ~PI_INT.VI;
       } else {
         this.regs.vi[r] = store;
+        if (pa === 0x0C002000 || pa === 0x0C00200C || pa === 0x0C00200E) this.updateViTiming();
       }
       if (pa === 0x0C00201C || pa === 0x0C00201E || pa === 0x0C002000 ||
         pa === 0x0C002002 || (pa >= 0x0C002010 && pa <= 0x0C00202E)) this.bootActivity.viSet = true;

@@ -56,6 +56,14 @@ class CubeEmulator {
     const urlGx = typeof location !== "undefined" ? new URLSearchParams(location.search).get("gx") : null;
     const wantGx = urlGx || this.settings.renderer || "gpu";
     if (wantGx !== this.gfx.renderMode) this.gfx.setRenderer(wantGx);
+    // Resolución interna: "auto" = 2× con gráfica dedicada (bordes mucho más suaves, le sobra potencia) y nativa con
+    // la integrada (una Intel UHD a 2× no llega: la intro de RE4 baja al 50 %); ?res=N en la URL
+    const urlRes = typeof location !== "undefined" ? new URLSearchParams(location.search).get("res") : null;
+    const rs = urlRes || this.settings.resScale;
+    const discrete = typeof HOST_DISCRETE_GPU !== "undefined" && HOST_DISCRETE_GPU;
+    const wantRes = rs === "auto" || !rs ? (discrete ? 2 : 1) : (parseInt(rs, 10) || 1);
+    this.resScale = this.gfx.setResScale(wantRes);
+    this.gfx.pixelated = this.settings.scale === "pixel";
     // ?vtx=cpu: transformación de vértices en la CPU (depuración)
     if (typeof location !== "undefined") this.gfx.gpuVertices = new URLSearchParams(location.search).get("vtx") !== "cpu";
     // ?speed=max quita el limitador de velocidad (pruebas de rendimiento)
@@ -119,6 +127,8 @@ class CubeEmulator {
     const d = this.disc, bus = this.bus;
     await bus.init(d.reader);
     bus.setVideoStandard(d.boot.regionInfo.tvMode);
+    // Juegos PAL: la consola anuncia el modo 60 Hz (EuRGB60); los que lo admiten lo ofrecen al arrancar
+    if (d.boot.regionInfo.tvMode === 1) bus.ipl.setEuRgb60(this.settings.pal60 !== false);
     bus.viIrqEnabled = this.settings.viIrq !== false;
     const bi2Full = await d.reader.readBytes(BI2_OFFSET, BI2_FULL_SIZE);
     bus.initOsLowMem(d.bootBytes, bi2Full, d.fstBytes, d.boot, d.bi2);
@@ -184,7 +194,8 @@ class CubeEmulator {
     if (this.audio) this.audio.start();
     this.running = true;
     const now = performance.now();
-    Object.assign(this._t, { lastFrame: now, lastStat: now, lastInsns: this.cpu.totalInsns, frames: 0, copies: this.gfx.efbCopies, credit: 0 });
+    Object.assign(this._t, { lastFrame: now, lastStat: now, lastInsns: this.cpu.totalInsns, frames: 0, copies: this.gfx.efbCopies, credit: 0,
+      fields: this.bus.fieldCount, presented: this.gfx.presented });
     this.emit("state", "playing");
     this.rafId = requestAnimationFrame(this._loop);
   }
@@ -223,7 +234,9 @@ class CubeEmulator {
       if (this.speedLimit) {
         // Limitador a velocidad real: como mucho las instrucciones que la consola ejecuta en el tiempo transcurrido.
         // Sin él, las escenas ligeras iban por encima del 100 % y la velocidad del juego subía y bajaba.
-        const lim = CPU_CLOCK_HZ * 0.05;
+        // El crédito acumulado se limita a ~1,5 frames: tras un tramo lento la emulación no "recupera" el tiempo
+        // perdido corriendo por encima del 100 % (antes llegaba a 106-110 % en escenas ligeras).
+        const lim = CPU_CLOCK_HZ * 0.025;
         t.credit = Math.max(-lim, Math.min(lim, (t.credit || 0) + CPU_CLOCK_HZ * Math.min(dt, 50) / 1000));
         if (t.credit > 0) { const i0 = cpu.totalInsns; cpu.runTimeBudget(budget, t.credit); t.credit -= cpu.totalInsns - i0; }
       } else cpu.runTimeBudget(budget);
@@ -234,12 +247,14 @@ class CubeEmulator {
       t.emaRender = t.emaRender * 0.9 + (performance.now() - r0) * 0.1;
       t.frames++;
 
-      if (now - t.lastStat >= 500) {
+      if (now - t.lastStat >= 1000) {
         const sec = (now - t.lastStat) / 1000;
         const insns = cpu.totalInsns - t.lastInsns;
+        const fields = this.bus.fieldCount - (t.fields || 0), hz = CPU_CLOCK_HZ / this.bus.insnsPerField;
         this.stats = {
-          fps: Math.round(t.frames / sec),
-          gameFps: Math.round((gfx.efbCopies - (t.copies || 0)) / sec),
+          fps: Math.round(t.frames / sec),                                   // refrescos del monitor
+          vps: Math.round(fields / sec), hz: Math.round(hz),                 // campos de vídeo: 60 (o 50 PAL) = 100 %
+          gameFps: Math.round((gfx.presented - (t.presented || 0)) / sec),   // imágenes distintas que se ven por segundo
           mips: insns / sec / 1e6,
           speedPct: insns / sec / CPU_CLOCK_HZ * 100,
           hasVideo, mode: gfx.modeLabel, tris: gfx.trisThisFrame, dropped: gfx.trisDropped,
@@ -247,7 +262,7 @@ class CubeEmulator {
           cacheRate: (cpu.cacheHits + cpu.cacheMisses) ? cpu.cacheHits / (cpu.cacheHits + cpu.cacheMisses) : 0,
           boot: this.bootStage()
         };
-        t.copies = gfx.efbCopies;
+        t.copies = gfx.efbCopies; t.fields = this.bus.fieldCount; t.presented = gfx.presented;
         t.lastStat = now; t.lastInsns = cpu.totalInsns; t.frames = 0;
         this.emit("stats", this.stats);
       }

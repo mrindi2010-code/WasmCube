@@ -1,6 +1,6 @@
 # WasmCube: estado y plan de acción
 
-Repositorio público `mrindi2010-code/WasmCube`, rama `main`. Versión 1.1.2 (archivo único: `node build/build.mjs`).
+Repositorio público `mrindi2010-code/WasmCube`, rama `main`. Versión 1.2.0 (archivo único: `npm run build`; pruebas: `npm test`).
 Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documentación del hardware.
 
 ## Estado actual (diciembre de 2026)
@@ -19,6 +19,17 @@ Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documenta
   carga desde `data:` y, si tampoco, se usa ScriptProcessor. Avanzado → Sonido muestra qué salida se usa.
   1.1.2: con la emulación por debajo del 100 % el audio ya no baja de tono (antes se reproducía más despacio: voces
   lentas, jingles graves). Ahora se estira sin cambiar el tono (WSOLA, ventanas de 40 ms) desde ~25 % de velocidad.
+- 1.2.0:
+  - **Shader universal del TEV** (`GxHardware.uberSource`): un solo programa interpreta la configuración desde uniforms.
+    Enlazar cada programa nuevo con el vertex shader de XF costaba 0,3-1 s en ANGLE/D3D11 y congelaba el juego cada vez
+    que aparecía un efecto (RE4 con la caché de shaders vacía: 110 programas, ~25 s perdidos al llegar al pueblo; ahora 12).
+    Píxel a píxel igual que los shaders especializados (250 configuraciones aleatorias). `?uber=0` vuelve al modo anterior.
+  - **Resolución interna** 1×-4× (EFB escalado en la GPU; lecturas a la RAM bajan a 640×528) y lienzo a la resolución
+    real de la pantalla con supermuestreo al reducir.
+  - **Limitador**: el crédito se limita a ~1,5 frames (antes "recuperaba" hasta 50 ms y marcaba 106-110 %).
+    Estadísticas: VPS (campos por segundo, 60 = 100 %) y FPS = imágenes distintas mostradas por campo (antes contaba copias al XFB).
+  - **PAL60**: la SRAM anuncia EuRGB60 y la frecuencia de campo sale de la temporización del VI que programa el juego
+    (525 medias líneas = 60 Hz, 625 = 50 Hz). Sunshine EUR pregunta "60Hz mode?" y va a 30 fps / 60 VPS. VCT de PAL a 625×864.
 - Vídeos THP.
 - Velocidad (Brave sin ventana, mismo portátil con la RTX 3050 y con la Intel UHD integrada):
   - Sunshine, aeropuerto: 95-103 % en las dos gráficas.
@@ -62,7 +73,11 @@ Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documenta
     cada frame (era el 13 % del tiempo).
   - Hecho (1.1.0): los decodificadores de vértices procesan el lote entero en un bucle con las bases de los arrays
     fuera (RE4 empuja ~2,2 M vértices/s), y psq_l rápido también desde la caché bloqueada y con tipos cuantizados.
-  - Siguiente paso de vértices: un formato compacto en vez de 176 bytes por vértice (`bufferData` ~5 % en RE4).
+  - Siguiente paso de vértices: un formato compacto en vez de 176 bytes por vértice (`bufferData` ~6,5 % y el
+    decodificador ~12 % del perfil de RE4 en juego).
+  - Perfil de RE4 en juego (1.2.0, RTX 3050): bloques del JIT + despachador ~45 %, decodificar vértices ~12 %,
+    llamadas WebGL ~15 %. Para el 100 % en juego (30 fps) hace falta ~1,6× más: el siguiente gran paso es un JIT a
+    WebAssembly (registros en locales, sin pasar por objetos JS) o reducir instrucciones por bloque.
   - Los "12-18 fps" en partida: Sunshine PAL va a 25 fps reales como máximo y RE4 a 30; además, tras cargar
     un estado el JIT tarda unos segundos en calentar. Con los cambios: Sunshine ~100 % estable (24-26 fps).
   - JIT: enlace directo dentro del código compilado, quitar comprobaciones por instrucción y registrar las variables locales de los registros.
@@ -98,11 +113,10 @@ Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documenta
 - RE4: al elegir "Retry" hay ~5 s en negro y un tirón de ~2 s al aparecer la escena (probablemente shaders). Alguna vez
   se quedaba esperando el "draw done" del PE; puede que fuera el mismo fallo de la FPU: vigilar.
 - Sunshine: el cuadro negro sobre la cabeza de Mario ya no aparece (Intel y RTX, escena y partida).
-- Resolución interna mayor que 640×528 (escalar la EFB en la GPU).
 - Pruebas: ampliar `tests/` con estados guardados de escenas conocidas para comparar imágenes en CI.
 
 ## Cómo probar
 - Servidor: `python -m http.server 8765` en la raíz.
 - Abrir `index.html?iso=ISO/<archivo>.iso&gx=gpu|soft|compare` (y `&vtx=cpu` para transformar en la CPU).
-- Pruebas: `node tests/core.test.js`, `gpu.test.js`, `vtx.test.js`, `jit.test.js` (unos 8 s), `memcard.test.js`, `savestate.test.js` y `launcher.smoke.js`.
+- Pruebas: `npm test` (todas). El flujo de GitHub Actions (pruebas + build en cada push) está listo en local pero no subido: el token de la terminal no tiene permiso `workflow`.
 - Sin ventana: `tests/run-iso.js` prepara la tarjeta igual que la app (formateada y con el flash ID). `CARD=<ruta.raw>` la carga y la guarda al terminar.

@@ -20,7 +20,7 @@ const RAW_MAX = 65536;
 
 class GxHardware {
   constructor(gl, W, H) {
-    this.gl = gl; this.W = W; this.H = H;
+    this.gl = gl; this.W = W; this.H = H; this.S = 1;     // S = resolución interna (EFB de W·S × H·S)
     this.parallel = gl.getExtension("KHR_parallel_shader_compile");
     this.ok = false; this.error = "";
     this.progs = new Map(); this.samplers = new Map(); this.texByData = new Map();
@@ -28,11 +28,15 @@ class GxHardware {
     this.rawVerts = new Float32Array(RAW_FLOATS * RAW_MAX); this.rawIdx = new Uint32Array(RAW_MAX * 3); this.nr = 0; this.ni = 0;
     this.xfWords = null; this.xfF32 = null; this.mtxVer = 0; this.xfDirty = 0x1FFFF; this.rawOk = false; this.rawStride = RAW_FLOATS;
     this.cur = null; this.draws = 0; this.frame = 0; this.xfbs = new Map(); this.copies = new Map();
+    // Shader universal del TEV (?uber=0 vuelve a un programa por configuración) y caché de texturas por unidad
+    this.useUber = typeof location === "undefined" || new URLSearchParams(location.search).get("uber") !== "0";
+    this.uberCache = new Map(); this.unitTex = new Array(8).fill(null); this.unitSmp = new Array(8).fill(undefined);
     try { this.init(); this.ok = true; } catch (e) { this.error = String(e && e.message || e); console.warn("GX GPU no disponible:", e); }
   }
 
-  init() {
-    const gl = this.gl, W = this.W, H = this.H;
+  /* Texturas del EFB (color, Z entera y profundidad) al tamaño de la resolución interna. */
+  makeEfb() {
+    const gl = this.gl, W = this.W * this.S, H = this.H * this.S;
     const mkTex = (ifmt, fmt, type) => {
       const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
@@ -50,8 +54,71 @@ class GxHardware {
     const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
     if (status !== gl.FRAMEBUFFER_COMPLETE) throw new Error("framebuffer incompleto 0x" + status.toString(16));
     gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+    gl.disable(gl.SCISSOR_TEST); gl.colorMask(true, true, true, true); gl.depthMask(true);
     gl.clearBufferfv(gl.COLOR, 0, [0, 0, 0, 1]); gl.clearBufferuiv(gl.COLOR, 1, [HW_ZMAX, 0, 0, 0]);
     gl.clearBufferfv(gl.DEPTH, 0, [1]);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    this.invalidateUnits();
+  }
+
+  /* Cambia la resolución interna (1 = nativa 640×528). Lo que había en el EFB se conserva escalado; los XFB
+   * de la GPU se rehacen en la siguiente copia. Devuelve la escala aplicada. */
+  setScale(k) {
+    k = Math.max(1, Math.min(4, k | 0));
+    const gl = this.gl, max = gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) | 0;
+    while (k > 1 && (this.W * k > max || this.H * k > max)) k--;
+    if (k === this.S || !this.ok) return this.S;
+    this.flush();
+    const old = { c: this.colorTex, z: this.zTex, d: this.depthRb, f: this.fbo, S: this.S };
+    this.S = k;
+    this.makeEfb();
+    // Copia escalada del contenido anterior (color y Z), para que el cambio en marcha no deje un frame negro
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, old.f); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.fbo);
+    gl.readBuffer(gl.COLOR_ATTACHMENT0); gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.NONE]);
+    gl.blitFramebuffer(0, 0, this.W * old.S, this.H * old.S, 0, 0, this.W * k, this.H * k, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    gl.readBuffer(gl.COLOR_ATTACHMENT1); gl.drawBuffers([gl.NONE, gl.COLOR_ATTACHMENT1]);
+    gl.blitFramebuffer(0, 0, this.W * old.S, this.H * old.S, 0, 0, this.W * k, this.H * k, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    gl.blitFramebuffer(0, 0, this.W * old.S, this.H * old.S, 0, 0, this.W * k, this.H * k, gl.DEPTH_BUFFER_BIT, gl.NEAREST);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo); gl.readBuffer(gl.COLOR_ATTACHMENT0); gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+    gl.deleteTexture(old.c); gl.deleteTexture(old.z); gl.deleteRenderbuffer(old.d); gl.deleteFramebuffer(old.f);
+    for (const x of this.xfbs.values()) { gl.deleteTexture(x.tex); gl.deleteFramebuffer(x.fbo); }
+    this.xfbs.clear();
+    this.restoreDefault();
+    return k;
+  }
+
+  /* Framebuffers a resolución nativa (640×528) para leer el EFB a la RAM o subirlo desde ella con S > 1. */
+  native() {
+    if (this.nat) return this.nat;
+    const gl = this.gl, W = this.W, H = this.H, n = {};
+    const mk = (ifmt, fmt, type) => {
+      const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texImage2D(gl.TEXTURE_2D, 0, ifmt, W, H, 0, fmt, type, null);
+      const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+      return { t, f };
+    };
+    const c = mk(gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE), z = mk(gl.R32UI, gl.RED_INTEGER, gl.UNSIGNED_INT);
+    n.cTex = c.t; n.cFbo = c.f; n.zTex = z.t; n.zFbo = z.f;
+    gl.bindTexture(gl.TEXTURE_2D, null); this.invalidateUnits();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
+    return (this.nat = n);
+  }
+  /* Baja las filas [y0, y0+h) del EFB escalado al framebuffer nativo indicado (adjunto 0 = color, 1 = Z). */
+  downsample(att, y0, h) {
+    const gl = this.gl, S = this.S, n = this.native();
+    gl.disable(gl.SCISSOR_TEST);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.fbo); gl.readBuffer(att ? gl.COLOR_ATTACHMENT1 : gl.COLOR_ATTACHMENT0);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, att ? n.zFbo : n.cFbo);
+    gl.blitFramebuffer(0, y0 * S, this.W * S, (y0 + h) * S, 0, y0, this.W, y0 + h, gl.COLOR_BUFFER_BIT, att ? gl.NEAREST : gl.LINEAR);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.fbo); gl.readBuffer(gl.COLOR_ATTACHMENT0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, att ? n.zFbo : n.cFbo);
+  }
+
+  init() {
+    const gl = this.gl;
+    this.makeEfb();
 
     this.vbo = gl.createBuffer(); this.vao = gl.createVertexArray();
     gl.bindVertexArray(this.vao); gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
@@ -88,6 +155,12 @@ class GxHardware {
     if (this.rawVs) this.rawOk = !!this.program([{ cenv: 0x8fff0, aenv: 0x8ffc0, usesTex: false, usesRas: false, kc: 0, ka: 0, map: 0, coord: 0, chan: 0 }], [], [[0, 1, 2, 3], [0, 1, 2, 3], [0, 1, 2, 3], [0, 1, 2, 3]],
       { alpha: 0x3F0000, zmode: 0, blend: 0x18, dstAlpha: 0, pixFmt: 0, zEarly: 0 }, "test", true, true);
     else console.warn("GX GPU: vértices en la CPU:", this.error);
+    // El shader universal se compila ya, en segundo plano: suele estar listo antes de que el juego dibuje
+    if (this.useUber) {
+      this.uberSrc = GxHardware.uberSource();
+      if (this.rawOk) this.program(null, null, null, null, "#uber", true, false, this.uberSrc);
+      this.program(null, null, null, null, "#uber", false, false, this.uberSrc);
+    }
   }
 
   /* ---------------- Shaders ---------------- */
@@ -359,6 +432,146 @@ void main(){
     return L.join("\n");
   }
 
+  /* Shader "universal" del TEV: una sola versión que interpreta la configuración (etapas, entradas, swaps,
+   * prueba alfa, niebla…) desde uniforms en vez de generar un programa por configuración. Enlazar cada
+   * programa nuevo con el vertex shader de XF cuesta 0,3-1 s en ANGLE/D3D11 y congelaba el juego cada vez
+   * que aparecía un efecto; así solo se compila una vez (y el navegador lo guarda en su caché de disco).
+   * Las fórmulas son las mismas, entero a entero, que las de fragmentSource. Las etapas con texturas
+   * indirectas siguen usando el programa especializado. */
+  static uberSource() {
+    let s = `#version 300 es
+precision highp float;precision highp int;
+in vec4 vC0;in vec4 vC1;in float vZw;in float vIw;
+`;
+    for (let c = 0; c < 8; c++) s += `in vec3 vT${c};uniform highp sampler2D uS${c};\n`;
+    s += `uniform int R[16];uniform int K[16];uniform float uConstA;uniform vec3 uFog;uniform vec3 uFogC;
+uniform highp uvec4 uSt[16];uniform int uN;uniform ivec4 uSw[4];uniform int uProj;uniform ivec4 uPE;
+layout(location=0) out vec4 oC;layout(location=1) out uint oZ;
+ivec4 G0,G1,G2,G3;ivec4 TX;ivec4 RS;ivec4 KK;
+// Sin arrays con índice variable (en gráficas integradas van a memoria lenta): selección con ternarios
+ivec4 GR(int i){return i<2?(i==0?G0:G1):(i==2?G2:G3);}
+int cmpI(ivec4 v,int i){return i<2?(i==0?v.x:v.y):(i==2?v.z:v.w);}
+ivec4 swz(ivec4 v,ivec4 sw){return ivec4(cmpI(v,sw.x),cmpI(v,sw.y),cmpI(v,sw.z),cmpI(v,sw.w));}
+vec3 VT(int c){return c<4?(c<2?(c==0?vT0:vT1):(c==2?vT2:vT3)):(c<6?(c==4?vT4:vT5):(c==6?vT6:vT7));}
+vec2 TCo(int c){vec3 v=VT(c);vec2 t=v.xy;if(((uProj>>c)&1)!=0&&v.z!=0.0)t/=v.z;return t;}
+ivec4 smp(int m,vec2 t,vec2 dx,vec2 dy){
+  vec4 c;
+  if(m<4){if(m<2){if(m==0)c=textureGrad(uS0,t,dx,dy);else c=textureGrad(uS1,t,dx,dy);}else{if(m==2)c=textureGrad(uS2,t,dx,dy);else c=textureGrad(uS3,t,dx,dy);}}
+  else{if(m<6){if(m==4)c=textureGrad(uS4,t,dx,dy);else c=textureGrad(uS5,t,dx,dy);}else{if(m==6)c=textureGrad(uS6,t,dx,dy);else c=textureGrad(uS7,t,dx,dy);}}
+  return ivec4(c*255.0+0.5);}
+int ksel(int sel,int comp){
+  if(sel<8)return (255*(8-sel)+4)>>3;
+  if(sel>=12&&sel<=15)return K[(sel-12)*4+comp];
+  if(sel>=16)return K[((sel-16)&3)*4+((sel-16)>>2)];
+  return 0;}
+ivec3 cin(int s){
+  if(s<8){ivec4 r=GR(s>>1);return (s&1)==1?ivec3(r.a):r.rgb;}
+  if(s<12){ivec4 r=s<10?TX:RS;return (s&1)==1?ivec3(r.a):r.rgb;}
+  if(s==12)return ivec3(255);if(s==13)return ivec3(128);if(s==14)return KK.rgb;return ivec3(0);}
+int ain(int s){
+  if(s<4)return GR(s).a;if(s==4)return TX.a;if(s==5)return RS.a;if(s==6)return KK.a;return 0;}
+int scl(int v,int sc){return sc==1?v<<1:(sc==2?v<<2:(sc==3?v>>1:v));}
+ivec3 scl3(ivec3 v,int sc){return sc==1?v<<1:(sc==2?v<<2:(sc==3?v>>1:v));}
+int pk(ivec3 a,int mode){return mode<2?a.r:(mode<4?((a.g<<8)|a.r):((a.b<<16)|(a.g<<8)|a.r));}
+bool acmp(int fn,int a,int b){
+  if(fn==0)return false;if(fn==1)return a<b;if(fn==2)return a==b;if(fn==3)return a<=b;
+  if(fn==4)return a>b;if(fn==5)return a!=b;if(fn==6)return a>=b;return true;}
+void main(){
+  ivec4 CH0=clamp(ivec4(vC0+0.5),0,255),CH1=clamp(ivec4(vC1+0.5),0,255);
+  // Derivadas de las 8 coordenadas fuera de cualquier rama (textureGrad dentro del bucle)
+  vec2 t0=TCo(0),t1=TCo(1),t2=TCo(2),t3=TCo(3),t4=TCo(4),t5=TCo(5),t6=TCo(6),t7=TCo(7);
+  vec2 x0=dFdx(t0),x1=dFdx(t1),x2=dFdx(t2),x3=dFdx(t3),x4=dFdx(t4),x5=dFdx(t5),x6=dFdx(t6),x7=dFdx(t7);
+  vec2 y0=dFdy(t0),y1=dFdy(t1),y2=dFdy(t2),y3=dFdy(t3),y4=dFdy(t4),y5=dFdy(t5),y6=dFdy(t6),y7=dFdy(t7);
+  G0=ivec4(R[0],R[1],R[2],R[3]);G1=ivec4(R[4],R[5],R[6],R[7]);G2=ivec4(R[8],R[9],R[10],R[11]);G3=ivec4(R[12],R[13],R[14],R[15]);
+  TX=ivec4(255);RS=ivec4(0);KK=ivec4(0);
+  int lastC=0,lastA=0;
+  for(int s=0;s<16;s++){
+    if(s>=uN)break;
+    uvec4 S=uSt[s];int ce=int(S.x),ae=int(S.y),inf=int(S.z);
+    if(((inf>>6)&1)!=0){
+      int m=inf&7,c=(inf>>3)&7;
+      vec2 tc=c<4?(c<2?(c==0?t0:t1):(c==2?t2:t3)):(c<6?(c==4?t4:t5):(c==6?t6:t7));
+      vec2 dx=c<4?(c<2?(c==0?x0:x1):(c==2?x2:x3)):(c<6?(c==4?x4:x5):(c==6?x6:x7));
+      vec2 dy=c<4?(c<2?(c==0?y0:y1):(c==2?y2:y3)):(c<6?(c==4?y4:y5):(c==6?y6:y7));
+      TX=swz(smp(m,tc,dx,dy),uSw[(ae>>2)&3]);
+    }
+    if(((inf>>10)&1)!=0){int ch=(inf>>7)&7;RS=ch<2?swz(ch==0?CH0:CH1,uSw[ae&3]):ivec4(0);}
+    int kc=(inf>>11)&31,ka=(inf>>16)&31;
+    KK=ivec4(ksel(kc,0),ksel(kc,1),ksel(kc,2),ksel(ka,3));
+    int cBias=(ce>>16)&3,cOp=(ce>>18)&1,cCl=(ce>>19)&1,cSc=(ce>>20)&3,cDst=(ce>>22)&3;
+    ivec3 D=cin(ce&15),C3=cin((ce>>4)&15),B=cin((ce>>8)&15),A=cin((ce>>12)&15);
+    ivec3 v;
+    if(cBias!=3){
+      ivec3 c8=C3&255,c9=c8+(c8>>7);ivec3 l=((A&255)*(256-c9)+(B&255)*c9)>>8;
+      v=cOp==1?D-l:D+l;if(cBias==1)v+=128;else if(cBias==2)v-=128;v=scl3(v,cSc);
+    }else{
+      int mode=(cSc<<1)|cOp;ivec3 a8=A&255,b8=B&255;bvec3 cond;
+      if(mode>=6)cond=mode==6?greaterThan(a8,b8):equal(a8,b8);
+      else{int pa=pk(a8,mode),pb=pk(b8,mode);bool k=(mode&1)==1?pa==pb:pa>pb;cond=bvec3(k);}
+      v=D+ivec3(cond)*(C3&255);
+    }
+    v=cCl==1?clamp(v,0,255):clamp(v,-1024,1023);
+    int aBias=(ae>>16)&3,aOp=(ae>>18)&1,aCl=(ae>>19)&1,aSc=(ae>>20)&3,aDst=(ae>>22)&3;
+    int ad=ain((ae>>4)&7),ac=ain((ae>>7)&7),ab=ain((ae>>10)&7),aa=ain((ae>>13)&7);
+    int va;
+    if(aBias!=3){
+      int c8=ac&255,c9=c8+(c8>>7);int l=((aa&255)*(256-c9)+(ab&255)*c9)>>8;
+      va=aOp==1?ad-l:ad+l;if(aBias==1)va+=128;else if(aBias==2)va-=128;va=scl(va,aSc);
+    }else{
+      bool k=aOp==1?(aa&255)==(ab&255):(aa&255)>(ab&255);va=ad+(k?(ac&255):0);
+    }
+    va=aCl==1?clamp(va,0,255):clamp(va,-1024,1023);
+    if(cDst==0)G0.rgb=v;else if(cDst==1)G1.rgb=v;else if(cDst==2)G2.rgb=v;else G3.rgb=v;
+    if(aDst==0)G0.a=va;else if(aDst==1)G1.a=va;else if(aDst==2)G2.a=va;else G3.a=va;
+    lastC=cDst;lastA=aDst;
+  }
+  ivec3 f=clamp(GR(lastC).rgb,0,255);int fA=clamp(GR(lastA).a,0,255);
+  int al=uPE.x;int aRef0=al&255,aRef1=(al>>8)&255,aC0=(al>>16)&7,aC1=(al>>19)&7,aLog=(al>>22)&3;
+  bool e0=acmp(aC0,fA,aRef0),e1=acmp(aC1,fA,aRef1);
+  bool pass=aLog==0?(e0&&e1):(aLog==1?(e0||e1):(aLog==2?(e0!=e1):(e0==e1)));
+  if(!pass)discard;
+  float zl=floor(vZw/vIw);zl=clamp(zl,0.0,16777215.0);gl_FragDepth=zl/16777215.0;oZ=uint(zl);
+  int fog=uPE.w;
+  if(fog!=0){
+    int type=fog&7;float zs=zl/16777216.0;float ze;
+    if(((fog>>3)&1)!=0)ze=uFog.x*zs;else{float den=uFog.y-zs;ze=abs(den)>1e-9?uFog.x/den:1e9;}
+    float ff=clamp(ze-uFog.z,0.0,1.0);
+    if(type==4)ff=1.0-exp2(-8.0*ff);else if(type==5)ff=1.0-exp2(-8.0*ff*ff);
+    else if(type==6)ff=exp2(-8.0*(1.0-ff));else if(type==7)ff=exp2(-8.0*(1.0-ff)*(1.0-ff));
+    int fi=int(ff*256.0+0.5);ivec3 fc=ivec3(uFogC);
+    f=(f*(256-fi)+fc*fi)>>8;
+  }
+  int bl=uPE.y;bool blendEn=(bl&1)!=0,sub=((bl>>11)&1)!=0,logicEn=((bl>>1)&1)!=0;int lop=(bl>>12)&15;
+  if(!blendEn&&!sub&&logicEn){
+    if(lop==0){f=ivec3(0);fA=0;}else if(lop==15){f=ivec3(255);fA=255;}else if(lop==12){f=255-f;fA=255-fA;}
+  }
+  int dA=uPE.z;if((dA&0x100)!=0&&!blendEn&&!sub)fA=dA&255;
+  oC=vec4(vec3(f),float(fA))/255.0;if(uConstA>=0.0)oC.a=uConstA;
+}`;
+    return s;
+  }
+
+  /* Uniforms del shader universal para una configuración (se guardan por clave). */
+  uberUniforms(key, stages, coordProj, swaps, pe) {
+    let U = this.uberCache.get(key);
+    if (U) return U;
+    const st = new Uint32Array(64), sw = new Int32Array(16);
+    stages.forEach((t, i) => {
+      st[i * 4] = t.cenv >>> 0; st[i * 4 + 1] = t.aenv >>> 0;
+      st[i * 4 + 2] = (t.map & 7) | ((t.coord & 7) << 3) | ((t.usesTex ? 1 : 0) << 6) | ((t.chan & 7) << 7) |
+        ((t.usesRas ? 1 : 0) << 10) | ((t.kc & 31) << 11) | ((t.ka & 31) << 16);
+    });
+    for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) sw[i * 4 + j] = swaps[i][j];
+    let proj = 0;
+    for (let c = 0; c < 8; c++) if (coordProj[c]) proj |= 1 << c;
+    const maps = [];
+    for (const t of stages) if (t.usesTex && !maps.includes(t.map)) maps.push(t.map);
+    U = { st, sw, n: stages.length, proj, pe: new Int32Array([pe.alpha | 0, pe.blend | 0, pe.dstAlpha | 0, pe.fog | 0]), maps };
+    if (this.uberCache.size > 4000) this.uberCache.clear();
+    this.uberCache.set(key, U);
+    return U;
+  }
+
   compile(type, src) {
     const gl = this.gl, sh = gl.createShader(type);
     gl.shaderSource(sh, src); gl.compileShader(sh);
@@ -367,7 +580,7 @@ void main(){
   }
 
   /* Programa (con caché) para una configuración. Devuelve null si no compila. */
-  program(stages, coordProj, swaps, pe, key, raw, sync) {
+  program(stages, coordProj, swaps, pe, key, raw, sync, src) {
     key = (raw ? "R" : "P") + key;
     let p = this.progs.get(key);
     if (p !== undefined) return p && p.pending ? this.finishProgram(key, p) : p;
@@ -380,7 +593,7 @@ void main(){
     // KHR_parallel_shader_compile se compila en segundo plano: mientras tanto esos dibujos se saltan
     // (unos pocos frames) en vez de congelar el juego.
     const fs = gl.createShader(gl.FRAGMENT_SHADER);
-    gl.shaderSource(fs, GxHardware.fragmentSource(stages, coordProj, swaps, pe)); gl.compileShader(fs);
+    gl.shaderSource(fs, src || GxHardware.fragmentSource(stages, coordProj, swaps, pe)); gl.compileShader(fs);
     const prog = gl.createProgram();
     gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog);
     p = { pending: true, prog, fs, raw: !!raw };
@@ -398,7 +611,8 @@ void main(){
     let out = null;
     if (gl.getProgramParameter(prog, gl.LINK_STATUS)) {
       out = { prog, uR: gl.getUniformLocation(prog, "R"), uK: gl.getUniformLocation(prog, "K"), uHalf: gl.getUniformLocation(prog, "uHalf"), uConstA: gl.getUniformLocation(prog, "uConstA"), uS: [], uFog: gl.getUniformLocation(prog, "uFog"), uFogC: gl.getUniformLocation(prog, "uFogC"),
-        raw: p.raw, uScOff: gl.getUniformLocation(prog, "uScOff"), uXF: gl.getUniformLocation(prog, "uXF"), uPM: gl.getUniformLocation(prog, "uPM"), uNM: gl.getUniformLocation(prog, "uNM"), mtxVer: -1, uIM: gl.getUniformLocation(prog, "uIM") };
+        raw: p.raw, uScOff: gl.getUniformLocation(prog, "uScOff"), uXF: gl.getUniformLocation(prog, "uXF"), uPM: gl.getUniformLocation(prog, "uPM"), uNM: gl.getUniformLocation(prog, "uNM"), mtxVer: -1, uIM: gl.getUniformLocation(prog, "uIM"),
+        uSt: gl.getUniformLocation(prog, "uSt"), uN: gl.getUniformLocation(prog, "uN"), uSw: gl.getUniformLocation(prog, "uSw"), uProj: gl.getUniformLocation(prog, "uProj"), uPE: gl.getUniformLocation(prog, "uPE"), uberU: null };
       gl.useProgram(prog);
       if (out.uXF) gl.uniform1i(out.uXF, 8);
       for (let m = 0; m < 8; m++) { const loc = gl.getUniformLocation(prog, "uS" + m); if (loc) { gl.uniform1i(loc, m); out.uS.push(m); } }
@@ -415,18 +629,24 @@ void main(){
   /* ---------------- Estado de dibujo ---------------- */
   /* Fija el estado del próximo lote (el anterior ya se vació). `units` = texUnits de gpu.js. */
   setState(key, stages, coordProj, swaps, pe, units, sc, R, K, raw, cull, scOffX, scOffY) {
-    const prog = this.program(stages, coordProj, swaps, pe, key, raw && this.rawOk);
+    let prog = null, U = null;
+    if (this.useUber && !pe.ind) {
+      prog = this.program(null, null, null, null, "#uber", raw && this.rawOk, false, this.uberSrc || (this.uberSrc = GxHardware.uberSource()));
+      if (prog) U = this.uberUniforms(key, stages, coordProj, swaps, pe);
+    }
+    if (!prog) prog = this.program(stages, coordProj, swaps, pe, key, raw && this.rawOk);
     if (!prog) { this.cur = null; return false; }
     const blend = pe.blend, hasDstAlpha = pe.pixFmt === 1;
     const zEn = pe.zmode & 1, zUpd = zEn && ((pe.zmode >>> 4) & 1);
     const logicNoop = !(blend & 1) && !((blend >>> 11) & 1) && ((blend >>> 1) & 1) && ((blend >>> 12) & 15) === 5;
     const colUpd = !logicNoop && ((blend >>> 3) & 1), alpUpd = !logicNoop && ((blend >>> 4) & 1) && hasDstAlpha;
     const tex = [];
-    for (const m of prog.uS) tex.push(m, units[m]);
+    if (U) for (const m of U.maps) tex.push(m, units[m]);
+    else for (const m of prog.uS) tex.push(m, units[m]);
     // Alfa de destino constante con mezcla: el hardware la escribe después de mezclar → segunda pasada solo de alfa
     const constA = (pe.dstAlpha & 0x100) && alpUpd && ((blend & 1) || ((blend >>> 11) & 1)) ? (pe.dstAlpha & 255) / 255 : -1;
     this.cur = { prog, pe, hasDstAlpha, constA, zEn, zUpd, colUpd, alpUpd, tex, sc: { x0: sc.x0, y0: sc.y0, x1: sc.x1, y1: sc.y1 }, R, K,
-      raw: prog.raw, cull: cull | 0, scOffX: scOffX | 0, scOffY: scOffY | 0 };
+      raw: prog.raw, cull: cull | 0, scOffX: scOffX | 0, scOffY: scOffY | 0, U };
     return true;
   }
 
@@ -476,6 +696,7 @@ void main(){
     let e = this.texByData.get(data);
     if (!e || e.nl !== nl) {
       if (e) gl.deleteTexture(e.t);
+      this.invalidateUnits();
       const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
       let bytes = 0;
@@ -518,7 +739,7 @@ void main(){
   bindEfb() {
     const gl = this.gl;
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
-    gl.viewport(0, 0, this.W, this.H);
+    gl.viewport(0, 0, this.W * this.S, this.H * this.S);
   }
 
   /* Pinta el lote acumulado con el estado actual. */
@@ -532,14 +753,31 @@ void main(){
     gl.uniform1iv(p.uR, cur.R); gl.uniform1iv(p.uK, cur.K); gl.uniform2f(p.uHalf, this.W / 2, this.H / 2);
     if (p.uIM && cur.IM) gl.uniform1fv(p.uIM, cur.IM);
     if (p.uFog && cur.fog) { const f = cur.fog; gl.uniform3f(p.uFog, f[0], f[1], f[2]); gl.uniform3f(p.uFogC, f[3], f[4], f[5]); }
-    for (let i = 0; i < cur.tex.length; i += 2) {
-      const m = cur.tex[i], u = cur.tex[i + 1];
-      gl.activeTexture(gl.TEXTURE0 + m); gl.bindTexture(gl.TEXTURE_2D, this.glTexture(u));
-      gl.bindSampler(m, this.samplerFor(u));
+    const U = cur.U;
+    if (U && p.uberU !== U) {
+      // Configuración del TEV para el shader universal (solo cuando cambia)
+      p.uberU = U;
+      gl.uniform4uiv(p.uSt, U.st); gl.uniform1i(p.uN, U.n); gl.uniform4iv(p.uSw, U.sw); gl.uniform1i(p.uProj, U.proj); gl.uniform4iv(p.uPE, U.pe);
     }
+    const ut = this.unitTex;
+    for (let i = 0; i < cur.tex.length; i += 2) {
+      const m = cur.tex[i], u = cur.tex[i + 1], t = this.glTexture(u), smp = this.samplerFor(u);
+      if (ut[m] !== t) { gl.activeTexture(gl.TEXTURE0 + m); gl.bindTexture(gl.TEXTURE_2D, t); ut[m] = t; }
+      if (this.unitSmp[m] !== smp) { gl.bindSampler(m, smp); this.unitSmp[m] = smp; }
+    }
+    if (U) {
+      // El shader universal declara las 8 unidades: las que no usa esta configuración, con la textura blanca
+      // (así nunca queda enlazada la Z entera de una copia ni el propio EFB)
+      for (let m = 0; m < 8; m++) if (!U.maps.includes(m) && ut[m] !== this.white) {
+        gl.activeTexture(gl.TEXTURE0 + m); gl.bindTexture(gl.TEXTURE_2D, this.white); ut[m] = this.white;
+        if (this.unitSmp[m] !== null) { gl.bindSampler(m, null); this.unitSmp[m] = null; }
+      }
+    }
+    gl.activeTexture(gl.TEXTURE0);
     // Scissor
     const sc = cur.sc;
-    gl.enable(gl.SCISSOR_TEST); gl.scissor(sc.x0, sc.y0, Math.max(0, sc.x1 - sc.x0 + 1), Math.max(0, sc.y1 - sc.y0 + 1));
+    const S = this.S;
+    gl.enable(gl.SCISSOR_TEST); gl.scissor(sc.x0 * S, sc.y0 * S, Math.max(0, sc.x1 - sc.x0 + 1) * S, Math.max(0, sc.y1 - sc.y0 + 1) * S);
     // Profundidad
     if (cur.zEn) { gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.NEVER + ((pe.zmode >>> 1) & 7)); gl.depthMask(!!cur.zUpd); }
     else gl.disable(gl.DEPTH_TEST);
@@ -606,7 +844,7 @@ void main(){
     this.flush();
     const gl = this.gl;
     this.bindEfb();
-    gl.enable(gl.SCISSOR_TEST); gl.scissor(sx, sy, w, h);
+    gl.enable(gl.SCISSOR_TEST); gl.scissor(sx * this.S, sy * this.S, w * this.S, h * this.S);
     gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
     if (color || alpha) {
       gl.colorMask(!!color, !!color, !!color, !!alpha);
@@ -624,16 +862,18 @@ void main(){
   readColor(efb8, y0, h) {
     this.flush();
     const gl = this.gl;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
-    gl.readBuffer(gl.COLOR_ATTACHMENT0);
+    if (this.S > 1) this.downsample(0, y0, h);
+    else { gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo); gl.readBuffer(gl.COLOR_ATTACHMENT0); }
     gl.readPixels(0, y0, this.W, h, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(efb8.buffer, efb8.byteOffset + y0 * this.W * 4, this.W * h * 4));
+    if (this.S > 1) gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
   }
   readDepth(zbuf, y0, h) {
     this.flush();
     const gl = this.gl, tmp = new Uint32Array(this.W * h * 4);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
-    gl.readBuffer(gl.COLOR_ATTACHMENT1);
+    if (this.S > 1) this.downsample(1, y0, h);
+    else { gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo); gl.readBuffer(gl.COLOR_ATTACHMENT1); }
     gl.readPixels(0, y0, this.W, h, gl.RGBA_INTEGER, gl.UNSIGNED_INT, tmp);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
     gl.readBuffer(gl.COLOR_ATTACHMENT0);
     for (let i = 0, o = y0 * this.W; i < this.W * h; i++) zbuf[o + i] = tmp[i * 4];
   }
@@ -641,6 +881,19 @@ void main(){
   uploadColor(efb8) {
     this.flush();
     const gl = this.gl;
+    this.invalidateUnits();
+    if (this.S > 1) {
+      const n = this.native();
+      gl.bindTexture(gl.TEXTURE_2D, n.cTex);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, this.W, this.H, gl.RGBA, gl.UNSIGNED_BYTE, efb8);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.disable(gl.SCISSOR_TEST); gl.colorMask(true, true, true, true);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, n.cFbo); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.fbo);
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.NONE]);
+      gl.blitFramebuffer(0, 0, this.W, this.H, 0, 0, this.W * this.S, this.H * this.S, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo); gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+      return;
+    }
     gl.bindTexture(gl.TEXTURE_2D, this.colorTex);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, this.W, this.H, gl.RGBA, gl.UNSIGNED_BYTE, efb8);
     gl.bindTexture(gl.TEXTURE_2D, null);
@@ -652,13 +905,17 @@ void main(){
     this.flush();
     const gl = this.gl;
     let x = this.xfbs.get(addr);
+    const S = this.S;
     if (!x) {
       if (this.xfbs.size >= 4) { const [k, old] = this.xfbs.entries().next().value; gl.deleteTexture(old.tex); gl.deleteFramebuffer(old.fbo); this.xfbs.delete(k); }
       x = { tex: gl.createTexture(), fbo: gl.createFramebuffer(), w: 0, h: 0, sig: 0 };
+      this.invalidateUnits();
       gl.bindTexture(gl.TEXTURE_2D, x.tex);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      // Filtro lineal: la presentación reduce o amplía esta imagen al tamaño real de la pantalla
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 720, 576, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 720 * S, 576 * S, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      x.S = S; x.tw = 720 * S; x.th = 576 * S;
       gl.bindFramebuffer(gl.FRAMEBUFFER, x.fbo);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, x.tex, 0);
       this.xfbs.set(addr, x);
@@ -667,7 +924,7 @@ void main(){
     gl.disable(gl.SCISSOR_TEST);
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.fbo); gl.readBuffer(gl.COLOR_ATTACHMENT0);
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, x.fbo); gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
-    gl.blitFramebuffer(sx, sy, sx + w, sy + h, 0, 0, x.w, x.h, gl.COLOR_BUFFER_BIT, lines !== h ? gl.LINEAR : gl.NEAREST);
+    gl.blitFramebuffer(sx * S, sy * S, (sx + w) * S, (sy + h) * S, 0, 0, x.w * S, x.h * S, gl.COLOR_BUFFER_BIT, lines !== h ? gl.LINEAR : gl.NEAREST);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
     gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
     return x;
@@ -684,9 +941,10 @@ void main(){
     const vs = "#version 300 es\nconst vec2 P[4]=vec2[](vec2(-1,-1),vec2(1,-1),vec2(-1,1),vec2(1,1));void main(){gl_Position=vec4(P[gl_VertexID],0.0,1.0);}";
     const fs = `#version 300 es
 precision highp float;precision highp int;precision highp usampler2D;
-uniform highp sampler2D uC;uniform usampler2D uZ;uniform ivec2 uOrg;uniform int uHalf,uZsrc,uAlpha,uFmt,uInt,uLayout;
+uniform highp sampler2D uC;uniform usampler2D uZ;uniform ivec2 uOrg;uniform int uHalf,uZsrc,uAlpha,uFmt,uInt,uLayout,uSc;
 out vec4 o;
-ivec4 px(ivec2 p){
+ivec4 px(ivec2 q){
+  ivec2 p=q*uSc+(uSc>>1);
   if(uZsrc==1){uint z=texelFetch(uZ,p,0).r;return ivec4(int((z>>16)&255u),int((z>>8)&255u),int(z&255u),255);}
   ivec4 c=ivec4(texelFetch(uC,p,0)*255.0+0.5);if(uAlpha==0)c.a=255;return c;}
 void main(){
@@ -712,7 +970,7 @@ void main(){
       if (!f) { console.warn("GX GPU: shader de copias", this.error); return null; }
       const prog = gl.createProgram(); gl.attachShader(prog, v); gl.attachShader(prog, f); gl.linkProgram(prog);
       if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return null;
-      const u = {}; for (const n of ["uC", "uZ", "uOrg", "uHalf", "uZsrc", "uAlpha", "uFmt", "uInt", "uLayout"]) u[n] = gl.getUniformLocation(prog, n);
+      const u = {}; for (const n of ["uC", "uZ", "uOrg", "uHalf", "uZsrc", "uAlpha", "uFmt", "uInt", "uLayout", "uSc"]) u[n] = gl.getUniformLocation(prog, n);
       gl.useProgram(prog); gl.uniform1i(u.uC, 0); gl.uniform1i(u.uZ, 1);
       return { prog, u };
     })();
@@ -729,6 +987,7 @@ void main(){
     if (e && (e.w !== ow || e.h !== oh)) { gl.deleteTexture(e.tex); gl.deleteFramebuffer(e.fbo); this.copies.delete(dst); e = null; }
     if (!e) {
       e = { tex: gl.createTexture(), fbo: gl.createFramebuffer(), w: ow, h: oh, layout, sig: 0, used: this.frame };
+      this.invalidateUnits();
       gl.bindTexture(gl.TEXTURE_2D, e.tex);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, ow, oh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       gl.bindFramebuffer(gl.FRAMEBUFFER, e.fbo);
@@ -742,9 +1001,10 @@ void main(){
     gl.useProgram(cp.prog);
     const u = cp.u;
     gl.uniform2i(u.uOrg, sx, sy); gl.uniform1i(u.uHalf, half ? 1 : 0); gl.uniform1i(u.uZsrc, isZ ? 1 : 0);
-    gl.uniform1i(u.uAlpha, hasAlpha ? 1 : 0); gl.uniform1i(u.uFmt, copyFmt); gl.uniform1i(u.uInt, intensity ? 1 : 0); gl.uniform1i(u.uLayout, layout);
+    gl.uniform1i(u.uAlpha, hasAlpha ? 1 : 0); gl.uniform1i(u.uFmt, copyFmt); gl.uniform1i(u.uInt, intensity ? 1 : 0); gl.uniform1i(u.uLayout, layout); gl.uniform1i(u.uSc, this.S);
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.colorTex); gl.bindSampler(0, null);
     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.zTex); gl.bindSampler(1, null);
+    this.invalidateUnits();
     gl.bindVertexArray(null);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.activeTexture(gl.TEXTURE0);
@@ -777,6 +1037,7 @@ void main(){
     let c = e.crops.get(k);
     if (!c) {
       c = { tex: gl.createTexture(), fbo: gl.createFramebuffer(), gen: -1 };
+      this.invalidateUnits();
       gl.bindTexture(gl.TEXTURE_2D, c.tex);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       gl.bindFramebuffer(gl.FRAMEBUFFER, c.fbo);
@@ -804,6 +1065,9 @@ void main(){
     for (const [k, e] of this.texByData) if (this.frame - e.used > 120) { gl.deleteTexture(e.t); this.texByData.delete(k); }
   }
 
+  /* Olvida qué textura/sampler hay en cada unidad (tras enlazar texturas fuera de flush). */
+  invalidateUnits() { if (this.unitTex) { this.unitTex.fill(null); this.unitSmp.fill(undefined); } }
+
   /* Deja WebGL como lo espera la presentación del XFB. */
   restoreDefault() {
     const gl = this.gl;
@@ -813,5 +1077,6 @@ void main(){
     for (let i = 0; i < 8; i++) gl.bindSampler(i, null);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindVertexArray(null);
+    this.invalidateUnits();
   }
 }

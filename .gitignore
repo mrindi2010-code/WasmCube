@@ -6,6 +6,9 @@ ISO/
 *.gcz
 *.wia
 *.ciso
+# Estados guardados y tarjetas exportadas al probar
+*.cwss
+*.raw
 .claude/
 
 # Caché local de graphify (grafo del código): no forma parte del emulador

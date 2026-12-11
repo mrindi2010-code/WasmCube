@@ -101,6 +101,16 @@
             </select>
           </label>
           <label class="field">
+            <span>Resolución</span>
+            <select id="selRes" title="Resolución interna del renderizador de la GPU: más alta = bordes suaves y texturas más definidas">
+              <option value="auto">Auto (2× con gráfica dedicada)</option>
+              <option value="1">Nativa (640×528)</option>
+              <option value="2">2× (1280×1056)</option>
+              <option value="3">3× (1920×1584)</option>
+              <option value="4">4× (2560×2112)</option>
+            </select>
+          </label>
+          <label class="field">
             <span>Imagen</span>
             <select id="selScale">
               <option value="fit">Ajustar (suave)</option>
@@ -130,9 +140,9 @@
       </section>
 
       <p class="notice small">
-        <strong>WasmCube 1.0.0:</strong> CPU con recompilador JIT, gráficos por WebGL2 (TEV, iluminación, copias EFB),
-        sonido (AX y JAudio), Memory Card, estados guardados y mandos. Todavía faltan texturas indirectas y niebla, y la
-        velocidad depende del juego y del equipo.
+        <strong>WasmCube <span id="noticeVersion"></span>:</strong> CPU con recompilador JIT, gráficos por WebGL2 (TEV, iluminación,
+        niebla, texturas indirectas, copias EFB, resolución interna hasta 4×), sonido (AX y JAudio), Memory Card, estados guardados
+        y mandos. Todavía faltan líneas y puntos, y la velocidad depende del juego y del equipo.
       </p>
     </main>
 
@@ -181,8 +191,8 @@
               <option value="high">Alto (150 ms, sin cortes)</option>
             </select>
           </label>
-          <p class="muted small">Si la emulación va por debajo del 100 %, el sonido baja un poco de tono en vez de cortarse.
-            Sin sonido algunos juegos van algo más rápido.</p>
+          <p class="muted small">Si la emulación va por debajo del 100 %, el sonido se estira sin cambiar de tono (las voces y la música
+            duran más, pero no suenan más graves). Por debajo de ~25 % se entrecorta. Sin sonido algunos juegos van algo más rápido.</p>
           <div class="kv small" id="audioInfo"></div>
         </section>
 

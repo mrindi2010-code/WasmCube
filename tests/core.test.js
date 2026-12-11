@@ -206,6 +206,24 @@ function check(name, cond, extra = "") {
   run(`for (const m of [0x80F3A001, 0x003DC160, 0x80F3C002, 0, 0x80F3A002, 0x100, 0x80F3B002, 0, 0x80F3D001, 0]) { bus.write16(0xCC005000, m >>> 16); bus.write16(0xCC005002, m & 0xFFFF); }`);
   check("DSP ucode arranca con DSP_INIT", run(`bus.read16(0xCC005004)`) === 0xDCD1 && run(`bus.read16(0xCC005006)`) === 0x0000);
 
+  // VI: la frecuencia de campo sigue a la temporización que programa el juego (PAL 625 medias líneas → 50 Hz;
+  // PAL60/NTSC 525 → 60 Hz) y la línea actual cuenta 625 líneas en PAL y 525 en NTSC
+  run(`bus.setVideoStandard(1)`);
+  const viProg = (vtr, vtoHi, vtoLo) => run(`bus.write16(0xCC002000, ${vtr}); bus.write16(0xCC00200C, ${vtoHi}); bus.write16(0xCC00200E, ${vtoLo});`);
+  viProg(0x1095, 0x17, 0x39);
+  check("VI PAL 50 Hz", run(`Math.round(CPU_CLOCK_HZ / bus.insnsPerField)`) === 50 && run(`bus.tvMode`) === 1);
+  const maxLine = () => run(`(() => { let m = 0; for (let i = 0; i < 2000; i++) { cpu.totalInsns = bus.nextFieldAt - bus.insnsPerField + i * bus.insnsPerField / 2000; m = Math.max(m, bus.read16(0xCC00202C)); } return m; })()`);
+  check("VI PAL cuenta 625 líneas", maxLine() === 625, "max=" + maxLine());
+  viProg(0x0E06, 0x13, 0x28);
+  check("VI PAL60 → 60 Hz", run(`Math.round(CPU_CLOCK_HZ / bus.insnsPerField)`) === 60 && run(`bus.tvMode`) === 0);
+  check("VI NTSC cuenta 525 líneas", maxLine() === 525, "max=" + maxLine());
+  check("SRAM EuRGB60", run(`bus.ipl.setEuRgb60(true), bus.ipl.sram[0x11] & 0x40`) === 0x40);
+  // DSP_CSR: las máscaras se pueden poner y quitar (escribir 0 en AIDINTMSK la borra)
+  run(`bus.write16(0xCC00500A, 0x0010)`);
+  const m1 = run(`bus.regs.dsp[0x0A >> 1] & 0x10`);
+  run(`bus.write16(0xCC00500A, 0x0000)`);
+  check("DSP_CSR máscara escribible", m1 === 0x10 && run(`bus.regs.dsp[0x0A >> 1] & 0x10`) === 0);
+
   console.log(`${passed} pruebas OK, ${failed} fallidas`);
   process.exit(failed ? 1 : 0);
 })();

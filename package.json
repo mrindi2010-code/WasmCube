@@ -1,0 +1,10 @@
+{
+  "name": "wasmcube",
+  "private": true,
+  "description": "Emulador de GameCube en el navegador (JavaScript + WebGL2), en un solo archivo HTML",
+  "license": "MIT",
+  "scripts": {
+    "test": "node tests/run-all.js",
+    "build": "node build/build.mjs"
+  }
+}

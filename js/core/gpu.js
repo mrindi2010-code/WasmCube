@@ -123,6 +123,7 @@ class FlipperWebGL2 {
     this.lastCopyAddr = 0; this.copiesSinceShow = 0; this.framesSinceUpload = 99; this.texCopies = 0;
     this.xfbInfo = null; this.frameNo = 1;
     this.efbCopies = 0; this.skipEvery = this.skipEvery || 0; this.skipRaster = false;
+    this.presented = 0; this.xfbGen = new Map(); this.shownKey = -1;
     this.modeLabel = "WebGL2 640×480 (Listo)";
     this.dlDepth = 0;
     this.stateDirty = true; this.drawState = null; this.scOffX = 0; this.scOffY = 0;
@@ -179,16 +180,33 @@ class FlipperWebGL2 {
     this.uSize = gl.getUniformLocation(this.xfbProg, "uSize");
     this.rgbProg = this.compileProgram(
       "#version 300 es\nconst vec2 P[4]=vec2[](vec2(-1,-1),vec2(1,-1),vec2(-1,1),vec2(1,1));const vec2 U[4]=vec2[](vec2(0,1),vec2(1,1),vec2(0,0),vec2(1,0));out vec2 vUv;void main(){gl_Position=vec4(P[gl_VertexID],0.0,1.0);vUv=U[gl_VertexID];}",
-      "#version 300 es\nprecision highp float;uniform highp sampler2D uTex;uniform vec2 uSize;in vec2 vUv;out vec4 o;void main(){vec2 p=min(floor(vUv*uSize),uSize-1.0);o=vec4(texelFetch(uTex,ivec2(p),0).rgb,1.0);}"
+      // XFB de la GPU (a la resolución interna): filtro bilineal al tamaño de la pantalla; si la imagen es mayor
+      // que el lienzo se promedian 4 muestras (supermuestreo: bordes suaves). uNear = "píxeles nítidos".
+      "#version 300 es\nprecision highp float;uniform highp sampler2D uTex;uniform vec2 uSize;uniform vec2 uTexSz;uniform vec2 uRatio;uniform int uNear;in vec2 vUv;out vec4 o;" +
+      "void main(){if(uNear==1){vec2 p=min(floor(vUv*uSize),uSize-1.0);o=vec4(texelFetch(uTex,ivec2(p),0).rgb,1.0);return;}" +
+      "vec2 c=vUv*uSize;vec2 lo=vec2(0.5),hi=uSize-0.5;" +
+      "if(uRatio.x<=1.25&&uRatio.y<=1.25){o=vec4(texture(uTex,clamp(c,lo,hi)/uTexSz).rgb,1.0);return;}" +
+      "vec2 d=uRatio*0.25;vec3 a=texture(uTex,clamp(c+vec2(-d.x,-d.y),lo,hi)/uTexSz).rgb+texture(uTex,clamp(c+vec2(d.x,-d.y),lo,hi)/uTexSz).rgb+" +
+      "texture(uTex,clamp(c+vec2(-d.x,d.y),lo,hi)/uTexSz).rgb+texture(uTex,clamp(c+vec2(d.x,d.y),lo,hi)/uTexSz).rgb;o=vec4(a*0.25,1.0);}"
     );
     if (!gl.getProgramParameter(this.rgbProg, gl.LINK_STATUS)) this.rgbProg = null;
     this.uSizeRgb = this.rgbProg && gl.getUniformLocation(this.rgbProg, "uSize");
+    if (this.rgbProg) { this.uTexSzRgb = gl.getUniformLocation(this.rgbProg, "uTexSz"); this.uRatioRgb = gl.getUniformLocation(this.rgbProg, "uRatio"); this.uNearRgb = gl.getUniformLocation(this.rgbProg, "uNear"); }
     this.xfbTex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, this.xfbTex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     this.texW = 360; this.texH = 576;
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, this.texW, this.texH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
     this.shadersOk = !!gl.getProgramParameter(this.xfbProg, gl.LINK_STATUS);
+  }
+
+  /* Cada campo de vídeo: si el VI muestra una imagen distinta de la del campo anterior (otro XFB o una copia
+   * nueva en el mismo), cuenta como frame presentado. Es lo que se ve en la tele: como mucho 60 (50 en PAL). */
+  onField() {
+    const a = this.getActiveXfbPhys();
+    if (!a) return;
+    const key = a * 4096 + ((this.xfbGen.get(a) || 0) & 4095);
+    if (key !== this.shownKey) { this.shownKey = key; this.presented++; }
   }
 
   /* ---------------- VI: framebuffer externo activo ---------------- */
@@ -1114,7 +1132,7 @@ class FlipperWebGL2 {
           const x = this.hw.copyToXfb(dst, sx, sy, w, h, lines);
           const m = this.bus.mem8, sig = (0x43570000 | (++this.xfbSig & 0xFFFF)) >>> 0;
           x.sig = sig; m[dst] = 0x43; m[dst + 1] = 0x57; m[dst + 2] = (sig >>> 8) & 255; m[dst + 3] = sig & 255;
-          this.lastCopyAddr = dst; this.copiesSinceShow++;
+          this.lastCopyAddr = dst; this.copiesSinceShow++; this.xfbGen.set(dst, this.efbCopies + 1);
           this.xfbInfo = { addr: dst, w: w & ~1, h: lines, stride: (this.bp[0x4D] & 0x3FF) * 32 || w * 2, gpu: true };
         }
         this.trisThisFrame = 0; this.hw.endFrame();
@@ -1141,7 +1159,7 @@ class FlipperWebGL2 {
         // En un frame saltado el EFB todavía tiene el último frame pintado: se copia ese.
         if (dst > 0) {
           this.copyEfbToXfb(dst, sx, sy, w, h, lines, yScale, rowStride);
-          this.lastCopyAddr = dst; this.copiesSinceShow++;
+          this.lastCopyAddr = dst; this.copiesSinceShow++; this.xfbGen.set(dst, this.efbCopies + 1);
           this.xfbInfo = { addr: dst, w: w & ~1, h: lines, stride: rowStride };
         }
         this.trisThisFrame = 0;
@@ -1260,11 +1278,24 @@ class FlipperWebGL2 {
     this.hw.uploadColor(this.efb);                                   // la GPU sigue desde la imagen buena
   }
 
+  /* El lienzo se dibuja a la resolución real de la pantalla (tamaño CSS × devicePixelRatio): antes era de
+   * 640×480 y el navegador lo ampliaba, borroso. */
+  fitCanvas() {
+    const c = this.canvas;
+    if (!c || typeof c.clientWidth !== "number") return;
+    const dpr = (typeof devicePixelRatio === "number" && devicePixelRatio > 0) ? devicePixelRatio : 1;
+    const w = Math.min(3840, Math.round(c.clientWidth * dpr)), h = Math.min(2160, Math.round(c.clientHeight * dpr));
+    if (w >= 64 && h >= 48 && (w !== c.width || h !== c.height)) { c.width = w; c.height = h; }
+  }
+  /* Resolución interna del renderizador de la GPU (1 = nativa 640×528 … 4). Devuelve la aplicada. */
+  setResScale(k) { return this.hw ? this.hw.setScale(k) : 1; }
+
   renderFrame(isRunning) {
     const gl = this.gl;
     if (!gl || !this.shadersOk) return false;
     if (this.hw !== null) { this.hw.flush(); this.hw.restoreDefault(); }
     const xfb = this.getActiveXfbPhys();
+    this.fitCanvas();
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
     // XFB que se quedó en la GPU (y la CPU no lo ha sobrescrito): se dibuja directamente
     if (xfb > 0 && this.hw !== null && this.renderMode === "gpu" && this.rgbProg) {
@@ -1274,7 +1305,9 @@ class FlipperWebGL2 {
       const m = this.bus.mem8;
       if (x && m[a] === 0x43 && m[a + 1] === 0x57 && ((m[a + 2] << 8) | m[a + 3]) === (x.sig & 0xFFFF)) {
         gl.useProgram(this.rgbProg);
-        gl.uniform2f(this.uSizeRgb, x.w, x.h);
+        const S = x.S || 1;
+        gl.uniform2f(this.uSizeRgb, x.w * S, x.h * S); gl.uniform2f(this.uTexSzRgb, x.tw || 720, x.th || 576);
+        gl.uniform2f(this.uRatioRgb, x.w * S / this.canvas.width, x.h * S / this.canvas.height); gl.uniform1i(this.uNearRgb, this.pixelated ? 1 : 0);
         gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, x.tex);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
         this.copiesSinceShow = 0;

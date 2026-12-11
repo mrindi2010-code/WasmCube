@@ -1,0 +1,82 @@
+# WasmCube: guía para trabajar en el repositorio
+
+Emulador de GameCube para el navegador, en JavaScript y WebGL2. Se distribuye como un único HTML que funciona
+con doble clic (`file://`). Licencia MIT.
+
+## Reglas del proyecto
+- **Sala limpia (clean room).** Escribe el código a partir de documentación del hardware y de observar los
+  juegos. No copies ni traduzcas código GPL (Dolphin y otros), ni escribas comentarios del tipo "como en
+  Dolphin".
+- **Nunca subas ISOs.** Tampoco estados guardados (`.cwss`) ni tarjetas (`.raw`). La carpeta `ISO/` está en
+  `.gitignore`.
+- **Usa scripts clásicos, sin módulos ES.** Chrome y Brave bloquean `import` en `file://`. Cada archivo usa
+  globales y empieza con `"use strict"`. No hay dependencias ni bundler.
+- **Comenta en español** y explica el porqué del hardware.
+
+## Comandos
+- `npm test` (equivale a `node tests/run-all.js`): pruebas sin navegador (CPU, JIT, GX, vértices, sonido, mandos,
+  Memory Card, estados guardados).
+- `npm run build` (equivale a `node build/build.mjs`): genera `build/WasmCube-<versión>.html`. Cada versión
+  sustituye al HTML de la anterior.
+- `node tests/run-iso.js "<iso>" <segundos>`: arranca una ISO en Node, solo con el rasterizador por software.
+  Variables útiles: `PNG`, `PNGEVERY`, `EFBPNG`, `HOOK`, `EVAL`.
+- Para la GPU real, sirve el repositorio con `python -m http.server 8765` y abre
+  `index.html?iso=ISO/<archivo>`. El emulador queda en `window.cubeEmu`.
+
+## Parámetros de URL para depurar
+| Parámetro | Efecto |
+| --- | --- |
+| `?gx=soft\|gpu\|compare` | Renderizador |
+| `?vtx=cpu` | Vértices transformados en la CPU |
+| `?uber=0` | Un shader por configuración del TEV, sin el shader universal |
+| `?res=1..4` | Resolución interna |
+| `?audio=0` | Sin sonido |
+| `?speed=max` | Sin limitador |
+
+## Mapa del código (`js/core/`)
+- **`bus.js`**
+  - Memoria: MEM1, ARAM y caché bloqueada.
+  - Todo el MMIO: PI, VI, PE, CP, DSP, DI, SI, EXI y AI.
+  - Eventos temporizados (`checkEvents`).
+  - La frecuencia de campo sale de la temporización que programa el juego en el VI (`updateViTiming`): 50 o 60 Hz.
+- **`cpu.js` y `jit.js`**: el Gekko.
+  - `cpu.js` es el intérprete y `jit.js` traduce bloques PowerPC a funciones JS.
+  - Toda instrucción nueva va en los dos archivos. `tests/jit.test.js` comprueba que dan el mismo resultado.
+- **`gpu.js`**: el GX.
+  - FIFO, display lists, XF, BP y decodificadores de vértices compilados.
+  - Rasterizador por software y copias EFB.
+  - Contador de frames presentados (`onField`).
+- **`gxgl.js`**: el renderizador WebGL2.
+  - El EFB es un framebuffer a resolución interna `S` (de 1 a 4).
+  - Vertex shader de XF en la GPU.
+  - Shader universal del TEV (`uberSource`), además de shaders especializados para las etapas con texturas indirectas.
+  - Las copias EFB→XFB y EFB→textura se quedan en la GPU.
+- **`texture.js`**: decodificación de texturas.
+- **`dsp.js`**: HLE de los ucodes AX y JAudio, incluida la mezcla de voces.
+- **`audio.js`**: AudioWorklet con estiramiento WSOLA, que mantiene el tono cuando la emulación va lenta.
+- **`disc.js`**: lectura de la ISO por bloques, con caché.
+- **`exi.js`**: Memory Card e IPL (RTC y SRAM; el modo EuRGB60/PAL60 es el bit 6 del byte 0x11).
+- **`emulator.js`**: el controlador. Contiene el bucle principal, el limitador de velocidad y las estadísticas
+  (VPS = campos de vídeo por segundo; 100 % equivale a 60, o 50 en PAL).
+- **`savestate.js`**, **`storage.js`** e **`input.js`**: estados guardados, ajustes y mandos.
+- **`js/ui/launcher.js`**: la interfaz, que solo habla con `CubeEmulator`.
+
+## Invariantes que es fácil romper
+- **El reloj del núcleo cuenta instrucciones** (`cpu.totalInsns`, a 486 MHz), no tiempo real. Dentro del núcleo
+  no se usa `Date.now()` ni `performance.now()`.
+- **Toda escritura en MEM1 que no pase por `bus.write*`** (DMA, por ejemplo) debe llamar a `bus.notifyRange`, para
+  que el JIT invalide los bloques afectados.
+- **No cambies las claves internas de almacenamiento** (`CubeWasmSaves`, `CubeWasmSettings_v2`): guardan las
+  partidas de los usuarios.
+- **Mantén iguales el shader universal y el generado.** `uberSource` y `fragmentSource` tienen que dar
+  exactamente el mismo resultado. Si cambias uno, cambia el otro.
+- **Prueba también desde `file://`.** Ahí el AudioWorklet no carga desde `blob:`, por eso existe el respaldo `data:`.
+
+## Estado y pendientes (versión 1.2.0)
+- En gameplay, RE4 va al 60-70 % y las cinemáticas al 100 %. El cuello de botella es la CPU emulada (el JIT a JS).
+- Faltan:
+  - líneas y puntos;
+  - el `zEarly` en la GPU;
+  - el rango de la niebla (BP 0xE8-0xED);
+  - la reverb de JAudio.
+- Bug abierto: ruido blanco en el mar del menú de Sunshine.

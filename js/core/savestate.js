@@ -89,6 +89,8 @@ async function loadSavestate(emu, gz) {
   const aiNow = cpu.totalInsns;
   if (!(bus.regs.dsp[0x36 >> 1] & 0x8000)) bus.aiDmaAt = AI_DMA_IDLE;
   else if (!(bus.aiDmaAt >= aiNow - CPU_CLOCK_HZ && bus.aiDmaAt <= aiNow + CPU_CLOCK_HZ)) { bus.aiDmaAt = AI_DMA_IDLE; bus.aiDmaControl(); }
+  // La frecuencia de campo sale de la temporización del VI guardada (p. ej. un juego PAL que eligió 60 Hz)
+  bus.tvMode = Math.round(CPU_CLOCK_HZ / bus.insnsPerField) === 50 ? 1 : 0;
   bus.updateNextEvent();
   if (bus.audioOut) bus.audioOut.clear();
   // Estados de versiones anteriores con AX: el saludo de JAudio tapaba el buzón y el audio quedaba parado
