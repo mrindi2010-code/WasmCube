@@ -72,7 +72,7 @@ con doble clic (`file://`). Licencia MIT.
   exactamente el mismo resultado. Si cambias uno, cambia el otro.
 - **Prueba también desde `file://`.** Ahí el AudioWorklet no carga desde `blob:`, por eso existe el respaldo `data:`.
 
-## Estado y pendientes (versión 1.2.0)
+## Estado y pendientes (versión 1.2.1)
 - En gameplay, RE4 va al 60-70 % y las cinemáticas al 100 %. El cuello de botella es la CPU emulada (el JIT a JS).
 - Faltan:
   - líneas y puntos;

@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <!--
-  WasmCube 1.2.0 — emulador de GameCube en un solo archivo.
+  WasmCube 1.2.1 — emulador de GameCube en un solo archivo.
   Código abierto bajo licencia MIT: https://github.com/mrindi2010-code/WasmCube
   Generado con build/build.mjs; no editar a mano.
 -->
@@ -546,7 +546,7 @@ tbody tr:hover { background: rgba(139, 92, 246, .08); }
  * tiene que funcionar con doble clic sin servidor. */
 "use strict";
 
-const WASMCUBE_VERSION = "1.2.0";
+const WASMCUBE_VERSION = "1.2.1";
 const GC_MAGIC_WORD = 0xC2339F3D, WII_MAGIC_WORD = 0x5D1C9EA3;
 const BOOT_HEADER_SIZE = 0x0440, BI2_OFFSET = 0x0440, BI2_FULL_SIZE = 0x2000;
 const APPLOADER_OFFSET = 0x2440, DOL_HEADER_SIZE = 0x0100;
@@ -4633,9 +4633,13 @@ void main(){
       p.uberU = U;
       gl.uniform4uiv(p.uSt, U.st); gl.uniform1i(p.uN, U.n); gl.uniform4iv(p.uSw, U.sw); gl.uniform1i(p.uProj, U.proj); gl.uniform4iv(p.uPE, U.pe);
     }
-    const ut = this.unitTex;
+    const ut = this.unitTex, ts = this.flushTex || (this.flushTex = []);
+    // Primero se crean/suben todas las texturas y después se enlazan: subir una textura nueva la enlaza en la unidad
+    // activa (la de la textura anterior de este bucle) y la pisaría. Los vídeos THP crean Y, U y V nuevas cada frame:
+    // con un solo bucle U salía con los datos de V y V con los de Y (colores cambiados en todas las cinemáticas).
+    for (let i = 0; i < cur.tex.length; i += 2) ts[i >> 1] = this.glTexture(cur.tex[i + 1]);
     for (let i = 0; i < cur.tex.length; i += 2) {
-      const m = cur.tex[i], u = cur.tex[i + 1], t = this.glTexture(u), smp = this.samplerFor(u);
+      const m = cur.tex[i], u = cur.tex[i + 1], t = ts[i >> 1], smp = this.samplerFor(u);
       if (ut[m] !== t) { gl.activeTexture(gl.TEXTURE0 + m); gl.bindTexture(gl.TEXTURE_2D, t); ut[m] = t; }
       if (this.unitSmp[m] !== smp) { gl.bindSampler(m, smp); this.unitSmp[m] = smp; }
     }
@@ -5083,7 +5087,7 @@ class FlipperWebGL2 {
     this.lastCopyAddr = 0; this.copiesSinceShow = 0; this.framesSinceUpload = 99; this.texCopies = 0;
     this.xfbInfo = null; this.frameNo = 1;
     this.efbCopies = 0; this.skipEvery = this.skipEvery || 0; this.skipRaster = false;
-    this.presented = 0; this.xfbGen = new Map(); this.shownKey = -1;
+    this.presented = 0; this.xfbGen = new Map(); this.shownKey = -1; this.peStall = 0;
     this.modeLabel = "WebGL2 640×480 (Listo)";
     this.dlDepth = 0;
     this.stateDirty = true; this.drawState = null; this.scOffX = 0; this.scOffY = 0;
@@ -5225,6 +5229,16 @@ class FlipperWebGL2 {
       }
       if (cmd === 0x61) {                                                   // BP
         if (pos + 4 > end) return start;
+        // Draw done (0x45) o token con interrupción (0x48) mientras la CPU no ha confirmado la anterior del PE: la FIFO
+        // espera. En la consola la GPU va en paralelo y la CPU atiende cada una antes de que llegue la siguiente; aquí
+        // la FIFO se procesa a ráfagas y las dos saltaban juntas. El manejador del token confirma con
+        // PE_CTRL = PE_CTRL | 4, que reescribe también el bit de FINISH pendiente y lo borraba: el juego se quedaba
+        // esperando el draw done para siempre (pantalla negra en Sunshine al terminar un vídeo).
+        const reg = m[pos];
+        if ((reg === 0x45 || reg === 0x48) && m === this.bus.gxWgp && this.pePending()) {
+          if (++this.peStall < 4096) return start;                           // (tope por si la CPU no la atiende)
+        }
+        this.peStall = 0;
         this.writeBp(rdU32(m, pos)); pos += 4; continue;
       }
       if (cmd >= 0x80 && cmd < 0xC0) {                                      // primitivas
@@ -5244,6 +5258,12 @@ class FlipperWebGL2 {
       }
     }
     return pos;
+  }
+
+  /* ¿Hay una interrupción del PE (token o draw done) levantada, habilitada y sin confirmar por la CPU? */
+  pePending() {
+    const r = this.bus.regs, c = r.pe[0x0A >> 1], mr = r.pi_intmr;
+    return ((c & 0x5) === 0x5 && (mr & PI_INT.PE_TOKEN) !== 0) || ((c & 0xA) === 0xA && (mr & PI_INT.PE_FINISH) !== 0);
   }
 
   callDisplayList(addr, size) {

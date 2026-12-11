@@ -759,9 +759,13 @@ void main(){
       p.uberU = U;
       gl.uniform4uiv(p.uSt, U.st); gl.uniform1i(p.uN, U.n); gl.uniform4iv(p.uSw, U.sw); gl.uniform1i(p.uProj, U.proj); gl.uniform4iv(p.uPE, U.pe);
     }
-    const ut = this.unitTex;
+    const ut = this.unitTex, ts = this.flushTex || (this.flushTex = []);
+    // Primero se crean/suben todas las texturas y después se enlazan: subir una textura nueva la enlaza en la unidad
+    // activa (la de la textura anterior de este bucle) y la pisaría. Los vídeos THP crean Y, U y V nuevas cada frame:
+    // con un solo bucle U salía con los datos de V y V con los de Y (colores cambiados en todas las cinemáticas).
+    for (let i = 0; i < cur.tex.length; i += 2) ts[i >> 1] = this.glTexture(cur.tex[i + 1]);
     for (let i = 0; i < cur.tex.length; i += 2) {
-      const m = cur.tex[i], u = cur.tex[i + 1], t = this.glTexture(u), smp = this.samplerFor(u);
+      const m = cur.tex[i], u = cur.tex[i + 1], t = ts[i >> 1], smp = this.samplerFor(u);
       if (ut[m] !== t) { gl.activeTexture(gl.TEXTURE0 + m); gl.bindTexture(gl.TEXTURE_2D, t); ut[m] = t; }
       if (this.unitSmp[m] !== smp) { gl.bindSampler(m, smp); this.unitSmp[m] = smp; }
     }

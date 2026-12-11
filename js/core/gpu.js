@@ -123,7 +123,7 @@ class FlipperWebGL2 {
     this.lastCopyAddr = 0; this.copiesSinceShow = 0; this.framesSinceUpload = 99; this.texCopies = 0;
     this.xfbInfo = null; this.frameNo = 1;
     this.efbCopies = 0; this.skipEvery = this.skipEvery || 0; this.skipRaster = false;
-    this.presented = 0; this.xfbGen = new Map(); this.shownKey = -1;
+    this.presented = 0; this.xfbGen = new Map(); this.shownKey = -1; this.peStall = 0;
     this.modeLabel = "WebGL2 640×480 (Listo)";
     this.dlDepth = 0;
     this.stateDirty = true; this.drawState = null; this.scOffX = 0; this.scOffY = 0;
@@ -265,6 +265,16 @@ class FlipperWebGL2 {
       }
       if (cmd === 0x61) {                                                   // BP
         if (pos + 4 > end) return start;
+        // Draw done (0x45) o token con interrupción (0x48) mientras la CPU no ha confirmado la anterior del PE: la FIFO
+        // espera. En la consola la GPU va en paralelo y la CPU atiende cada una antes de que llegue la siguiente; aquí
+        // la FIFO se procesa a ráfagas y las dos saltaban juntas. El manejador del token confirma con
+        // PE_CTRL = PE_CTRL | 4, que reescribe también el bit de FINISH pendiente y lo borraba: el juego se quedaba
+        // esperando el draw done para siempre (pantalla negra en Sunshine al terminar un vídeo).
+        const reg = m[pos];
+        if ((reg === 0x45 || reg === 0x48) && m === this.bus.gxWgp && this.pePending()) {
+          if (++this.peStall < 4096) return start;                           // (tope por si la CPU no la atiende)
+        }
+        this.peStall = 0;
         this.writeBp(rdU32(m, pos)); pos += 4; continue;
       }
       if (cmd >= 0x80 && cmd < 0xC0) {                                      // primitivas
@@ -284,6 +294,12 @@ class FlipperWebGL2 {
       }
     }
     return pos;
+  }
+
+  /* ¿Hay una interrupción del PE (token o draw done) levantada, habilitada y sin confirmar por la CPU? */
+  pePending() {
+    const r = this.bus.regs, c = r.pe[0x0A >> 1], mr = r.pi_intmr;
+    return ((c & 0x5) === 0x5 && (mr & PI_INT.PE_TOKEN) !== 0) || ((c & 0xA) === 0xA && (mr & PI_INT.PE_FINISH) !== 0);
   }
 
   callDisplayList(addr, size) {

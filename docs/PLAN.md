@@ -1,6 +1,6 @@
 # WasmCube: estado y plan de acción
 
-Repositorio público `mrindi2010-code/WasmCube`, rama `main`. Versión 1.2.0 (archivo único: `npm run build`; pruebas: `npm test`).
+Repositorio público `mrindi2010-code/WasmCube`, rama `main`. Versión 1.2.1 (archivo único: `npm run build`; pruebas: `npm test`).
 Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documentación del hardware.
 
 ## Estado actual (diciembre de 2026)
@@ -30,6 +30,13 @@ Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documenta
     Estadísticas: VPS (campos por segundo, 60 = 100 %) y FPS = imágenes distintas mostradas por campo (antes contaba copias al XFB).
   - **PAL60**: la SRAM anuncia EuRGB60 y la frecuencia de campo sale de la temporización del VI que programa el juego
     (525 medias líneas = 60 Hz, 625 = 50 Hz). Sunshine EUR pregunta "60Hz mode?" y va a 30 fps / 60 VPS. VCT de PAL a 625×864.
+- 1.2.1:
+  - **Colores de los vídeos THP** (Sunshine, RE4): las texturas Y/U/V nuevas de cada frame se subían enlazándose en la
+    unidad de la textura anterior y U salía con los datos de V (rojo→azul, mar amarillo). Regresión de la caché de
+    enlaces por unidad de la 1.2.0: ahora se suben todas antes de enlazar.
+  - **Pantalla negra infinita tras los vídeos de Sunshine**: el token del PE y el draw done saltaban juntos (la FIFO se
+    procesa a ráfagas) y el manejador del token (PE_CTRL |= 4) borraba el FINISH pendiente; GXWaitDrawDone esperaba
+    para siempre. La FIFO espera a que la CPU confirme la interrupción del PE anterior (`pePending`).
 - Vídeos THP.
 - Velocidad (Brave sin ventana, mismo portátil con la RTX 3050 y con la Intel UHD integrada):
   - Sunshine, aeropuerto: 95-103 % en las dos gráficas.
