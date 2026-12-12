@@ -76,9 +76,9 @@ Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documenta
   - **Menos llamadas a WebGL**: `flush()` recuerda el estado que dejó (programa, scissor, profundidad, máscaras,
     mezcla, caras, VAO) y los uniforms de cada programa, y solo llama a GL si algo cambia. La memoria XF ya no sube
     las filas de matrices (0x000 y 0x400), que el shader lee como uniforms, y las demás van en tramos de filas
-    seguidas. RE4 en juego: de ~12 800 a ~5 800 llamadas por campo (subidas de la XF: de ~770 a ~320). En el portátil
-    de pruebas el hilo principal no va más rápido (lo limita la CPU emulada), pero el proceso de la GPU del
-    navegador trabaja la mitad, y eso cuenta en equipos de pocos núcleos.
+    seguidas. RE4 en juego: de ~12 800 a ~5 800 llamadas por campo (subidas de la XF: de ~770 a ~320), y el proceso
+    de la GPU del navegador trabaja la mitad. Con todo lo de esta versión, medido enchufado (tres rondas alternas
+    contra la 1.2.3): RE4 en juego ≈67 → ≈71 %, Sunshine en el aeropuerto ≈96 → ≈98 % (casi en el limitador).
   - **`psq_st` cuantizados en línea** en el JIT (u8/u16/s8/s16 en MEM1 y en la caché bloqueada): el bucle de
     vértices más caliente de RE4 guarda normales en s8 y cada store eran 3-5 llamadas.
   - **Caché bloqueada sin alinear**: los accesos de 16 y 32 bits a 0xE0000000 se alineaban (no así en el JIT); ahora
@@ -88,6 +88,18 @@ Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documenta
     memoria y los registros en un `WebAssembly.Memory`, en Node la CPU emulada baja un ~18 %. En Brave no gana nada
     (RE4 en juego 70 → 68 %), y el bloque en Wasm cuesta lo mismo por instrucción que en JS: lo que se gana es solo
     despacho.
+- 1.2.5:
+  - **Funciones hoja copiadas dentro del bloque (medido, descartado)**: un `bl` a una función de hasta 24
+    instrucciones sin llamadas y terminada en `blr` se copiaba dentro del bloque, que seguía tras la vuelta (con
+    LR comprobado y las páginas de la función vigiladas para invalidar). En RE4 jugando quita un 18-24 % de los
+    pasos por el despachador, pero en Node RE4 va un 3-5 % más lento: cada copia recibe solo una parte de las
+    llamadas, V8 la optimiza más tarde y peor que la función única, y hay más código que traducir.
+  - **Memoria del JIT con un `DataView` big-endian** (`bus.dv`): `lwz`/`stw`, `lhz`/`sth`, `lfs`/`stfs`,
+    `lfd`/`stfd` y la parte float de `psq_l`/`psq_st` usan `getUint32`/`getFloat32`/… en vez de girar los bytes a
+    mano y pasar los flotantes por un array auxiliar. Mismos bits (comprobado también con NaN). En una prueba
+    aislada cada acceso es 1,6-2,6 veces más rápido. En Brave, cargando, tres rondas alternas contra la 1.2.4: RE4
+    en juego ≈72 → ≈76 %, Sunshine en el aeropuerto ≈97 → ≈99,6 % (en el limitador). En Node apenas se nota:
+    allí pesan más la transformación de vértices y el rasterizador por software.
 - Vídeos THP.
 - Velocidad (Brave sin ventana, mismo portátil con la RTX 3050 y con la Intel UHD integrada):
   - Sunshine, aeropuerto: 95-103 % en las dos gráficas.

@@ -26,7 +26,7 @@ function buildMem1WasmBytes() {
 class GcBusBridge {
   constructor() {
     this.memory = null; this.wasm = null;
-    this.mem8 = null; this.mem32 = null; this.aram8 = null; this.lc8 = null; this.lc32 = null;
+    this.mem8 = null; this.mem32 = null; this.dv = null; this.aram8 = null; this.lc8 = null; this.lc32 = null;
     this.reader = null; this.cpu = null; this.gx = null;
     this.gxWgp = new Uint8Array(1024 * 1024); this.gxWgpPos = 0; this.wgpRam = false;
     // Invalidación de código JIT/caché de bloques: la generación va por página de 4 KB, pero lo que dispara la
@@ -99,6 +99,9 @@ class GcBusBridge {
       this.wasm = instance.exports;
       this.mem8 = new Uint8Array(this.memory.buffer, 0, MEM1_SIZE);
       this.mem32 = new Uint32Array(this.memory.buffer, 0, MEM1_SIZE >>> 2);
+      // MEM1 en big-endian para el JIT: getUint32/getFloat32 se quedan en una carga y un bswap, en vez de girar
+      // los bytes a mano (7 operaciones) y pasar los flotantes por un array auxiliar
+      this.dv = new DataView(this.memory.buffer, 0, MEM1_SIZE);
       this.aram8 = new Uint8Array(this.memory.buffer, MEM1_SIZE, ARAM_SIZE);
       this.lc8 = new Uint8Array(this.memory.buffer, MEM1_SIZE + ARAM_SIZE, 16384);
       this.lc32 = new Uint32Array(this.memory.buffer, MEM1_SIZE + ARAM_SIZE, 4096);

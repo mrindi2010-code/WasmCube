@@ -67,7 +67,7 @@ con doble clic (`file://`). Licencia MIT.
   no se usa `Date.now()` ni `performance.now()`.
 - **Toda escritura en MEM1 que no pase por `bus.write*`** (DMA, por ejemplo) debe llamar a `bus.notifyRange`, para
   que el JIT invalide los bloques afectados.
-- **No sustituyas `cpu.gpr`, `cpu.fpr`, `cpu.ps1` ni las vistas de memoria del bus** (`mem8`, `mem32`, `lc8`,
+- **No sustituyas `cpu.gpr`, `cpu.fpr`, `cpu.ps1` ni las vistas de memoria del bus** (`mem8`, `mem32`, `dv`, `lc8`,
   `codePage`): los bloques del JIT las capturan al compilarse. Rellénalas en su sitio (`.set`, `.fill`).
 - **No cambies las claves internas de almacenamiento** (`CubeWasmSaves`, `CubeWasmSettings_v2`): guardan las
   partidas de los usuarios.
@@ -82,12 +82,14 @@ con doble clic (`file://`). Licencia MIT.
   8 es solo de la memoria XF.
 - **Prueba también desde `file://`.** Ahí el AudioWorklet no carga desde `blob:`, por eso existe el respaldo `data:`.
 
-## Estado y pendientes (versión 1.2.4)
-- En gameplay, RE4 va al 60-70 % y las cinemáticas al 100 %. El cuello de botella es la CPU emulada (el JIT a JS):
+## Estado y pendientes (versión 1.2.5)
+- En gameplay, RE4 va al 73-80 % y las cinemáticas al 100 %. El cuello de botella es la CPU emulada (el JIT a JS):
   en Brave, ~30 % del tiempo está en los bloques y ~20 % en despacharlos (una llamada cada 7-9 instrucciones).
-  Seguir saltos b/bl para alargar los bloques se midió y no mejora (duplica código y V8 tarda más en optimizarlo).
+  Seguir saltos b/bl para alargar los bloques se midió y no mejora (duplica código y V8 tarda más en optimizarlo);
+  copiar dentro solo las funciones hoja cortas tampoco (1.2.5: −20 % de despachos, pero un 3-5 % más lento).
   Un JIT a WebAssembly se prototipó (ver docs/PLAN.md, 1.2.4): en Node gana ~18 % de CPU, en Brave nada.
-- Mide la velocidad con el portátil enchufado: con batería la CPU baja a ~45 % y todo va 5-10 veces más lento.
+- Mide la velocidad con el portátil cargando de verdad (`Win32_Battery.BatteryStatus` = 2): con batería la CPU baja
+  a ~45 % y las cifras no sirven.
 - Faltan:
   - líneas y puntos;
   - el `zEarly` en la GPU;

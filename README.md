@@ -1,12 +1,12 @@
 # WasmCube — Emulador de GameCube en el navegador
 
-**Versión 1.2.4.** WasmCube es un emulador de GameCube escrito desde cero en JavaScript y WebGL2. Funciona en
+**Versión 1.2.5.** WasmCube es un emulador de GameCube escrito desde cero en JavaScript y WebGL2. Funciona en
 **Chrome, Brave o Edge** sin instalar nada y sin servidor, también en Chromebook. Las imágenes de disco nunca
 salen de tu equipo.
 
 ## Uso rápido
 
-1. Descarga `build/WasmCube-1.2.4.html`: es el emulador completo en un solo archivo.
+1. Descarga `build/WasmCube-1.2.5.html`: es el emulador completo en un solo archivo.
 2. Ábrelo con doble clic.
 3. Arrastra una imagen `.iso` / `.gcm` **sin comprimir** (RVZ/GCZ/WIA/CISO no: conviértelas antes a ISO).
 4. Pulsa **▶ Jugar**. El perfil de rendimiento se elige solo; puedes cambiarlo debajo de la pantalla.
