@@ -111,6 +111,14 @@ Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documenta
     (en píxeles de dispositivo, para notar también los cambios de `devicePixelRatio`) avisa.
   - Medido en Brave, cargando, tres rondas alternas contra la 1.2.5: RE4 en juego ≈77 → ≈80 %; Sunshine sigue en
     el limitador (≈99-100 %).
+- 1.2.7:
+  - **Bucles de las voces de JAudio**: en el bloque de la voz, 0x110 es el inicio del bucle, 0x114 el fin y 0x11C el
+    total de muestras (los tres campos de la ficha WSYS de la onda; el tamaño en bytes de la ficha llega justo hasta el
+    fin del bucle y lo que sigue en la ARAM es otra onda). Se tomaba 0x114 como inicio y el total como fin: las voces
+    con bucle de Sunshine reproducían datos ajenos como AFC (ráfagas de ruido a toda escala, recortes) o se quedaban
+    en un zumbido de ~30 muestras al final de la pista en vez de volver al principio. En 10 s del aeropuerto, la
+    energía por encima de 8 kHz baja de 4-11 % a 0-0,7 %, sin recortes ni saltos (antes 7 recortes y decenas de
+    saltos). `tests/audio.test.js` lo comprueba con ruido en la ARAM detrás del fin del bucle.
 - Vídeos THP.
 - Velocidad (Brave sin ventana, mismo portátil con la RTX 3050 y con la Intel UHD integrada):
   - Sunshine, aeropuerto: 95-103 % en las dos gráficas.

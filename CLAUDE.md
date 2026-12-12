@@ -82,7 +82,7 @@ con doble clic (`file://`). Licencia MIT.
   8 es solo de la memoria XF.
 - **Prueba también desde `file://`.** Ahí el AudioWorklet no carga desde `blob:`, por eso existe el respaldo `data:`.
 
-## Estado y pendientes (versión 1.2.6)
+## Estado y pendientes (versión 1.2.7)
 - En gameplay, RE4 va al 77-82 % y las cinemáticas al 100 %. El cuello de botella es la CPU emulada (el JIT a JS):
   en Brave, ~30 % del tiempo está en los bloques y ~20 % en despacharlos (una llamada cada 7-9 instrucciones).
   Seguir saltos b/bl para alargar los bloques se midió y no mejora (duplica código y V8 tarda más en optimizarlo);
@@ -95,4 +95,6 @@ con doble clic (`file://`). Licencia MIT.
   - el `zEarly` en la GPU;
   - el rango de la niebla (BP 0xE8-0xED);
   - la reverb de JAudio.
-- Bug abierto: ruido blanco en el mar del menú de Sunshine.
+- Por comprobar: el ruido blanco en el mar del menú de Sunshine. Seguramente era el bucle mal leído de las voces de
+  JAudio (corregido en la 1.2.7): la onda que más ruido metía suena en el aeropuerto, en la pintura y en otras escenas.
+  Falta verlo en el propio menú.

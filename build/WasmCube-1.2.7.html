@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <!--
-  WasmCube 1.2.6 — emulador de GameCube en un solo archivo.
+  WasmCube 1.2.7 — emulador de GameCube en un solo archivo.
   Código abierto bajo licencia MIT: https://github.com/mrindi2010-code/WasmCube
   Generado con build/build.mjs; no editar a mano.
 -->
@@ -546,7 +546,7 @@ tbody tr:hover { background: rgba(139, 92, 246, .08); }
  * tiene que funcionar con doble clic sin servidor. */
 "use strict";
 
-const WASMCUBE_VERSION = "1.2.6";
+const WASMCUBE_VERSION = "1.2.7";
 const GC_MAGIC_WORD = 0xC2339F3D, WII_MAGIC_WORD = 0x5D1C9EA3;
 const BOOT_HEADER_SIZE = 0x0440, BI2_OFFSET = 0x0440, BI2_FULL_SIZE = 0x2000;
 const APPLOADER_OFFSET = 0x2440, DOL_HEADER_SIZE = 0x0100;
@@ -1196,7 +1196,12 @@ class DspUcodeHle {
    *   0x10 + 8·k (k = 0..3): búfer de mezcla (0x0D00 izq., 0x0D60 der., 0x0DC0/0x0E20 envío a reverberación) y volumen
    *   0x50 panorama y 0x52 volumen (mezclador automático, 0x58 = 1, cuando los 4 volúmenes directos son 0)
    *   0x100 formato (9 = AFC 9 bytes, 5 = AFC 5 bytes, 8 = PCM8, 0x10 = PCM16) · 0x102 bucle · 0x104/0x106 historial
-   *   ADPCM del punto de bucle · 0x114 inicio del bucle · 0x118 dirección en ARAM · 0x11C nº de muestras.
+   *   ADPCM del punto de bucle · 0x110 inicio del bucle · 0x114 fin del bucle · 0x118 dirección en ARAM · 0x11C nº de
+   *   muestras. Son los campos de la ficha de la onda (WSYS) que el juego copia: inicio, fin y total. En las ondas con
+   *   bucle, la ARAM solo guarda los datos hasta el fin del bucle (el tamaño en bytes de la ficha llega justo ahí), y
+   *   lo que sigue es otra onda: antes se tomaba 0x114 como inicio y el total como fin, y en Sunshine las voces con
+   *   bucle tocaban datos ajenos (ráfagas de ruido saturado) o se quedaban zumbando en las últimas ~30 muestras en
+   *   vez de volver al principio de la pista.
    * El estado interno (posición, fracción, historial) vive en this.jaSt porque no se sabe dónde lo guarda el ucode. */
   jaVoicesMix(mix, n) {
     const m = this.bus.mem8, ar = this.bus.aram8, base = this.jaPb & 0x01FFFFFF, nv = Math.min(this.jaVoices || 64, 128);
@@ -1246,7 +1251,10 @@ class DspUcodeHle {
       const gl0 = s.gl === undefined ? gl : s.gl, gr0 = s.gr === undefined ? gr : s.gr;
       s.gl = gl; s.gr = gr;
       const dgl = (gl - gl0) / n, dgr = (gr - gr0) / n;
-      const step = r16(0x04) / 4096, loop = r16(0x102) !== 0, loopStart = r32(0x114);
+      // Con bucle se toca de 0 al fin del bucle (sin incluirlo) y se vuelve al inicio; sin bucle, hasta el total
+      const loopStart = r32(0x110), loopEnd = r32(0x114);
+      const loop = r16(0x102) !== 0 && loopStart < loopEnd && loopEnd <= count, end = loop ? loopEnd : count;
+      const step = r16(0x04) / 4096;
       const loopBlk = loopStart >> 4;
       const sample = i => {                                        // muestra i de la fuente (con historial ADPCM)
         if (fmt === 0x10) { const a = (addr + 2 * i) & 0xFFFFFF; return ((ar[a] << 24) | (ar[a + 1] << 16)) >> 16; }
@@ -1276,8 +1284,8 @@ class DspUcodeHle {
         frac += step;
         while (frac >= 1 && live) {
           frac -= 1; pos++;
-          if (pos >= count) {
-            if (loop && loopStart < count) pos = loopStart;
+          if (pos >= end) {
+            if (loop) pos = loopStart;
             else { live = false; break; }
           }
           a = b; b = sample(pos);

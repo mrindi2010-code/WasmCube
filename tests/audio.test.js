@@ -71,5 +71,23 @@ const jaMix = (pan, vol) => vm.runInContext(`(() => {
 { const [l, r] = jaMix(0x00, 0x7F); check("JAudio: 0x50 = 0 suena a la izquierda", l > 5000 && r < l * 0.02, l + "/" + r); }
 { const [l, r] = jaMix(0x40, 0x00); check("JAudio: 0x52 = 0 no suena", l === 0 && r === 0, l + "/" + r); }
 
+// Voz de JAudio con bucle: 0x110 = inicio, 0x114 = fin, 0x11C = total. Detrás del fin del bucle la ARAM tiene otra cosa
+// (aquí, ruido a toda escala) que no debe sonar nunca; la voz sigue sonando tras varias vueltas.
+{ const r = vm.runInContext(`(() => {
+  const bus = { mem8: new Uint8Array(0x10000), aram8: new Uint8Array(0x10000) }, LS = 300, LE = 1000, N = 5000;
+  for (let i = 0; i < N; i++) { const v = (i < LE ? Math.round(Math.sin(i / 7) * 20000) : (i & 1 ? 32767 : -32768)) & 0xFFFF; bus.aram8[2 * i] = v >> 8; bus.aram8[2 * i + 1] = v & 255; }
+  const u = new DspUcodeHle(bus, "jaudio", 0), m = bus.mem8, pb = 0x1000, w16 = (o, x) => { m[pb + o] = x >> 8; m[pb + o + 1] = x & 255; };
+  w16(0x00, 1); w16(0x04, 0x1000); w16(0x100, 0x10); w16(0x102, 0xFFFF);
+  w16(0x110, 0); w16(0x112, LS); w16(0x114, 0); w16(0x116, LE); w16(0x11C, 0); w16(0x11E, N);
+  w16(0x50, 0); w16(0x52, 0x7F00); w16(0x58, 1);
+  u.jaPb = 0x80000000 + pb; u.jaVoices = 1;
+  const mix = new Float32Array(160); let peak = 0, last = 0;
+  for (let k = 0; k < 60; k++) { mix.fill(0); u.jaVoicesMix(mix, 80);
+    for (let i = 0; i < 160; i++) peak = Math.max(peak, Math.abs(mix[i]));
+    last = 0; for (let i = 0; i < 80; i++) last = Math.max(last, Math.abs(mix[2 * i])); }
+  return { peak: Math.round(peak), last: Math.round(last), done: m[pb + 3] };
+})()`, dsp);
+  check("JAudio: el bucle va de 0x110 a 0x114 sin tocar lo que hay detrás", r.peak <= 20000 && r.last > 10000 && r.done === 0, JSON.stringify(r)); }
+
 if (failed) { console.error(`${failed} fallidas, ${passed} OK`); process.exit(1); }
 console.log(`Sonido OK (${passed} pruebas)`);
