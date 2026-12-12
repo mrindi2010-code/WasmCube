@@ -100,6 +100,17 @@ Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documenta
     aislada cada acceso es 1,6-2,6 veces más rápido. En Brave, cargando, tres rondas alternas contra la 1.2.4: RE4
     en juego ≈72 → ≈76 %, Sunshine en el aeropuerto ≈97 → ≈99,6 % (en el limitador). En Node apenas se nota:
     allí pesan más la transformación de vértices y el rasterizador por software.
+- 1.2.6:
+  - **Decodificadores de vértices con `DataView`**: en el formato compacto (el de la GPU) los índices de 16 bits y
+    los componentes u16/s16/float se leen con `getUint16`/`getInt16`/`getFloat32` (los float antes eran una
+    llamada a `rdComp`), y los colores RGBA8/RGB8 de MEM1 con una sola lectura little-endian de 32 bits. RE4
+    decodifica ~4,9 millones de vértices por segundo (~10 por llamada, casi todos con posición s16, normal s8,
+    color RGBA8 y una coordenada s16, todo indexado). `tests/vtx.test.js` sigue comparándolos bit a bit con
+    `packRawVertex`.
+  - **`fitCanvas` sin forzar el diseño**: leía `clientWidth` en cada frame; ahora solo cuando un `ResizeObserver`
+    (en píxeles de dispositivo, para notar también los cambios de `devicePixelRatio`) avisa.
+  - Medido en Brave, cargando, tres rondas alternas contra la 1.2.5: RE4 en juego ≈77 → ≈80 %; Sunshine sigue en
+    el limitador (≈99-100 %).
 - Vídeos THP.
 - Velocidad (Brave sin ventana, mismo portátil con la RTX 3050 y con la Intel UHD integrada):
   - Sunshine, aeropuerto: 95-103 % en las dos gráficas.

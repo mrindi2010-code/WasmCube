@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <!--
-  WasmCube 1.2.5 — emulador de GameCube en un solo archivo.
+  WasmCube 1.2.6 — emulador de GameCube en un solo archivo.
   Código abierto bajo licencia MIT: https://github.com/mrindi2010-code/WasmCube
   Generado con build/build.mjs; no editar a mano.
 -->
@@ -546,7 +546,7 @@ tbody tr:hover { background: rgba(139, 92, 246, .08); }
  * tiene que funcionar con doble clic sin servidor. */
 "use strict";
 
-const WASMCUBE_VERSION = "1.2.5";
+const WASMCUBE_VERSION = "1.2.6";
 const GC_MAGIC_WORD = 0xC2339F3D, WII_MAGIC_WORD = 0x5D1C9EA3;
 const BOOT_HEADER_SIZE = 0x0440, BI2_OFFSET = 0x0440, BI2_FULL_SIZE = 0x2000;
 const APPLOADER_OFFSET = 0x2440, DOL_HEADER_SIZE = 0x0100;
@@ -5390,6 +5390,7 @@ class FlipperWebGL2 {
     if (this.gpuVertices === undefined) this.gpuVertices = true;  // transformación e iluminación de vértices en la GPU (modo gpu)
     this.texUnits = Array.from({ length: 8 }, () => ({ w: 1, h: 1, data: new Uint32Array([0xFFFFFFFF]), ws: 0, wt: 0, lin: 0, mw: 0, mh: 0, minF: 0, minLod: 0, maxLod: 0, levels: null }));
     this._va = new Float64Array(64); this._lit = new Float64Array(4);
+    this._cvSrc = null; this._cv = null;                 // DataView del último buffer de comandos (drawPrimitive)
   }
 
   /* Renderizador del EFB: "gpu" (WebGL2, gxgl.js), "soft" (JavaScript) o "compare" (los dos a la vez;
@@ -5682,16 +5683,20 @@ class FlipperWebGL2 {
     // Destino de cada atributo: flotantes en va[b+k], bytes en ub[B+k] (B = b*4) en el formato compacto
     const NRM = 3, TEX = raw ? 6 : 14, col = c => raw ? `ub,B+${RAW_COL + c * 4}` : `va,b+${6 + c * 4}`;
     const by = k => raw ? `ub[B+${k}]` : `va[b+${k}]`, FL = raw ? RAW_FLAGS : 39, PM = raw ? RAW_PM : 30;
+    // En el formato compacto (el de la GPU, el caliente) los componentes de 16 y 32 bits se leen con DataView
+    // big-endian: md es el del buffer de comandos m (mem8 o el gather pipe) y dv el de MEM1 (mem). V8 los deja en
+    // una carga y un bswap; antes eran dos lecturas de byte con desplazamientos, y los float una llamada a rdComp.
+    const DV = src => src === "m" ? "md" : "dv";
     const rd = (src, p, fmt) => {
       switch (fmt) {
         case 0: return `${src}[${p}]`;
         case 1: return `(${src}[${p}]<<24>>24)`;
-        case 2: return `(${src}[${p}]<<8|${src}[${p}+1])`;
-        case 3: return `((${src}[${p}]<<24|${src}[${p}+1]<<16)>>16)`;
-        default: return `rdComp(${src},${p},4)`;
+        case 2: return raw ? `${DV(src)}.getUint16(${p})` : `(${src}[${p}]<<8|${src}[${p}+1])`;
+        case 3: return raw ? `${DV(src)}.getInt16(${p})` : `((${src}[${p}]<<24|${src}[${p}+1]<<16)>>16)`;
+        default: return raw ? `${DV(src)}.getFloat32(${p})` : `rdComp(${src},${p},4)`;
       }
     };
-    const idxExpr = (mode, off) => mode === 2 ? `m[o+${off}]` : `(m[o+${off}]<<8|m[o+${off + 1}])`;
+    const idxExpr = (mode, off) => mode === 2 ? `m[o+${off}]` : raw ? `md.getUint16(o+${off})` : `(m[o+${off}]<<8|m[o+${off + 1}])`;
     // Bases y pasos de los arrays indexados: se leen una vez por llamada (no cambian dentro de una primitiva)
     const used = new Set();
     const arr = (n, mode, off) => { used.add(n); return `(aB${n}+${idxExpr(mode, off)}*aS${n})>>>0`; };
@@ -5725,7 +5730,12 @@ class FlipperWebGL2 {
     for (let c = 0; c < 2; c++) {
       const mode = L.colMode[c], fmt = L.colFmt[c], w = raw ? "ub" : "va", k = raw ? `B+${RAW_COL + c * 4}` : `b+${6 + c * 4}`;
       // En el formato compacto RGB8/RGBX8/RGBA8 se copian con una sola escritura de 32 bits (R en el byte bajo)
-      const word = (src, p) => fmt === 1 || fmt === 2 ? `uw[b+${(RAW_COL >> 2) + c}]=${src}[${p}]|${src}[${p}+1]<<8|${src}[${p}+2]<<16|0xFF000000;`
+      // Desde MEM1 (índice comprobado con a+4 ≤ MEM1_SIZE) con una lectura little-endian de 32 bits: el byte de R
+      // queda abajo, igual que en el formato compacto. Desde el buffer de comandos, byte a byte (un RGB8 directo al
+      // final de m no tiene un cuarto byte detrás)
+      const word = (src, p) => src === "mem" ? (fmt === 1 || fmt === 2 ? `uw[b+${(RAW_COL >> 2) + c}]=dv.getUint32(${p},true)|0xFF000000;`
+        : `uw[b+${(RAW_COL >> 2) + c}]=dv.getUint32(${p},true);`)
+        : fmt === 1 || fmt === 2 ? `uw[b+${(RAW_COL >> 2) + c}]=${src}[${p}]|${src}[${p}+1]<<8|${src}[${p}+2]<<16|0xFF000000;`
         : `uw[b+${(RAW_COL >> 2) + c}]=${src}[${p}]|${src}[${p}+1]<<8|${src}[${p}+2]<<16|${src}[${p}+3]<<24;`;
       const rdc = (src, p) => raw && fmt !== 0 && fmt !== 3 && fmt !== 4 ? word(src, p) : `rdColorTo(${src},${p},${fmt},${col(c)});`;
       const white = raw ? `uw[b+${(RAW_COL >> 2) + c}]=-1;` : `${w}[${k}]=${w}[${k}+1]=${w}[${k}+2]=${w}[${k}+3]=255;`;
@@ -5757,7 +5767,7 @@ class FlipperWebGL2 {
       `w2=((mB>>>18)&63)|${(L.nrmMode ? 1 << 8 : 0) | (L.colMode[0] ? 1 << 16 : 0) | (L.colMode[1] ? 1 << 24 : 0)};`);
     for (const n of used) H.push(`const aB${n}=cp[${0xA0 + n}]&0x01FFFFFF,aS${n}=cp[${0xB0 + n}]&0xFFFF;`);
     const body = H.join("\n") + `\nfor(let k=0;k<cnt;k++,o+=${L.size},b+=st){\n` + S.join("\n") + "\n}";
-    try { return new Function("g", "m", "o", "va", "mem", "b", "cnt", "st", "ub", "uw", "vd", body + "\n//# sourceURL=gx-vertex-decoder.js"); }
+    try { return new Function("g", "m", "o", "va", "mem", "b", "cnt", "st", "ub", "uw", "vd", "md", "dv", body + "\n//# sourceURL=gx-vertex-decoder.js"); }
     catch (e) { console.warn("GX: decodificador de vértices", e); return null; }
   }
 
@@ -6354,7 +6364,9 @@ class FlipperWebGL2 {
       const hw = this.hw, base = hw.reserveRaw(count), vb = hw.rawVerts, mem = this.bus.mem8;
       if (L.decodeRaw === undefined) L.decodeRaw = L.decode ? this.compileDecoder(L, true) : null;
       const dec = L.decodeRaw;
-      if (dec !== null) dec(this, m, start, vb, mem, base * RAW_FLOATS, count, RAW_FLOATS, hw.rawBytes, hw.rawWords, hw.rawPairs);
+      // DataView del buffer de comandos (mem8 o el gather pipe; se guarda el último) y de MEM1 para el decodificador
+      if (m !== this._cvSrc) { this._cvSrc = m; this._cv = m === mem ? this.bus.dv : new DataView(m.buffer, m.byteOffset, m.byteLength); }
+      if (dec !== null && start + count * L.size <= m.length) dec(this, m, start, vb, mem, base * RAW_FLOATS, count, RAW_FLOATS, hw.rawBytes, hw.rawWords, hw.rawPairs, this._cv, this.bus.dv);
       else for (let i = 0; i < count; i++) { this.decodeVertex(m, start + i * L.size, L); packRawVertex(this._va, vb, hw.rawBytes, (base + i) * RAW_FLOATS); }
       hw.pushIndices(prim, base, count);
       const nt = prim <= 1 ? (count >> 2) * 2 : prim === 2 ? (count / 3) | 0 : count - 2;
@@ -6585,6 +6597,17 @@ class FlipperWebGL2 {
   fitCanvas() {
     const c = this.canvas;
     if (!c || typeof c.clientWidth !== "number") return;
+    // Leer clientWidth obliga al navegador a recalcular el diseño si algo de la página cambió (las estadísticas
+    // cambian cada segundo): solo se lee cuando el ResizeObserver avisa de un cambio de tamaño (o de zoom).
+    if (this._fitObs === undefined) {
+      this._fitDirty = true;
+      this._fitObs = typeof ResizeObserver === "function" ? new ResizeObserver(() => { this._fitDirty = true; }) : null;
+      // En píxeles de dispositivo: avisa también si cambia devicePixelRatio (otra pantalla, zoom) sin cambiar el
+      // tamaño CSS. Firefox no conoce esa caja: ahí la normal.
+      if (this._fitObs) try { this._fitObs.observe(c, { box: "device-pixel-content-box" }); } catch (e) { this._fitObs.observe(c); }
+    }
+    if (this._fitObs && !this._fitDirty) return;
+    this._fitDirty = false;
     const dpr = (typeof devicePixelRatio === "number" && devicePixelRatio > 0) ? devicePixelRatio : 1;
     const w = Math.min(3840, Math.round(c.clientWidth * dpr)), h = Math.min(2160, Math.round(c.clientHeight * dpr));
     if (w >= 64 && h >= 48 && (w !== c.width || h !== c.height)) { c.width = w; c.height = h; }

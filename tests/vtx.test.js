@@ -44,7 +44,7 @@ const N = +(process.env.N || 3000);
     const RF = run("RAW_FLOATS"), rawDec = gx.compileDecoder(L, true);
     const rv = new Float32Array(RF * 3), rb = new Uint8ClampedArray(rv.buffer), pv = new Float32Array(RF * 3), pb = new Uint8ClampedArray(pv.buffer);
     rv.fill(-7); pv.fill(-7);
-    rawDec(gx, m, 0, rv, mem, RF, 2, RF, rb, new Uint32Array(rv.buffer), new Float64Array(rv.buffer));
+    rawDec(gx, m, 0, rv, mem, RF, 2, RF, rb, new Uint32Array(rv.buffer), new Float64Array(rv.buffer), new DataView(m.buffer), run("bus.dv"));
     for (let k = 0; k < 2; k++) { va.fill(-7); gx.decodeVertex(m, k * L.size, L); run("packRawVertex")(va, pv, pb, (k + 1) * RF); }
     // Bit a bit (los bytes de color e índices pueden formar un NaN); solo se acepta NaN ≠ NaN en los flotantes
     const rw = new Uint32Array(rv.buffer), pw = new Uint32Array(pv.buffer);
