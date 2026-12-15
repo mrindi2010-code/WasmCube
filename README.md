@@ -1,29 +1,36 @@
 # WasmCube — Emulador de GameCube en el navegador
 
-**Versión 1.2.7.** WasmCube es un emulador de GameCube escrito desde cero en JavaScript y WebGL2. Funciona en
+**Versión 1.3.0.** WasmCube es un emulador de GameCube escrito desde cero en JavaScript y WebGL2. Funciona en
 **Chrome, Brave o Edge** sin instalar nada y sin servidor, también en Chromebook. Las imágenes de disco nunca
 salen de tu equipo.
 
 ## Uso rápido
 
-1. Descarga `build/WasmCube-1.2.7.html`: es el emulador completo en un solo archivo.
+1. Descarga `build/WasmCube-1.3.0.html`: es el emulador completo en un solo archivo.
 2. Ábrelo con doble clic.
 3. Arrastra una imagen `.iso` / `.gcm` **sin comprimir** (RVZ/GCZ/WIA/CISO no: conviértelas antes a ISO).
-4. Pulsa **▶ Jugar**. El perfil de rendimiento se elige solo; puedes cambiarlo debajo de la pantalla.
+4. Pulsa **▶ Jugar**. El perfil de rendimiento se elige solo; puedes cambiarlo en **Ajustes rápidos**, a la derecha.
+
+Los juegos que abras quedan en **Recientes**: en Chrome y Edge se vuelven a abrir con un clic. Arriba a la derecha
+eliges el tema de color (Índigo, Especia, Jade, Neón o Plata) y en **Pantalla** puedes poner líneas de TV o un
+efecto de televisor CRT.
 
 Controles por defecto: stick WASD/flechas · C-stick IJKL · A=Z · B=X · X=C · Y=V · Start=Enter · L/R=Q/E ·
 Z=Espacio · cruceta TFGH. Los mandos USB/Bluetooth se detectan solos; uno de Xbox (o compatible) viene ya
 asignado: A→A, X→B, B→X, Y→Y, RB/LB→Z, Menú→Start, LT/RT→L/R analógicos, sticks y cruceta. Todo se puede
 cambiar en **🎮 Controles** (dos teclas y dos entradas del mando por botón, y la zona muerta de los sticks).
 
-El contador de la imagen muestra **VPS** (campos de vídeo por segundo: 60, o 50 en PAL, es la velocidad real de la
+El panel **Rendimiento** (y su versión pequeña sobre la imagen, F7) muestra la velocidad de los últimos 2 minutos,
+**VPS** (campos de vídeo por segundo: 60, o 50 en PAL, es la velocidad real de la
 consola = 100 %) y **FPS del juego** (imágenes nuevas por segundo; RE4 y Sunshine dibujan 30 en una GameCube real).
 **Resolución** (junto a la pantalla) dibuja el juego a 2×, 3× o 4× para quitar los bordes dentados; "Auto" usa 2× con gráfica dedicada y la nativa con la integrada.
 Los juegos europeos que lo admiten (p. ej. Sunshine) arrancan en modo 60 Hz.
 
 El volumen está junto a la pantalla; en **Avanzado → Sonido** se puede apagar el sonido (algunos juegos van algo
-más rápido) y elegir el margen de audio. Doble clic en la imagen = pantalla completa. F2 guarda el estado de la
-partida y F4 lo carga.
+más rápido) y elegir el margen de audio.
+
+Atajos: **F1** ayuda · **F2** guardar estado · **F3** pausa · **F4** cargar estado · **F7** rendimiento en pantalla ·
+**F9** captura PNG · **Alt+Intro** o doble clic en la imagen = pantalla completa.
 
 Para desarrollar, abre `index.html` (usa los archivos de `css/` y `js/` sin empaquetar).
 
@@ -68,6 +75,7 @@ js/core/              núcleo del emulador, independiente de la interfaz
   savestate.js        estados guardados
   emulator.js         controlador (carga, arranque, bucle, presets) — sin DOM
 js/ui/launcher.js     interfaz: conecta el HTML con CubeEmulator
+js/ui/perfviz.js      gráficos de rendimiento (HUD y panel)
 build/                build.mjs y el archivo único generado
 native/               stubs C++ para un futuro núcleo Wasm (build_wasm.sh, requiere Emscripten)
 tests/                pruebas en Node (npm test = tests/run-all.js): core, gpu, jit, vtx, input, audio, memcard, savestate, launcher.smoke

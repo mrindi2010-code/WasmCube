@@ -1,0 +1,48 @@
+# Integración continua: pruebas sin navegador y empaquetado en cada push y pull request.
+# No hace falta instalar nada: el proyecto no tiene dependencias, solo Node.
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pruebas:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Pruebas (npm test)
+        run: npm test
+
+      - name: Empaquetado (npm run build)
+        run: npm run build
+
+      # El HTML empaquetado está en el repositorio: si alguien cambia el código y no lo regenera,
+      # el archivo que descargan los usuarios queda desfasado. Se comprueba aquí.
+      - name: El build subido coincide con el código
+        run: |
+          if [ -n "$(git status --porcelain build/)" ]; then
+            echo "::error::build/ no coincide con el código. Ejecuta npm run build y sube el HTML generado."
+            git status --short build/
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WasmCube-html
+          path: build/WasmCube-*.html
+          if-no-files-found: error

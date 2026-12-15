@@ -15,6 +15,9 @@
 
 const HW_FLOATS = 36;                 // floats por vértice: x,y,z,1/w, color0, color1, (s,t,q)×8 (= V[0..35])
 const HW_ZMAX = 16777215;
+// Ajuste de rango de la niebla (ver fogParams en gpu.js): ze *= r(|x − centro|), interpolando las 10 muestras
+const FOG_RANGE_GLSL = "if(uFogR.x>0.0){float d=abs(gl_FragCoord.x-uFogR.y)*uFogR.z;int ri=min(int(d),9);" +
+  "float rr=ri<9?mix(uFogK[ri],uFogK[ri+1],d-float(ri)):uFogK[9];ze*=rr;}";
 const RAW_MAX = 65536;
 // Factores de mezcla del GX → GL (6 y 7 = alfa del destino, dependen de si el EFB tiene alfa)
 const BLEND_SRC = [0, 1, 0x0306, 0x0307, 0x0302, 0x0303];   // ZERO ONE DST_COLOR ONE_MINUS_DST_COLOR SRC_ALPHA ONE_MINUS_SRC_ALPHA
@@ -289,8 +292,8 @@ void main(){
     L.push("in vec4 vC0;in vec4 vC1;in float vZw;in float vIw;");
     for (const c of usedCoords) L.push(`in vec3 vT${c};`);
     for (const m of usedMaps) L.push(`uniform highp sampler2D uS${m};`);
-    L.push("uniform int R[16];uniform int K[16];uniform float uConstA;");
-    if (pe.fog) L.push("uniform vec3 uFog;uniform vec3 uFogC;");
+    L.push("uniform int R[16];uniform int K[16];uniform float uConstA;uniform int uZPre;uniform float uLB[8];");
+    if (pe.fog) L.push("uniform vec3 uFog;uniform vec3 uFogC;uniform vec3 uFogR;uniform float uFogK[10];");
     if (ind) L.push("uniform float uIM[21];");
     L.push("layout(location=0) out vec4 oC;layout(location=1) out uint oZ;");
     L.push("void main(){");
@@ -305,7 +308,7 @@ void main(){
     L.push("int tR=255,tG=255,tB=255,tA=255,aR=0,aG=0,aB=0,aA=0,kR=0,kG=0,kB=0,kA=0;");
     if (ind) {
       // Búsquedas indirectas: s = alfa, t = azul, u = verde de la textura (coordenadas divididas por 2^escala)
-      ind.st.forEach((t, i) => L.push(`ivec3 I${i}=ivec4(texture(uS${t.map},tc${t.coord}/vec2(${1 << t.ss}.0,${1 << t.ts}.0))*255.0+0.5).abg;`));
+      ind.st.forEach((t, i) => L.push(`ivec3 I${i}=ivec4(texture(uS${t.map},tc${t.coord}/vec2(${1 << t.ss}.0,${1 << t.ts}.0),uLB[${t.map}])*255.0+0.5).abg;`));
       L.push("vec2 prevUV=vec2(0.0),tci=vec2(0.0);int bumpA=0;");
     }
 
@@ -361,7 +364,7 @@ void main(){
           L.push(`prevUV=uv;tci=uv/sz;}`);
           tc = "tci";
         }
-        L.push(`{ivec4 T=ivec4(texture(uS${st.map},${tc})*255.0+0.5);tR=T[${sw[0]}];tG=T[${sw[1]}];tB=T[${sw[2]}];tA=T[${sw[3]}];}`);
+        L.push(`{ivec4 T=ivec4(texture(uS${st.map},${tc},uLB[${st.map}])*255.0+0.5);tR=T[${sw[0]}];tG=T[${sw[1]}];tB=T[${sw[2]}];tA=T[${sw[3]}];}`);
       }
       if (st.usesRas) {
         if (st.chan < 2) {
@@ -418,7 +421,7 @@ void main(){
     if (!always) {
       const e0 = cmp(aC0, "fA", aRef0), e1 = cmp(aC1, "fA", aRef1);
       const ex = aLogic === 0 ? `(${e0})&&(${e1})` : aLogic === 1 ? `(${e0})||(${e1})` : aLogic === 2 ? `(${e0})!=(${e1})` : `(${e0})==(${e1})`;
-      L.push(`if(!(${ex}))discard;`);
+      L.push(`if(!(${ex})&&uZPre==0)discard;`);
     }
     // Profundidad lineal en pantalla (como el hardware), truncada a 24 bits
     L.push("float zl=floor(vZw/vIw);zl=clamp(zl,0.0,16777215.0);gl_FragDepth=zl/16777215.0;oZ=uint(zl);");
@@ -427,6 +430,7 @@ void main(){
       const type = pe.fog & 7, ortho = (pe.fog >>> 3) & 1;
       L.push("float zs=zl/16777216.0;");
       L.push(ortho ? "float ze=uFog.x*zs;" : "float den=uFog.y-zs;float ze=abs(den)>1e-9?uFog.x/den:1e9;");
+      if (pe.fog & 16) L.push(FOG_RANGE_GLSL);
       L.push("float ff=clamp(ze-uFog.z,0.0,1.0);");
       if (type === 4) L.push("ff=1.0-exp2(-8.0*ff);");
       else if (type === 5) L.push("ff=1.0-exp2(-8.0*ff*ff);");
@@ -460,7 +464,7 @@ precision highp float;precision highp int;
 in vec4 vC0;in vec4 vC1;in float vZw;in float vIw;
 `;
     for (let c = 0; c < 8; c++) s += `in vec3 vT${c};uniform highp sampler2D uS${c};\n`;
-    s += `uniform int R[16];uniform int K[16];uniform float uConstA;uniform vec3 uFog;uniform vec3 uFogC;
+    s += `uniform int R[16];uniform int K[16];uniform float uConstA;uniform int uZPre;uniform float uLB[8];uniform vec3 uFogR;uniform float uFogK[10];uniform vec3 uFog;uniform vec3 uFogC;
 uniform highp uvec4 uSt[16];uniform int uN;uniform ivec4 uSw[4];uniform int uProj;uniform ivec4 uPE;
 layout(location=0) out vec4 oC;layout(location=1) out uint oZ;
 ivec4 G0,G1,G2,G3;ivec4 TX;ivec4 RS;ivec4 KK;
@@ -471,7 +475,7 @@ ivec4 swz(ivec4 v,ivec4 sw){return ivec4(cmpI(v,sw.x),cmpI(v,sw.y),cmpI(v,sw.z),
 vec3 VT(int c){return c<4?(c<2?(c==0?vT0:vT1):(c==2?vT2:vT3)):(c<6?(c==4?vT4:vT5):(c==6?vT6:vT7));}
 vec2 TCo(int c){vec3 v=VT(c);vec2 t=v.xy;if(((uProj>>c)&1)!=0&&v.z!=0.0)t/=v.z;return t;}
 ivec4 smp(int m,vec2 t,vec2 dx,vec2 dy){
-  vec4 c;
+  vec4 c;float lb=exp2(uLB[m]);dx*=lb;dy*=lb;
   if(m<4){if(m<2){if(m==0)c=textureGrad(uS0,t,dx,dy);else c=textureGrad(uS1,t,dx,dy);}else{if(m==2)c=textureGrad(uS2,t,dx,dy);else c=textureGrad(uS3,t,dx,dy);}}
   else{if(m<6){if(m==4)c=textureGrad(uS4,t,dx,dy);else c=textureGrad(uS5,t,dx,dy);}else{if(m==6)c=textureGrad(uS6,t,dx,dy);else c=textureGrad(uS7,t,dx,dy);}}
   return ivec4(c*255.0+0.5);}
@@ -545,12 +549,13 @@ void main(){
   int al=uPE.x;int aRef0=al&255,aRef1=(al>>8)&255,aC0=(al>>16)&7,aC1=(al>>19)&7,aLog=(al>>22)&3;
   bool e0=acmp(aC0,fA,aRef0),e1=acmp(aC1,fA,aRef1);
   bool pass=aLog==0?(e0&&e1):(aLog==1?(e0||e1):(aLog==2?(e0!=e1):(e0==e1)));
-  if(!pass)discard;
+  if(!pass&&uZPre==0)discard;
   float zl=floor(vZw/vIw);zl=clamp(zl,0.0,16777215.0);gl_FragDepth=zl/16777215.0;oZ=uint(zl);
   int fog=uPE.w;
   if(fog!=0){
     int type=fog&7;float zs=zl/16777216.0;float ze;
     if(((fog>>3)&1)!=0)ze=uFog.x*zs;else{float den=uFog.y-zs;ze=abs(den)>1e-9?uFog.x/den:1e9;}
+    if(((fog>>4)&1)!=0){${FOG_RANGE_GLSL}}
     float ff=clamp(ze-uFog.z,0.0,1.0);
     if(type==4)ff=1.0-exp2(-8.0*ff);else if(type==5)ff=1.0-exp2(-8.0*ff*ff);
     else if(type==6)ff=exp2(-8.0*(1.0-ff));else if(type==7)ff=exp2(-8.0*(1.0-ff)*(1.0-ff));
@@ -627,7 +632,7 @@ void main(){
     const prog = p.prog;
     let out = null;
     if (gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-      out = { prog, uR: gl.getUniformLocation(prog, "R"), uK: gl.getUniformLocation(prog, "K"), uHalf: gl.getUniformLocation(prog, "uHalf"), uConstA: gl.getUniformLocation(prog, "uConstA"), uS: [], uFog: gl.getUniformLocation(prog, "uFog"), uFogC: gl.getUniformLocation(prog, "uFogC"),
+      out = { prog, uR: gl.getUniformLocation(prog, "R"), uK: gl.getUniformLocation(prog, "K"), uHalf: gl.getUniformLocation(prog, "uHalf"), uConstA: gl.getUniformLocation(prog, "uConstA"), uZPre: gl.getUniformLocation(prog, "uZPre"), lZP: 0, uLB: gl.getUniformLocation(prog, "uLB"), lLB: null, uS: [], uFog: gl.getUniformLocation(prog, "uFog"), uFogC: gl.getUniformLocation(prog, "uFogC"), uFogR: gl.getUniformLocation(prog, "uFogR"), uFogK: gl.getUniformLocation(prog, "uFogK"),
         raw: p.raw, uScOff: gl.getUniformLocation(prog, "uScOff"), uXF: gl.getUniformLocation(prog, "uXF"), uPM: gl.getUniformLocation(prog, "uPM"), uNM: gl.getUniformLocation(prog, "uNM"), mtxVer: -1, uIM: gl.getUniformLocation(prog, "uIM"),
         uSt: gl.getUniformLocation(prog, "uSt"), uN: gl.getUniformLocation(prog, "uN"), uSw: gl.getUniformLocation(prog, "uSw"), uProj: gl.getUniformLocation(prog, "uProj"), uPE: gl.getUniformLocation(prog, "uPE"), uberU: null };
       gl.useProgram(prog);
@@ -670,8 +675,31 @@ void main(){
     else for (const m of prog.uS) tex.push(m, units[m]);
     // Alfa de destino constante con mezcla: el hardware la escribe después de mezclar → segunda pasada solo de alfa
     const constA = (pe.dstAlpha & 0x100) && alpUpd && ((blend & 1) || ((blend >>> 11) & 1)) ? (pe.dstAlpha & 255) / 255 : -1;
-    this.cur = { prog, pe, hasDstAlpha, constA, zEn, zUpd, colUpd, alpUpd, tex, sc: { x0: sc.x0, y0: sc.y0, x1: sc.x1, y1: sc.y1 }, R, K,
-      raw: prog.raw, cull: cull | 0, scOffX: scOffX | 0, scOffY: scOffY | 0, U };
+    // Z temprana (BP 0x43 bit 6) con prueba alfa: el hardware escribe la Z antes del TEV, también en los píxeles que
+    // la prueba alfa descarta. En GL el descarte impide escribir la Z, así que se pinta primero solo la Z (sin
+    // descartar) y luego el color con la prueba de Z en "igual".
+    const al = pe.alpha, aC0 = (al >>> 16) & 7, aC1 = (al >>> 19) & 7, aLog = (al >>> 22) & 3;
+    const alphaAlways = (aLog === 0 && aC0 === 7 && aC1 === 7) || (aLog === 1 && (aC0 === 7 || aC1 === 7));
+    const zPre = !!(zUpd && pe.zEarly && !alphaAlways);
+    this.cur = { prog, pe, hasDstAlpha, constA, zPre, zEn, zUpd, colUpd, alpUpd, tex, sc: { x0: sc.x0, y0: sc.y0, x1: sc.x1, y1: sc.y1 }, R, K,
+      raw: prog.raw, cull: cull | 0, scOffX: scOffX | 0, scOffY: scOffY | 0, U, args: [key, stages, coordProj, swaps, pe] };
+    return true;
+  }
+
+  /* Cambia el lote actual entre vértices crudos (transformados en la GPU) y ya transformados en la CPU, con el mismo
+   * TEV. Las líneas y los puntos se ensanchan en pantalla y llegan transformados aunque el resto vaya crudo.
+   * Devuelve false si el programa no está listo (aún se compila en segundo plano). */
+  setRaw(raw) {
+    const c = this.cur;
+    if (!c) return false;
+    raw = !!raw && this.rawOk;
+    if (c.raw === raw) return true;
+    const a = c.args;
+    const prog = c.U ? this.program(null, null, null, null, "#uber", raw, false, this.uberSrc || (this.uberSrc = GxHardware.uberSource()))
+      : this.program(a[1], a[2], a[3], a[4], a[0], raw);
+    if (!prog) return false;
+    this.flush();
+    c.prog = prog; c.raw = prog.raw;
     return true;
   }
 
@@ -810,7 +838,16 @@ void main(){
     if (!sameInts(p.lK, cur.K)) { gl.uniform1iv(p.uK, cur.K); p.lK = Array.from(cur.K); }
     if (p.lHw !== this.W || p.lHh !== this.H) { gl.uniform2f(p.uHalf, this.W / 2, this.H / 2); p.lHw = this.W; p.lHh = this.H; }
     if (p.uIM && cur.IM && !sameInts(p.lIM, cur.IM)) { gl.uniform1fv(p.uIM, cur.IM); p.lIM = Array.from(cur.IM); }
-    if (p.uFog && cur.fog && !sameInts(p.lFog, cur.fog)) { const f = cur.fog; gl.uniform3f(p.uFog, f[0], f[1], f[2]); gl.uniform3f(p.uFogC, f[3], f[4], f[5]); p.lFog = Array.from(f); }
+    if (p.uFog && cur.fog) {
+      // El centro del ajuste de rango pasa a píxeles de gl_FragCoord (EFB a escala S); el paso entre muestras, 32·S
+      const f = cur.fog, fr = f.length > 6 ? [1, (f[6] - 342 - cur.scOffX) * S, 1 / (32 * S)] : [0, 0, 0];
+      if (!sameInts(p.lFog, f) || !sameInts(p.lFogR, fr)) {
+        gl.uniform3f(p.uFog, f[0], f[1], f[2]); gl.uniform3f(p.uFogC, f[3], f[4], f[5]);
+        if (p.uFogR) gl.uniform3f(p.uFogR, fr[0], fr[1], fr[2]);
+        if (p.uFogK && f.length > 6) gl.uniform1fv(p.uFogK, f.slice(7, 17));
+        p.lFog = Array.from(f); p.lFogR = fr;
+      }
+    }
     const U = cur.U;
     if (U && p.uberU !== U) {
       // Configuración del TEV para el shader universal (solo cuando cambia)
@@ -837,6 +874,13 @@ void main(){
       }
     }
     if (gs.unit !== 0) { gl.activeTexture(gl.TEXTURE0); gs.unit = 0; }   // el resto del código cuenta con la unidad 0
+    if (p.uLB) {
+      // Sesgo de LOD por unidad (solo con mipmaps: sin ellos no cambia nada y así no se sube por cada dibujo)
+      const lb = this.flushLB || (this.flushLB = new Float32Array(8));
+      lb.fill(0);
+      for (let i = 0; i < cur.tex.length; i += 2) { const u = cur.tex[i + 1]; if (!u.gpuTex && u.levels && u.levels.length > 1) lb[cur.tex[i]] = u.lodBias || 0; }
+      if (!sameInts(p.lLB, lb)) { gl.uniform1fv(p.uLB, lb); p.lLB = Array.from(lb); }
+    }
     // Scissor
     const sc = cur.sc, sx = sc.x0 * S, sy = sc.y0 * S, sw = Math.max(0, sc.x1 - sc.x0 + 1) * S, sh = Math.max(0, sc.y1 - sc.y0 + 1) * S;
     if (gs.scOn !== true) { gl.enable(gl.SCISSOR_TEST); gs.scOn = true; }
@@ -893,8 +937,20 @@ void main(){
       draw = () => gl.drawArrays(gl.TRIANGLES, 0, n);
     }
     if (p.lCA !== -1) { gl.uniform1f(p.uConstA, -1); p.lCA = -1; }
+    const col = cur.colUpd || cur.alpUpd;
+    if (cur.zPre) {
+      // Primera pasada de la Z temprana: solo el adjunto de la Z entera y la profundidad, sin prueba alfa
+      gl.uniform1i(p.uZPre, 1); p.lZP = 1;
+      if (col) { this.glDrawBuffers(false, true); this.glColorMask(true, true); }
+      draw();
+      if (col) {
+        gl.uniform1i(p.uZPre, 0); p.lZP = 0;
+        this.glDrawBuffers(true, false); this.glColorMask(!!cur.colUpd, !!cur.alpUpd);
+        this.glDepthFunc(gl.EQUAL); this.glDepthMask(false);
+      }
+    } else if (p.lZP !== 0) { gl.uniform1i(p.uZPre, 0); p.lZP = 0; }
     if (cur.constA >= 0) this.glColorMask(!!cur.colUpd, false);
-    draw();
+    if (!cur.zPre || col) draw();
     if (cur.constA >= 0) {
       // Misma geometría y prueba alfa; solo escribe la alfa constante donde pintó la primera pasada
       gl.uniform1f(p.uConstA, cur.constA); p.lCA = cur.constA;

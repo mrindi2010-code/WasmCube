@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <!--
-  WasmCube 1.2.7 — emulador de GameCube en un solo archivo.
+  WasmCube 1.3.0 — emulador de GameCube en un solo archivo.
   Código abierto bajo licencia MIT: https://github.com/mrindi2010-code/WasmCube
   Generado con build/build.mjs; no editar a mano.
 -->
@@ -9,174 +9,300 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0b0a1c">
   <title>WasmCube — Emulador de GameCube en el navegador</title>
   <meta name="description" content="WasmCube: emulador de GameCube que funciona en el navegador, sin instalar nada.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M32 4 58 18v28L32 60 6 46V18Z' fill='%238b5cf6'/%3E%3Cpath d='M32 4 58 18 32 32 6 18Z' fill='%23ec4899'/%3E%3Cpath d='M32 32 58 18v28L32 60Z' fill='%2322d3ee'/%3E%3C/svg%3E">
   <style>
-/* WasmCube — estilos del launcher (tema neón) */
+/* WasmCube — estilos del launcher.
+ * Estética "cubo translúcido": fondo con un mosaico isométrico de cubos, pantalla dentro de un marco de consola
+ * con LEDs y una barra de mandos debajo. Los temas solo cambian las variables de color (data-theme en <html>). */
+:root, :root[data-theme="indigo"] {
+  --bg: #08081a; --bg-2: #11102b;
+  --accent: #7d6bff; --accent-2: #b3a8ff; --accent-3: #4fd1ff; --accent-ink: #fff;
+  --tint: 125, 107, 255;            /* acento en RGB, para las transparencias */
+  --tint-2: 79, 209, 255;
+}
+:root[data-theme="spice"] { --bg: #120a06; --bg-2: #22130b; --accent: #ff8a3d; --accent-2: #ffc08f; --accent-3: #ffd23f; --accent-ink: #1a0d04;
+  --tint: 255, 138, 61; --tint-2: 255, 210, 63; }
+:root[data-theme="jade"] { --bg: #05110e; --bg-2: #0a1f19; --accent: #2fd6a3; --accent-2: #9df2d6; --accent-3: #7ee0ff; --accent-ink: #03130d;
+  --tint: 47, 214, 163; --tint-2: 126, 224, 255; }
+:root[data-theme="neon"] { --bg: #0a0613; --bg-2: #160b26; --accent: #ec4899; --accent-2: #f9a8d4; --accent-3: #22d3ee; --accent-ink: #fff;
+  --tint: 236, 72, 153; --tint-2: 34, 211, 238; }
+:root[data-theme="plata"] { --bg: #0c0d10; --bg-2: #17191f; --accent: #c3cbdb; --accent-2: #e8ecf4; --accent-3: #8fb8ff; --accent-ink: #111319;
+  --tint: 195, 203, 219; --tint-2: 143, 184, 255; }
+
 :root {
-  --bg: #07060f; --bg-2: #0d0b1d; --panel: rgba(20, 17, 40, .72); --panel-2: rgba(30, 25, 58, .78); --line: rgba(139, 92, 246, .22);
-  --line-2: rgba(139, 92, 246, .45);
-  --accent: #8b5cf6; --accent-2: #a78bfa; --pink: #ec4899; --cyan: #22d3ee;
-  --ok: #34f5a5; --warn: #fbbf24; --err: #ff5c7a;
-  --text: #eeeaff; --muted: #9b94c4;
-  --glow: 0 0 18px rgba(139, 92, 246, .45);
-  --neon: linear-gradient(110deg, #8b5cf6 0%, #ec4899 50%, #22d3ee 100%);
-  --mono: ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace;
-  --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  --display: "Segoe UI Black", "Arial Black", system-ui, sans-serif;
-  --radius: 16px;
+  --panel: rgba(18, 18, 36, .72); --panel-2: rgba(26, 26, 50, .8); --panel-solid: #121226;
+  --line: rgba(var(--tint), .2); --line-2: rgba(var(--tint), .42);
+  --ok: #34d399; --warn: #fbbf24; --err: #ff5c7a;
+  --text: #eceaf6; --muted: #9a98b8;
+  --glow: 0 0 18px rgba(var(--tint), .45);
+  --grad: linear-gradient(120deg, var(--accent) 0%, var(--accent-3) 100%);
+  --mono: ui-monospace, "Cascadia Mono", "SF Mono", Consolas, Menlo, monospace;
+  --sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  --display: "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --radius: 18px;
+  /* Gráficos de rendimiento: colores fijos (no dependen del tema), validados sobre el panel oscuro */
+  --viz-series: #338ced; --viz-good: #0aac23; --viz-warn: #fbb315; --viz-crit: #dc3c3d;
+  --viz-grid: rgba(255, 255, 255, .08); --viz-axis: rgba(255, 255, 255, .22);
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
-html { background: var(--bg); }
+html { background: var(--bg); transition: background .4s; }
 body { color: var(--text); font: 14px/1.5 var(--sans); min-height: 100vh; position: relative; overflow-x: hidden; }
-/* Fondo: rejilla en perspectiva y luces de neón */
+/* Fondo: luz del acento arriba y un mosaico isométrico de cubos muy tenue */
 body::before { content: ""; position: fixed; inset: 0; z-index: -2; pointer-events: none;
   background:
-    radial-gradient(900px 520px at 12% -8%, rgba(139, 92, 246, .28), transparent 60%),
-    radial-gradient(800px 520px at 100% 0%, rgba(236, 72, 153, .18), transparent 60%),
-    radial-gradient(900px 600px at 50% 120%, rgba(34, 211, 238, .14), transparent 60%),
-    linear-gradient(180deg, var(--bg-2), var(--bg)); }
-body::after { content: ""; position: fixed; left: -50%; right: -50%; bottom: -10vh; height: 55vh; z-index: -1; pointer-events: none;
-  background-image: linear-gradient(rgba(139, 92, 246, .18) 1px, transparent 1px), linear-gradient(90deg, rgba(139, 92, 246, .18) 1px, transparent 1px);
-  background-size: 56px 56px; transform: perspective(420px) rotateX(62deg); transform-origin: bottom;
-  mask-image: linear-gradient(to top, rgba(0, 0, 0, .9), transparent 85%); -webkit-mask-image: linear-gradient(to top, rgba(0, 0, 0, .9), transparent 85%);
-  animation: gridmove 6s linear infinite; }
-@keyframes gridmove { to { background-position: 0 56px, 0 0; } }
+    radial-gradient(1000px 560px at 15% -10%, rgba(var(--tint), .22), transparent 62%),
+    radial-gradient(800px 520px at 100% 10%, rgba(var(--tint-2), .10), transparent 60%),
+    linear-gradient(180deg, var(--bg-2), var(--bg) 70%); }
+body::after { content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none; opacity: .9;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='56' height='97' viewBox='0 0 56 97'%3E%3Cg fill='none' stroke='%23fff' stroke-opacity='.045' stroke-width='1'%3E%3Cpath d='M28 0 56 16.17V48.5L28 64.67 0 48.5V16.17Z M28 32.33V64.67 M28 32.33 0 16.17 M28 32.33 56 16.17'/%3E%3Cpath d='M0 48.5 28 64.67V97L0 113.17 M0 80.83V113.17 M0 80.83 28 64.67'/%3E%3Cpath d='M56 48.5 28 64.67 M56 80.83V113.17'/%3E%3Cpath d='M0 0V16.17 M56 0V16.17'/%3E%3C/g%3E%3C/svg%3E");
+  mask-image: radial-gradient(ellipse at 50% 0%, #000 20%, transparent 80%); -webkit-mask-image: radial-gradient(ellipse at 50% 0%, #000 20%, transparent 80%); }
 button, select, input { font: inherit; color: inherit; }
 code, .mono { font-family: var(--mono); }
 .hidden { display: none !important; }
 .muted { color: var(--muted); }
 .small { font-size: 12.5px; }
-::selection { background: rgba(236, 72, 153, .45); }
+::selection { background: rgba(var(--tint), .45); }
 
-.app { max-width: 1180px; margin: 0 auto; padding: 16px; display: flex; flex-direction: column; gap: 16px; }
+.app { max-width: 1440px; margin: 0 auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 16px; }
 
 /* ---------- barra superior ---------- */
-.topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px;
-  background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }
-.brand { display: flex; align-items: center; gap: 14px; }
-.logo { width: 48px; height: 48px; flex-shrink: 0; filter: drop-shadow(0 0 10px rgba(139, 92, 246, .7)); animation: float 4s ease-in-out infinite; }
-@keyframes float { 50% { transform: translateY(-3px) rotate(-4deg); } }
-h1 { font: 900 24px/1.05 var(--display); letter-spacing: .08em; text-transform: uppercase;
-  background: var(--neon); -webkit-background-clip: text; background-clip: text; color: transparent; filter: drop-shadow(0 0 12px rgba(236, 72, 153, .35)); }
-h1 .ver { font: 700 11px var(--mono); letter-spacing: .04em; vertical-align: middle; margin-left: 8px; padding: 2px 7px; border-radius: 6px;
-  color: var(--cyan); -webkit-text-fill-color: var(--cyan); border: 1px solid rgba(34, 211, 238, .55); background: rgba(34, 211, 238, .08); text-transform: none; }
-.tagline { font-size: 12px; color: var(--muted); letter-spacing: .02em; }
-h2 { font: 800 12.5px var(--sans); text-transform: uppercase; letter-spacing: .12em; color: #d6ccff; margin-bottom: 10px; }
-h2::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 2px; background: var(--neon); box-shadow: 0 0 8px var(--pink); vertical-align: 1px; }
-.topbar-right { display: flex; gap: 8px; flex-wrap: wrap; }
+.topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 4px 4px 0; }
+.brand { display: flex; align-items: center; gap: 16px; }
+h1 { font: 300 26px/1.05 var(--display); letter-spacing: .02em; color: var(--text); }
+h1 b { font-weight: 800; background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+h1 .ver { font: 600 11px var(--mono); letter-spacing: .04em; vertical-align: middle; margin-left: 10px; padding: 2px 8px; border-radius: 999px;
+  color: var(--accent-2); border: 1px solid var(--line-2); background: rgba(var(--tint), .08); }
+.tagline { font-size: 12px; color: var(--muted); letter-spacing: .01em; margin-top: 3px; }
+h2 { font: 700 11.5px var(--sans); text-transform: uppercase; letter-spacing: .14em; color: var(--accent-2); margin-bottom: 10px; }
+.topbar-right { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 
-.chip { display: inline-flex; align-items: center; gap: 5px; padding: 4px 11px; border-radius: 999px; font: 700 11.5px var(--mono);
-  background: rgba(10, 8, 24, .6); border: 1px solid var(--line); color: var(--muted); white-space: nowrap; letter-spacing: .02em; }
-.chip.ok { color: var(--ok); border-color: rgba(52, 245, 165, .5); background: rgba(52, 245, 165, .07); box-shadow: 0 0 10px rgba(52, 245, 165, .18); }
-.chip.warn { color: var(--warn); border-color: rgba(251, 191, 36, .5); background: rgba(251, 191, 36, .07); }
-.chip.err { color: var(--err); border-color: rgba(255, 92, 122, .5); background: rgba(255, 92, 122, .07); }
+/* Logo: un cubo translúcido que gira con otro cubo macizo dentro (CSS 3D, sin imágenes) */
+.cube3d { width: 44px; height: 44px; perspective: 260px; position: relative; flex-shrink: 0; }
+.cube3d .cube { position: absolute; inset: 0; transform-style: preserve-3d; animation: cubespin 16s linear infinite; }
+.cube3d .f { position: absolute; inset: 0; display: block; border-radius: 4px; }
+.cube3d .outer .f { border: 1.5px solid rgba(var(--tint), .9); background: rgba(var(--tint), .12); box-shadow: inset 0 0 12px rgba(var(--tint), .35); }
+.cube3d .inner { inset: 13px; }
+.cube3d .inner .f { background: var(--accent-3); opacity: .92; border-radius: 2px; }
+.cube3d .inner .tp, .cube3d .inner .bt { filter: brightness(1.25); }
+.cube3d .inner .lt, .cube3d .inner .rt { filter: brightness(.7); }
+.cube3d .outer .fr { transform: translateZ(22px); } .cube3d .outer .bk { transform: rotateY(180deg) translateZ(22px); }
+.cube3d .outer .rt { transform: rotateY(90deg) translateZ(22px); } .cube3d .outer .lt { transform: rotateY(-90deg) translateZ(22px); }
+.cube3d .outer .tp { transform: rotateX(90deg) translateZ(22px); } .cube3d .outer .bt { transform: rotateX(-90deg) translateZ(22px); }
+.cube3d .inner .fr { transform: translateZ(9px); } .cube3d .inner .bk { transform: rotateY(180deg) translateZ(9px); }
+.cube3d .inner .rt { transform: rotateY(90deg) translateZ(9px); } .cube3d .inner .lt { transform: rotateY(-90deg) translateZ(9px); }
+.cube3d .inner .tp { transform: rotateX(90deg) translateZ(9px); } .cube3d .inner .bt { transform: rotateX(-90deg) translateZ(9px); }
+@keyframes cubespin { from { transform: rotateX(-28deg) rotateY(0); } to { transform: rotateX(-28deg) rotateY(360deg); } }
+body.playing .cube3d .cube { animation-duration: 5s; }
+
+/* Selector de tema */
+.themes { display: inline-flex; gap: 6px; padding: 5px 8px; border-radius: 999px; border: 1px solid var(--line); background: rgba(0, 0, 0, .25); }
+.swatch { width: 18px; height: 18px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; transition: transform .15s, border-color .15s; }
+.swatch:hover { transform: scale(1.15); }
+.swatch[aria-checked="true"] { border-color: #fff; }
+.swatch[data-theme="indigo"] { background: linear-gradient(135deg, #7d6bff, #4fd1ff); }
+.swatch[data-theme="spice"] { background: linear-gradient(135deg, #ff8a3d, #ffd23f); }
+.swatch[data-theme="jade"] { background: linear-gradient(135deg, #2fd6a3, #7ee0ff); }
+.swatch[data-theme="neon"] { background: linear-gradient(135deg, #ec4899, #22d3ee); }
+.swatch[data-theme="plata"] { background: linear-gradient(135deg, #e8ecf4, #6b7385); }
+
+.chip { display: inline-flex; align-items: center; gap: 5px; padding: 4px 11px; border-radius: 999px; font: 600 11.5px var(--mono);
+  background: rgba(0, 0, 0, .3); border: 1px solid var(--line); color: var(--muted); white-space: nowrap; letter-spacing: .01em; }
+.chip.ok { color: var(--ok); border-color: rgba(52, 211, 153, .45); background: rgba(52, 211, 153, .07); }
+.chip.warn { color: var(--warn); border-color: rgba(251, 191, 36, .45); background: rgba(251, 191, 36, .07); }
+.chip.err { color: var(--err); border-color: rgba(255, 92, 122, .45); background: rgba(255, 92, 122, .07); }
 
 .banner { padding: 12px 15px; border-radius: 12px; border: 1px solid; font-size: 13px; backdrop-filter: blur(8px); }
 .banner.err { background: rgba(255, 92, 122, .1); border-color: rgba(255, 92, 122, .5); color: #ffc7d1; }
 .banner.warn { background: rgba(251, 191, 36, .1); border-color: rgba(251, 191, 36, .5); color: #fde3a1; }
-.banner.info { background: rgba(139, 92, 246, .12); border-color: var(--line-2); color: #ddd3ff; }
+.banner.info { background: rgba(var(--tint), .12); border-color: var(--line-2); color: var(--text); }
 
-.card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px 18px;
-  backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); transition: border-color .2s, box-shadow .2s; }
-.card:hover { border-color: var(--line-2); }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px;
+  backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
 
 /* ---------- botones y campos ---------- */
-.btn { border: 0; border-radius: 12px; padding: 10px 18px; font-weight: 800; cursor: pointer; color: #fff; letter-spacing: .02em;
-  background: linear-gradient(135deg, var(--accent), #6d28d9); transition: filter .15s, transform .08s, box-shadow .2s; }
-.btn:hover:not(:disabled) { filter: brightness(1.15); box-shadow: var(--glow); }
+.btn { border: 0; border-radius: 12px; padding: 9px 16px; font-weight: 700; cursor: pointer; color: var(--accent-ink); letter-spacing: .01em;
+  background: var(--accent); transition: filter .15s, transform .08s, box-shadow .2s, background .2s; white-space: nowrap; }
+.btn:hover:not(:disabled) { filter: brightness(1.1); box-shadow: var(--glow); }
 .btn:active:not(:disabled) { transform: translateY(1px) scale(.98); }
-.btn:disabled { opacity: .4; cursor: not-allowed; filter: grayscale(.5); }
-.btn:focus-visible, select:focus-visible, input:focus-visible, .dropzone:focus-visible, summary:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
-.btn-ghost { background: rgba(10, 8, 24, .55); border: 1px solid var(--line-2); padding: 8px 14px; font-weight: 700; color: #e4dcff; }
-.btn-ghost:hover:not(:disabled) { background: rgba(139, 92, 246, .18); border-color: var(--accent-2); }
-.btn-play { position: relative; font: 900 17px var(--display); letter-spacing: .1em; text-transform: uppercase; padding: 13px 30px; color: #fff;
-  background: var(--neon); background-size: 200% 100%; box-shadow: 0 0 22px rgba(236, 72, 153, .45), 0 0 44px rgba(139, 92, 246, .3);
-  animation: neonshift 4s ease infinite, pulse 2.2s ease-in-out infinite; }
-.btn-play:disabled { animation: none; box-shadow: none; }
-.btn-play:hover:not(:disabled) { filter: brightness(1.12); }
-@keyframes neonshift { 50% { background-position: 100% 0; } }
-@keyframes pulse { 50% { box-shadow: 0 0 30px rgba(236, 72, 153, .65), 0 0 60px rgba(34, 211, 238, .3); } }
+.btn:disabled { opacity: .38; cursor: not-allowed; filter: grayscale(.5); }
+.btn:focus-visible, select:focus-visible, input:focus-visible, .dropzone:focus-visible, summary:focus-visible, .swatch:focus-visible,
+.recent-list button:focus-visible { outline: 2px solid var(--accent-3); outline-offset: 2px; }
+.btn-ghost { background: rgba(255, 255, 255, .04); border: 1px solid var(--line); padding: 8px 13px; font-weight: 600; color: var(--text); }
+.btn-ghost:hover:not(:disabled) { background: rgba(var(--tint), .16); border-color: var(--line-2); box-shadow: none; }
+.btn-sm { padding: 7px 11px; font-size: 12.5px; }
+.btn-xs { padding: 3px 9px; font-size: 11.5px; border-radius: 8px; }
+.btn-icon { min-width: 36px; padding-left: 0; padding-right: 0; text-align: center; }
+.btn-icon.off { border-color: rgba(255, 92, 122, .6); color: var(--err); }
+.btn-play { font: 700 15px var(--display); letter-spacing: .06em; text-transform: uppercase; padding: 10px 26px; min-width: 132px;
+  background: var(--grad); color: var(--accent-ink); box-shadow: 0 0 22px rgba(var(--tint), .4); }
+.btn-play:not(:disabled) { animation: breathe 2.6s ease-in-out infinite; }
+@keyframes breathe { 50% { box-shadow: 0 0 34px rgba(var(--tint), .65), 0 0 60px rgba(var(--tint-2), .25); } }
 
-select, input[type="text"], input[type="search"] { background: rgba(10, 8, 24, .7); border: 1px solid var(--line-2); border-radius: 10px; padding: 7px 10px; }
-select:hover, input[type="text"]:hover, input[type="search"]:hover { border-color: var(--accent-2); }
-select option { background: #16122c; }
+select, input[type="text"], input[type="search"] { background: rgba(0, 0, 0, .35); border: 1px solid var(--line); border-radius: 10px; padding: 7px 10px; }
+select:hover, input[type="text"]:hover, input[type="search"]:hover { border-color: var(--line-2); }
+select option { background: var(--panel-solid); }
 input[type="text"] { font-family: var(--mono); width: 130px; }
-.field { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .08em; font-weight: 700; }
-.field select { text-transform: none; letter-spacing: normal; font-weight: 500; color: var(--text); }
+input[type="range"] { accent-color: var(--accent); }
+.field { display: grid; grid-template-columns: 92px 1fr; align-items: center; gap: 10px; font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+.field select { min-width: 0; width: 100%; color: var(--text); }
 .field-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; font-size: 13px; }
 .toggle { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; margin-bottom: 8px; }
-.toggle input { width: 16px; height: 16px; accent-color: var(--pink); }
+.toggle input { width: 16px; height: 16px; accent-color: var(--accent); }
 .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .row.spread { justify-content: space-between; margin-bottom: 8px; }
-.row h2 { margin: 0; }
+.row h2, .row .toggle { margin: 0; }
+kbd { font: 600 11.5px var(--mono); padding: 2px 7px; border-radius: 6px; border: 1px solid var(--line-2); border-bottom-width: 2px; background: rgba(0, 0, 0, .35); }
 
-/* ---------- tarjeta del juego ---------- */
-.game-card { position: relative; overflow: hidden; }
-.game-card::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 2px; background: var(--neon); opacity: .9; }
-.dropzone { border: 2px dashed var(--line-2); border-radius: 14px; padding: 26px; text-align: center; cursor: pointer;
-  display: flex; flex-direction: column; align-items: center; gap: 6px; transition: border-color .2s, background .2s, box-shadow .2s; }
-.dropzone strong { font: 900 16px var(--display); letter-spacing: .06em; text-transform: uppercase; }
-.dropzone:hover, .dropzone.over { border-color: var(--pink); background: rgba(236, 72, 153, .06); box-shadow: inset 0 0 30px rgba(139, 92, 246, .18); }
-.drop-icon { font-size: 34px; filter: drop-shadow(0 0 10px rgba(34, 211, 238, .6)); transition: transform .6s; }
-.dropzone:hover .drop-icon { transform: rotate(360deg); }
-body.dragging .dropzone { border-color: var(--cyan); background: rgba(34, 211, 238, .08); }
+/* ---------- distribución: pantalla + columna lateral ---------- */
+.console { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 18px; align-items: start; }
+.screen-col { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.rail { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+/* En pantallas estrechas el disco y los recientes van antes que la pantalla (es lo primero que hay que tocar) */
+@media (max-width: 1080px) { .console { grid-template-columns: 1fr; } .rail { display: contents; }
+  .game-card, .recent-card { order: -1; } }
 
-.game-info { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; }
-#bnrCanvas { width: 192px; height: 64px; image-rendering: pixelated; border-radius: 10px; border: 1px solid var(--line-2); background: #05040c;
-  flex-shrink: 0; box-shadow: 0 0 16px rgba(139, 92, 246, .35); }
-.game-text { flex: 1 1 260px; min-width: 0; }
-.game-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font: 900 19px var(--display); letter-spacing: .02em; }
-.checks { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 4px; font-size: 12px; }
-.checks .ok { color: #9ff7d0; } .checks .bad { color: #ffb4c0; }
-.transport { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+/* ---------- marco de la pantalla ---------- */
+.bezel { position: relative; border-radius: 24px; padding: 10px 12px 12px; border: 1px solid var(--line-2);
+  background: linear-gradient(180deg, rgba(var(--tint), .12), rgba(var(--tint), .03) 30%, rgba(0, 0, 0, .25)), var(--panel);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .08), 0 24px 70px rgba(0, 0, 0, .55); transition: box-shadow .5s; }
+body.playing .bezel { box-shadow: inset 0 1px 0 rgba(255, 255, 255, .08), 0 0 50px rgba(var(--tint), .22), 0 24px 70px rgba(0, 0, 0, .55); }
+.bezel-bar { display: flex; align-items: center; gap: 10px; padding: 2px 6px 9px; min-height: 34px; }
+.now-playing { flex: 1; min-width: 0; font: 600 12.5px var(--sans); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; letter-spacing: .02em; }
+body.playing .now-playing { color: var(--text); }
+.led { width: 8px; height: 8px; border-radius: 50%; background: #34344a; box-shadow: inset 0 0 2px rgba(0, 0, 0, .8); flex-shrink: 0; transition: background .2s, box-shadow .2s; }
+.led.on { background: #3ef08a; box-shadow: 0 0 8px #3ef08a; }
+.led.paused { background: #f5b83d; box-shadow: 0 0 6px #f5b83d; }
+.led.disc.on { background: var(--accent-3); box-shadow: 0 0 8px var(--accent-3); animation: blink .35s steps(2) infinite; }
+@keyframes blink { 50% { opacity: .35; } }
 
-/* ---------- pantalla ---------- */
-.stage-wrap { display: flex; flex-direction: column; gap: 12px; align-items: center; }
-.stage { position: relative; width: 100%; max-width: min(960px, calc((100vh - 120px) * 4 / 3)); aspect-ratio: 4 / 3;
-  background: #000; border-radius: 14px; overflow: hidden; border: 1px solid var(--line-2);
-  box-shadow: 0 0 0 1px rgba(236, 72, 153, .15), 0 0 30px rgba(139, 92, 246, .3), 0 20px 60px rgba(0, 0, 0, .6); transition: box-shadow .4s; }
-body.playing .stage { box-shadow: 0 0 0 1px rgba(34, 211, 238, .25), 0 0 40px rgba(236, 72, 153, .35), 0 0 80px rgba(139, 92, 246, .25), 0 20px 60px rgba(0, 0, 0, .6); }
-.stage.stretch { aspect-ratio: 16 / 9; max-width: min(1180px, calc((100vh - 120px) * 16 / 9)); }
+.stage { position: relative; width: 100%; max-width: min(100%, calc((100vh - 190px) * 4 / 3)); margin: 0 auto; aspect-ratio: 4 / 3;
+  background: #000; border-radius: 12px; overflow: hidden; box-shadow: 0 0 0 1px rgba(0, 0, 0, .8), inset 0 0 0 1px rgba(255, 255, 255, .04); }
+.stage.stretch { aspect-ratio: 16 / 9; max-width: min(100%, calc((100vh - 190px) * 16 / 9)); }
 .stage canvas { width: 100%; height: 100%; display: block; }
 .stage.pixel canvas { image-rendering: pixelated; }
-.stage:fullscreen { max-width: none; width: 100vw; height: 100vh; border: 0; border-radius: 0; display: flex; align-items: center; justify-content: center; box-shadow: none; }
+.stage:fullscreen { max-width: none; width: 100vw; height: 100vh; border-radius: 0; display: flex; align-items: center; justify-content: center; box-shadow: none; }
 .stage:fullscreen canvas { width: auto; height: 100%; max-width: 100%; aspect-ratio: 4 / 3; }
 .stage.stretch:fullscreen canvas { width: 100%; aspect-ratio: auto; }
+.stage.idle, .stage.idle canvas { cursor: none; }
+.stage.idle .stage-fs { opacity: 0; }
+/* Efectos de pantalla: líneas de barrido y viñeta (solo CSS encima del canvas; no tocan la emulación) */
+.stage.scan::after, .stage.crt::after { content: ""; position: absolute; inset: 0; pointer-events: none; z-index: 1;
+  background: repeating-linear-gradient(0deg, rgba(0, 0, 0, .22) 0 1px, transparent 1px 3px); }
+.stage.crt::after { background:
+  radial-gradient(ellipse at center, transparent 58%, rgba(0, 0, 0, .55) 100%),
+  repeating-linear-gradient(0deg, rgba(0, 0, 0, .28) 0 1px, transparent 1px 3px),
+  repeating-linear-gradient(90deg, rgba(255, 0, 0, .035) 0 1px, rgba(0, 255, 0, .035) 1px 2px, rgba(0, 0, 255, .035) 2px 3px); }
+.stage.crt canvas { filter: saturate(1.12) contrast(1.05); }
 
 .overlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
   padding: 24px; text-align: center; z-index: 2;
-  background: radial-gradient(circle at center, rgba(40, 24, 80, .9), rgba(5, 4, 12, .97)); }
-.overlay::after { content: ""; position: absolute; inset: 0; pointer-events: none;
-  background: repeating-linear-gradient(0deg, rgba(255, 255, 255, .035) 0 1px, transparent 1px 3px); }
-.overlay-title { font: 900 18px var(--display); letter-spacing: .1em; text-transform: uppercase; text-shadow: 0 0 14px rgba(236, 72, 153, .6); }
+  background: radial-gradient(circle at 50% 45%, rgba(var(--tint), .22), rgba(4, 4, 12, .97) 70%); }
+.overlay-title { font: 600 17px var(--display); letter-spacing: .06em; }
 .overlay-sub { font-size: 11.5px; color: var(--muted); }
-.spinner { width: 46px; height: 46px; border-radius: 50%; border: 4px solid rgba(139, 92, 246, .18); border-top-color: var(--pink); border-right-color: var(--cyan);
-  animation: spin .9s linear infinite; box-shadow: 0 0 18px rgba(236, 72, 153, .35); }
-.spinner.paused { animation-play-state: paused; border-top-color: var(--accent); border-right-color: rgba(139, 92, 246, .18); box-shadow: none; }
-@keyframes spin { to { transform: rotate(360deg); } }
-.progress { width: min(360px, 90%); height: 8px; border-radius: 999px; background: rgba(10, 8, 24, .8); border: 1px solid var(--line-2); overflow: hidden; }
-.progress-bar { height: 100%; width: 0; background: var(--neon); box-shadow: 0 0 12px rgba(236, 72, 153, .7); transition: width .3s ease; }
-.hud { position: absolute; left: 10px; bottom: 10px; z-index: 3; pointer-events: none; font-size: 11.5px; padding: 4px 9px; color: var(--ok);
-  border-radius: 8px; background: rgba(5, 4, 12, .75); border: 1px solid rgba(52, 245, 165, .4); text-shadow: 0 0 6px rgba(52, 245, 165, .6); }
+.spinner { width: 46px; height: 46px; border-radius: 12px; border: 2px solid rgba(var(--tint), .9); background: rgba(var(--tint), .1);
+  animation: tumble 1.6s cubic-bezier(.6, 0, .4, 1) infinite; box-shadow: 0 0 22px rgba(var(--tint), .4); }
+.spinner.paused { animation: none; transform: rotate(45deg) scale(.8); opacity: .55; box-shadow: none; }
+@keyframes tumble { 0% { transform: rotate(0); border-radius: 12px; } 50% { transform: rotate(180deg); border-radius: 50%; } 100% { transform: rotate(360deg); border-radius: 12px; } }
+.progress { width: min(360px, 90%); height: 4px; border-radius: 999px; background: rgba(255, 255, 255, .08); overflow: hidden; }
+.progress-bar { height: 100%; width: 0; background: var(--grad); box-shadow: 0 0 12px rgba(var(--tint), .7); transition: width .3s ease; }
 .stage-fs { position: absolute; right: 10px; bottom: 10px; z-index: 3; width: 36px; height: 36px; border-radius: 10px; border: 1px solid var(--line-2);
-  background: rgba(5, 4, 12, .65); cursor: pointer; font-size: 16px; opacity: .7; transition: opacity .15s, box-shadow .15s; }
+  background: rgba(5, 5, 14, .65); cursor: pointer; font-size: 18px; opacity: .55; transition: opacity .2s, box-shadow .2s; }
 .stage-fs:hover { opacity: 1; box-shadow: var(--glow); }
 .stage:fullscreen .stage-fs { display: none; }
 
-.quickbar { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; justify-content: center; width: 100%; padding: 12px 14px;
-  background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }
-.quickbar .toggle { margin: 0; }
+/* ---------- barra de mandos ---------- */
+.dock { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 4px 0; }
+.dock-group { display: inline-flex; align-items: center; gap: 6px; }
+.vol input[type="range"] { width: 100px; }
+.vol #volVal { width: 24px; text-align: right; color: var(--muted); }
 .controls-help { text-align: center; }
-.notice { color: var(--muted); border-left: 3px solid var(--pink); padding: 8px 14px; background: rgba(236, 72, 153, .05); border-radius: 0 10px 10px 0; }
-.notice strong { color: #ffc2e2; }
+.notice { color: var(--muted); border-left: 3px solid var(--accent); padding: 8px 14px; background: rgba(var(--tint), .05); border-radius: 0 10px 10px 0; }
+.notice strong { color: var(--accent-2); }
+
+/* ---------- tarjeta del juego ---------- */
+.dropzone { border: 1.5px dashed var(--line-2); border-radius: 14px; padding: 22px 14px; text-align: center; cursor: pointer;
+  display: flex; flex-direction: column; align-items: center; gap: 4px; transition: border-color .2s, background .2s; }
+.dropzone strong { font: 700 15px var(--display); letter-spacing: .04em; }
+.dropzone:hover, .dropzone.over { border-color: var(--accent); background: rgba(var(--tint), .07); }
+body.dragging .dropzone { border-color: var(--accent-3); background: rgba(var(--tint-2), .08); }
+/* Disco dibujado con CSS: brillo cónico que gira al pasar el ratón */
+.disc-art { width: 64px; height: 64px; border-radius: 50%; margin-bottom: 8px; position: relative;
+  background: conic-gradient(from 20deg, #d9dbe8, rgba(var(--tint), .9), #f4f4ff, rgba(var(--tint-2), .8), #d9dbe8, rgba(var(--tint), .7), #d9dbe8);
+  box-shadow: 0 0 22px rgba(var(--tint), .4), inset 0 0 0 1px rgba(255, 255, 255, .3); transition: transform 1.2s ease; }
+.disc-art::before { content: ""; position: absolute; inset: 24px; border-radius: 50%; background: var(--bg-2); box-shadow: 0 0 0 5px rgba(255, 255, 255, .45); }
+.dropzone:hover .disc-art, body.dragging .disc-art { transform: rotate(540deg); }
+
+.game-info { display: flex; flex-direction: column; gap: 10px; }
+#bnrCanvas { width: 100%; max-width: 300px; aspect-ratio: 3 / 1; height: auto; image-rendering: pixelated; border-radius: 10px; border: 1px solid var(--line-2);
+  background: #05040c; box-shadow: 0 0 20px rgba(var(--tint), .25); }
+.game-text { min-width: 0; }
+.game-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font: 700 17px var(--display); }
+.checks { display: flex; flex-wrap: wrap; gap: 2px 10px; margin-top: 4px; font-size: 11.5px; }
+.checks .ok { color: #9ff0c8; } .checks .bad { color: #ffb4c0; }
+
+/* ---------- recientes ---------- */
+.recent-list { list-style: none; display: flex; flex-direction: column; gap: 6px; }
+.recent-list button { width: 100%; display: grid; grid-template-columns: 72px 1fr; gap: 10px; align-items: center; text-align: left; padding: 6px;
+  border-radius: 12px; border: 1px solid transparent; background: rgba(255, 255, 255, .03); cursor: pointer; transition: border-color .15s, background .15s; }
+.recent-list button:hover { border-color: var(--line-2); background: rgba(var(--tint), .1); }
+.recent-list img, .recent-list .noimg { width: 72px; height: 24px; border-radius: 5px; image-rendering: pixelated; background: #05040c; object-fit: cover; }
+.recent-list b { display: block; font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.recent-list small { display: block; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* ---------- ajustes ---------- */
+.pad-row { margin-top: 4px; }
+
+/* ---------- panel de rendimiento (perfviz.js) ---------- */
+.perf-panel { display: flex; flex-direction: column; gap: 10px; }
+.kpis { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.kpi { background: rgba(0, 0, 0, .28); border: 1px solid var(--line); border-radius: 12px; padding: 8px 10px 6px; min-width: 0; }
+.kpi-label { font-size: 11px; color: var(--muted); }
+.kpi-value { font: 600 20px/1.2 var(--sans); color: var(--text); }
+.kpi-value small { font-size: 12px; font-weight: 500; color: var(--muted); margin-left: 2px; }
+.kpi svg { display: block; width: 100%; height: auto; margin-top: 2px; }
+.status { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--text); }
+.status i { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.status.good i { background: var(--viz-good); } .status.warn i { background: var(--viz-warn); } .status.crit i { background: var(--viz-crit); }
+.status.idle i { background: var(--muted); }
+.vchart { position: relative; }
+.vchart-title { font-size: 12px; color: var(--text); margin-bottom: 2px; }
+.vchart-sub { font-size: 11px; color: var(--muted); }
+.vchart svg { display: block; width: 100%; height: 132px; overflow: visible; }
+.vchart .tick { font: 10px var(--sans); fill: var(--muted); font-variant-numeric: tabular-nums; }
+.vchart .ref-label { font: 600 10px var(--sans); fill: var(--muted); }
+.vtip { position: absolute; pointer-events: none; z-index: 5; padding: 5px 8px; border-radius: 8px; font-size: 11.5px; white-space: nowrap;
+  background: rgba(10, 10, 20, .95); border: 1px solid var(--line-2); color: var(--text); box-shadow: 0 6px 20px rgba(0, 0, 0, .5); transform: translate(-50%, -100%); }
+.vtip b { font-weight: 600; }
+.vtable { margin-top: 4px; }
+.vtable summary { cursor: pointer; font-size: 11.5px; color: var(--muted); }
+.vtable .table-wrap { max-height: 160px; }
+
+/* HUD dentro de la pantalla: velocidad grande, estado con texto y una línea de los últimos 60 s */
+.hud { position: absolute; left: 10px; top: 10px; z-index: 3; pointer-events: none; padding: 7px 10px 6px; border-radius: 12px; width: 184px;
+  background: rgba(6, 6, 14, .72); border: 1px solid rgba(255, 255, 255, .12); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); color: #eceaf6; }
+.hud-top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.hud-val { font: 600 20px/1 var(--sans); }
+.hud-val small { font-size: 11px; color: #a7a5c4; margin-left: 1px; }
+.hud-sub { font: 11px var(--mono); color: #a7a5c4; margin-top: 2px; }
+.hud svg { display: block; width: 100%; height: auto; margin-top: 3px; }
+
+/* ---------- avisos flotantes ---------- */
+.toasts { position: fixed; right: 18px; bottom: 18px; z-index: 50; display: flex; flex-direction: column; gap: 8px; align-items: flex-end; pointer-events: none; }
+.toast { pointer-events: auto; max-width: min(420px, 90vw); padding: 10px 14px; border-radius: 12px; font-size: 13px; color: var(--text);
+  background: rgba(16, 16, 32, .95); border: 1px solid var(--line-2); box-shadow: 0 10px 30px rgba(0, 0, 0, .5), 0 0 20px rgba(var(--tint), .2);
+  animation: toastin .2s ease-out; }
+.toast.out { opacity: 0; transform: translateY(6px); transition: opacity .3s, transform .3s; }
+.toast.err { border-color: rgba(255, 92, 122, .6); }
+@keyframes toastin { from { opacity: 0; transform: translateY(8px); } }
 
 /* ---------- avanzado ---------- */
 .advanced { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }
-.advanced > summary { cursor: pointer; padding: 15px 18px; font-weight: 800; list-style: none; user-select: none; letter-spacing: .04em; }
+.advanced > summary { cursor: pointer; padding: 15px 18px; font-weight: 700; list-style: none; user-select: none; letter-spacing: .02em; }
 .advanced > summary::-webkit-details-marker { display: none; }
-.advanced > summary::before { content: "▸"; display: inline-block; margin-right: 8px; color: var(--pink); transition: transform .15s; }
+.advanced > summary::before { content: "▸"; display: inline-block; margin-right: 8px; color: var(--accent); transition: transform .15s; }
 .advanced[open] > summary::before { transform: rotate(90deg); }
 .adv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 12px; padding: 0 14px 14px; }
 .adv-grid .card { background: var(--panel-2); }
@@ -184,64 +310,61 @@ body.playing .stage { box-shadow: 0 0 0 1px rgba(34, 211, 238, .25), 0 0 40px rg
 .two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 10px; }
 
 .dump { background: #05040c; border: 1px solid var(--line); border-radius: 10px; padding: 10px; font: 12px/1.45 var(--mono);
-  color: #c4b8ff; overflow-x: auto; white-space: pre; min-height: 40px; }
+  color: var(--accent-2); overflow-x: auto; white-space: pre; min-height: 40px; }
 .gpr { display: grid; grid-template-columns: repeat(auto-fill, minmax(128px, 1fr)); gap: 3px 10px; font: 11.5px var(--mono);
   background: #05040c; border: 1px solid var(--line); border-radius: 10px; padding: 10px; margin-top: 10px; }
-.gpr div { display: flex; justify-content: space-between; } .gpr b { color: var(--cyan); font-weight: 500; }
+.gpr div { display: flex; justify-content: space-between; } .gpr b { color: var(--accent-3); font-weight: 500; }
 .kv { display: grid; grid-template-columns: minmax(110px, 150px) 1fr; gap: 5px 10px; font-size: 12.5px; }
 .kv .k { color: var(--muted); } .kv .v { font-family: var(--mono); word-break: break-word; }
 .metrics { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px; }
 .metric { background: #05040c; border: 1px solid var(--line); border-radius: 10px; padding: 6px 10px; }
 .metric span { display: block; font-size: 10.5px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
-.metric b { font: 600 12.5px var(--mono); color: #e6ddff; }
+.metric b { font: 600 12.5px var(--mono); color: var(--text); }
 
 .table-wrap { overflow: auto; max-height: 260px; border: 1px solid var(--line); border-radius: 10px; margin-top: 8px; }
 .table-wrap.short { max-height: 200px; }
 table { width: 100%; border-collapse: collapse; font: 12px var(--mono); }
 th, td { padding: 5px 10px; text-align: left; border-bottom: 1px solid var(--line); white-space: nowrap; }
-th { position: sticky; top: 0; background: #120f26; color: var(--accent-2); }
-tbody tr:hover { background: rgba(139, 92, 246, .08); }
+th { position: sticky; top: 0; background: var(--panel-solid); color: var(--accent-2); }
+tbody tr:hover { background: rgba(var(--tint), .08); }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 
 .footer { text-align: center; padding-bottom: 8px; }
 .footer a { color: var(--accent-2); }
 
-/* barras de desplazamiento */
-* { scrollbar-width: thin; scrollbar-color: rgba(139, 92, 246, .5) transparent; }
+* { scrollbar-width: thin; scrollbar-color: rgba(var(--tint), .5) transparent; }
 
 @media (max-width: 640px) {
   .app { padding: 8px; gap: 10px; }
-  .transport { width: 100%; }
+  .bezel { padding: 6px; border-radius: 16px; }
+  .dock { justify-content: center; }
   .btn-play { flex: 1; }
-  h1 { font-size: 20px; }
+  h1 { font-size: 22px; }
+  .themes { order: 5; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }
-.state-btns { display: inline-flex; gap: 6px; align-items: center; }
-.btn-sm { padding: 6px 10px; font-size: 12px; }
 
-/* ---------- volumen ---------- */
-.vol { display: inline-flex; align-items: center; gap: 6px; }
-.vol input[type="range"] { width: 110px; accent-color: var(--pink); }
-.vol #volVal { width: 24px; text-align: right; color: var(--muted); }
-.btn-icon { width: 34px; padding: 6px 0; text-align: center; }
-.btn-icon.off { border-color: rgba(255, 92, 122, .6); color: var(--err); }
-
-/* ---------- ventana de controles ---------- */
+/* ---------- ventanas ---------- */
 .dialog { margin: auto; width: min(760px, 94vw); max-height: 90vh; padding: 18px 20px; color: var(--text);
-  background: linear-gradient(180deg, rgba(26, 20, 52, .97), rgba(12, 9, 26, .98)); border: 1px solid var(--line-2); border-radius: 18px;
-  box-shadow: 0 0 0 1px rgba(236, 72, 153, .15), 0 0 50px rgba(139, 92, 246, .35), 0 30px 80px rgba(0, 0, 0, .7); }
+  background: linear-gradient(180deg, rgba(var(--tint), .10), transparent 40%), var(--panel-solid); border: 1px solid var(--line-2); border-radius: 18px;
+  box-shadow: 0 0 50px rgba(var(--tint), .25), 0 30px 80px rgba(0, 0, 0, .7); }
+.dialog-sm { width: min(460px, 94vw); }
 .dialog[open] { display: flex; flex-direction: column; gap: 10px; animation: dlgin .18s ease-out; }
-.dialog::backdrop { background: rgba(5, 4, 12, .72); backdrop-filter: blur(4px); }
+.dialog::backdrop { background: rgba(4, 4, 10, .72); backdrop-filter: blur(4px); }
 @keyframes dlgin { from { opacity: 0; transform: translateY(8px) scale(.98); } }
+.keys-table { font: 13px var(--sans); }
+.keys-table td { border-bottom: 1px solid var(--line); padding: 7px 8px; white-space: normal; }
+.keys-table td:first-child { width: 130px; }
 .ctl-wrap { max-height: min(52vh, 520px); }
 .ctl-table td { padding: 4px 8px; }
-.ctl-table .ctl-name { color: #e4dcff; font-weight: 700; font-family: var(--sans); }
+.ctl-table .ctl-name { color: var(--text); font-weight: 700; font-family: var(--sans); }
 .ctl-bind { width: 100%; min-width: 92px; padding: 5px 8px; border-radius: 8px; cursor: pointer; font: 600 12px var(--mono); text-align: center;
-  background: rgba(10, 8, 24, .7); border: 1px solid var(--line-2); color: #e9e2ff; transition: border-color .15s, box-shadow .15s; }
-.ctl-bind.pad { color: #b9f3ff; }
+  background: rgba(0, 0, 0, .35); border: 1px solid var(--line); color: var(--text); transition: border-color .15s, box-shadow .15s; }
+.ctl-bind.pad { color: var(--accent-3); }
 .ctl-bind.empty { color: var(--muted); }
-.ctl-bind:hover { border-color: var(--accent-2); box-shadow: var(--glow); }
-.ctl-bind.listening { border-color: var(--pink); color: #ffd0ea; box-shadow: 0 0 14px rgba(236, 72, 153, .55); animation: pulse 1.2s ease-in-out infinite; }
-.ctl-dead input[type="range"] { flex: 1; accent-color: var(--cyan); }
+.ctl-bind:hover { border-color: var(--line-2); box-shadow: var(--glow); }
+.ctl-bind.listening { border-color: var(--accent); box-shadow: 0 0 14px rgba(var(--tint), .55); animation: breathe 1.2s ease-in-out infinite; }
+.ctl-dead input[type="range"] { flex: 1; }
 
 </style>
 </head>
@@ -250,76 +373,121 @@ tbody tr:hover { background: rgba(139, 92, 246, .08); }
 
     <header class="topbar">
       <div class="brand">
-        <svg class="logo" viewBox="0 0 64 64" aria-hidden="true">
-          <defs>
-            <linearGradient id="lgTop" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f472b6"/><stop offset="1" stop-color="#a855f7"/></linearGradient>
-            <linearGradient id="lgL" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#7c3aed"/><stop offset="1" stop-color="#3b0f8c"/></linearGradient>
-            <linearGradient id="lgR" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#22d3ee"/><stop offset="1" stop-color="#0e5f9c"/></linearGradient>
-          </defs>
-          <path d="M32 4 58 18 32 32 6 18Z" fill="url(#lgTop)"/>
-          <path d="M6 18 32 32v28L6 46Z" fill="url(#lgL)"/>
-          <path d="M58 18 32 32v28l26-14Z" fill="url(#lgR)"/>
-          <path d="M32 18 44 24.5 32 31 20 24.5Z" fill="#0b0716" opacity=".55"/>
-          <path d="M32 4 58 18v28L32 60 6 46V18Z" fill="none" stroke="#fff" stroke-opacity=".35" stroke-width="1.2" stroke-linejoin="round"/>
-        </svg>
+        <div class="cube3d" aria-hidden="true">
+          <div class="cube outer"><i class="f fr"></i><i class="f bk"></i><i class="f rt"></i><i class="f lt"></i><i class="f tp"></i><i class="f bt"></i></div>
+          <div class="cube inner"><i class="f fr"></i><i class="f bk"></i><i class="f rt"></i><i class="f lt"></i><i class="f tp"></i><i class="f bt"></i></div>
+        </div>
         <div>
-          <h1>WasmCube<span class="ver" id="appVersion">v1.0.0</span></h1>
+          <h1>Wasm<b>Cube</b><span class="ver" id="appVersion">v1.0.0</span></h1>
           <p class="tagline" id="hwLine">Detectando equipo…</p>
         </div>
       </div>
       <div class="topbar-right">
         <span class="chip" id="chipSelfTest">Auto-test…</span>
         <span class="chip" id="chipPreset">Perfil: —</span>
+        <div class="themes" id="themePicker" role="radiogroup" aria-label="Tema de color">
+          <button type="button" class="swatch" data-theme="indigo" role="radio" title="Índigo"></button>
+          <button type="button" class="swatch" data-theme="spice" role="radio" title="Especia"></button>
+          <button type="button" class="swatch" data-theme="jade" role="radio" title="Jade"></button>
+          <button type="button" class="swatch" data-theme="neon" role="radio" title="Neón"></button>
+          <button type="button" class="swatch" data-theme="plata" role="radio" title="Plata"></button>
+        </div>
+        <button class="btn btn-ghost btn-sm btn-icon" id="btnHelp" type="button" title="Atajos de teclado (F1)">?</button>
       </div>
     </header>
 
     <div class="banner hidden" id="statusBanner" role="status"></div>
 
-    <!-- =========================== USUARIO =========================== -->
-    <main class="player">
+    <main class="console">
 
-      <section class="card game-card" id="gameCard">
-        <input type="file" id="fileInput" accept=".iso,.gcm" hidden>
-        <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Cargar juego">
-          <div class="drop-icon" aria-hidden="true">💿</div>
-          <div><strong>Inserta tu disco</strong></div>
-          <div>Arrastra aquí tu juego o haz clic para elegirlo</div>
-          <div class="muted small">Imagen de GameCube sin comprimir: .iso o .gcm</div>
-        </div>
-
-        <div class="game-info hidden" id="gameInfo">
-          <canvas id="bnrCanvas" width="96" height="32" aria-label="Banner del juego"></canvas>
-          <div class="game-text">
-            <div class="game-title-row">
-              <strong id="gameTitle">—</strong>
-              <span class="chip" id="chipCompat">—</span>
+      <!-- ======================= PANTALLA ======================= -->
+      <section class="screen-col">
+        <div class="bezel" id="bezel">
+          <div class="bezel-bar">
+            <span class="led" id="ledPower" title="Encendido"></span>
+            <span class="led disc" id="ledDisc" title="Actividad del lector de disco"></span>
+            <span class="now-playing" id="nowPlaying">Sin disco</span>
+            <span class="chip" id="chipSpeed" title="Velocidad emulada respecto a una GameCube real">Velocidad: —</span>
+          </div>
+          <div class="stage" id="stage">
+            <canvas id="glCanvas" width="640" height="480"></canvas>
+            <div class="overlay" id="overlay">
+              <div class="spinner paused" id="spinner"></div>
+              <div class="overlay-title" id="overlayTitle">Carga un juego para empezar</div>
+              <div class="progress"><div class="progress-bar" id="progressBar"></div></div>
+              <div class="overlay-sub mono" id="overlaySub">&nbsp;</div>
             </div>
-            <div class="muted small" id="gameSub">—</div>
-            <div class="checks" id="compatChecks"></div>
+            <div class="hud hidden" id="hud" aria-live="off"></div>
+            <button class="stage-fs" id="btnFullscreen" type="button" title="Pantalla completa (Alt+Intro o doble clic en la imagen)">⛶</button>
           </div>
-          <div class="transport">
-            <button class="btn btn-play" id="btnPlay" type="button" disabled>▶ Jugar</button>
-            <button class="btn btn-ghost hidden" id="btnPause" type="button">⏸ Pausa</button>
-            <button class="btn btn-ghost" id="btnReset" type="button" disabled title="Reiniciar el juego desde el principio">↺ Reiniciar</button>
-            <button class="btn btn-ghost" id="btnChange" type="button" title="Cargar otro juego">⏏ Cambiar</button>
+          <div class="dock">
+            <span class="dock-group">
+              <button class="btn btn-play" id="btnPlay" type="button" disabled>▶ Jugar</button>
+              <button class="btn btn-ghost hidden" id="btnPause" type="button" title="Pausa (F3)">⏸ Pausa</button>
+              <button class="btn btn-ghost btn-icon" id="btnReset" type="button" disabled title="Reiniciar el juego desde el principio">↺</button>
+              <button class="btn btn-ghost btn-icon" id="btnChange" type="button" title="Cargar otro juego">⏏</button>
+            </span>
+            <span class="dock-group state-btns" aria-label="Estados guardados">
+              <button class="btn btn-ghost btn-sm" id="btnStateSave" type="button" disabled title="Guardar el estado exacto de la partida (F2)">💾 Guardar</button>
+              <button class="btn btn-ghost btn-sm" id="btnStateLoad" type="button" disabled title="Volver al último estado guardado (F4)">↩ Cargar</button>
+              <button class="btn btn-ghost btn-sm btn-icon" id="btnStateExport" type="button" disabled title="Descargar el último estado guardado como archivo">⬇</button>
+              <button class="btn btn-ghost btn-sm btn-icon" id="btnStateImport" type="button" disabled title="Cargar un estado desde un archivo .cwss">⬆</button>
+              <input type="file" id="stateInput" accept=".cwss" hidden>
+            </span>
+            <span class="dock-group">
+              <button class="btn btn-ghost btn-sm btn-icon" id="btnShot" type="button" disabled title="Captura de pantalla en PNG (F9)">📷</button>
+              <button class="btn btn-ghost btn-sm" id="btnControls" type="button" title="Asignar teclas y botones del mando">🎮 Controles</button>
+            </span>
+            <span class="dock-group vol" title="Volumen del sonido">
+              <button class="btn btn-ghost btn-sm btn-icon" id="btnMute" type="button" title="Silenciar / activar sonido">🔊</button>
+              <input type="range" id="rngVolume" min="0" max="100" step="1" value="80" aria-label="Volumen">
+              <span class="mono small" id="volVal">80</span>
+            </span>
           </div>
         </div>
+        <p class="muted small controls-help" id="controlsHelp"></p>
       </section>
 
-      <section class="stage-wrap">
-        <div class="stage" id="stage">
-          <canvas id="glCanvas" width="640" height="480"></canvas>
-          <div class="overlay" id="overlay">
-            <div class="spinner paused" id="spinner"></div>
-            <div class="overlay-title" id="overlayTitle">Carga un juego para empezar</div>
-            <div class="progress"><div class="progress-bar" id="progressBar"></div></div>
-            <div class="overlay-sub mono" id="overlaySub">&nbsp;</div>
-          </div>
-          <div class="hud mono hidden" id="hud"></div>
-          <button class="stage-fs" id="btnFullscreen" type="button" title="Pantalla completa (doble clic en la imagen)">⛶</button>
-        </div>
+      <!-- ======================= LATERAL ======================= -->
+      <aside class="rail">
 
-        <div class="quickbar">
+        <section class="card game-card" id="gameCard">
+          <input type="file" id="fileInput" accept=".iso,.gcm" hidden>
+          <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Cargar juego">
+            <div class="disc-art" aria-hidden="true"><span></span></div>
+            <div><strong>Inserta tu disco</strong></div>
+            <div class="small">Arrastra aquí tu juego o haz clic para elegirlo</div>
+            <div class="muted small">Imagen de GameCube sin comprimir: .iso o .gcm</div>
+          </div>
+
+          <div class="game-info hidden" id="gameInfo">
+            <canvas id="bnrCanvas" width="96" height="32" aria-label="Banner del juego"></canvas>
+            <div class="game-text">
+              <div class="game-title-row">
+                <strong id="gameTitle">—</strong>
+                <span class="chip" id="chipCompat">—</span>
+              </div>
+              <div class="muted small" id="gameSub">—</div>
+              <div class="checks" id="compatChecks"></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="card recent-card hidden" id="recentCard">
+          <div class="row spread"><h2>Recientes</h2><button class="btn btn-ghost btn-xs" id="btnRecentClear" type="button" title="Olvidar la lista de juegos recientes">Borrar</button></div>
+          <ul class="recent-list" id="recentList"></ul>
+        </section>
+
+        <section class="card perf-card">
+          <div class="row spread">
+            <h2>Rendimiento</h2>
+            <label class="toggle small"><input type="checkbox" id="chkHud" checked> <span>En pantalla</span></label>
+          </div>
+          <div class="perf-panel" id="perfPanel"></div>
+        </section>
+
+        <section class="card settings-card">
+          <h2>Ajustes rápidos</h2>
           <label class="field">
             <span>Rendimiento</span>
             <select id="selPreset">
@@ -354,33 +522,24 @@ tbody tr:hover { background: rgba(139, 92, 246, .08); }
               <option value="stretch">Estirar 16:9</option>
             </select>
           </label>
-          <label class="toggle"><input type="checkbox" id="chkHud" checked> <span>Mostrar FPS</span></label>
-          <span class="vol" title="Volumen del sonido">
-            <button class="btn btn-ghost btn-sm btn-icon" id="btnMute" type="button" title="Silenciar / activar sonido">🔊</button>
-            <input type="range" id="rngVolume" min="0" max="100" step="1" value="80" aria-label="Volumen">
-            <span class="mono small" id="volVal">80</span>
-          </span>
-          <button class="btn btn-ghost btn-sm" id="btnControls" type="button" title="Asignar teclas y botones del mando">🎮 Controles</button>
-          <span class="state-btns">
-            <button class="btn btn-ghost btn-sm" id="btnStateSave" type="button" disabled title="Guardar el estado exacto de la partida (F2)">💾 Guardar estado</button>
-            <button class="btn btn-ghost btn-sm" id="btnStateLoad" type="button" disabled title="Volver al último estado guardado (F4)">↩ Cargar estado</button>
-            <button class="btn btn-ghost btn-sm" id="btnStateExport" type="button" disabled title="Descargar el último estado guardado como archivo">⬇</button>
-            <button class="btn btn-ghost btn-sm" id="btnStateImport" type="button" disabled title="Cargar un estado desde un archivo .cwss">⬆</button>
-            <input type="file" id="stateInput" accept=".cwss" hidden>
-          </span>
-          <span class="chip" id="chipSpeed" title="Velocidad emulada respecto a una GameCube real">Velocidad: —</span>
-          <span class="chip" id="chipPad" title="Mando detectado">⌨ Teclado</span>
-        </div>
-
-        <p class="muted small controls-help" id="controlsHelp"></p>
-      </section>
-
-      <p class="notice small">
-        <strong>WasmCube <span id="noticeVersion"></span>:</strong> CPU con recompilador JIT, gráficos por WebGL2 (TEV, iluminación,
-        niebla, texturas indirectas, copias EFB, resolución interna hasta 4×), sonido (AX y JAudio), Memory Card, estados guardados
-        y mandos. Todavía faltan líneas y puntos, y la velocidad depende del juego y del equipo.
-      </p>
+          <label class="field">
+            <span>Pantalla</span>
+            <select id="selCrt" title="Efecto sobre la imagen del juego">
+              <option value="off">Limpia</option>
+              <option value="scan">Líneas de TV</option>
+              <option value="crt">Televisor CRT</option>
+            </select>
+          </label>
+          <div class="row pad-row"><span class="chip" id="chipPad" title="Mando detectado">⌨ Teclado</span></div>
+        </section>
+      </aside>
     </main>
+
+    <p class="notice small">
+      <strong>WasmCube <span id="noticeVersion"></span>:</strong> CPU con recompilador JIT, gráficos por WebGL2 (TEV, iluminación,
+      niebla, texturas indirectas, copias EFB, resolución interna hasta 4×), sonido (AX y JAudio), Memory Card, estados guardados
+      y mandos. La velocidad depende del juego y del equipo: el panel de rendimiento la muestra en directo.
+    </p>
 
     <!-- =========================== AVANZADO =========================== -->
     <details class="advanced" id="advanced">
@@ -531,6 +690,25 @@ tbody tr:hover { background: rgba(139, 92, 246, .08); }
       </div>
     </dialog>
 
+    <dialog class="dialog dialog-sm" id="dlgHelp" aria-labelledby="helpTitle">
+      <div class="row spread"><h2 id="helpTitle">Atajos de teclado</h2></div>
+      <table class="keys-table">
+        <tbody>
+          <tr><td><kbd>F1</kbd></td><td>Esta ayuda</td></tr>
+          <tr><td><kbd>F2</kbd></td><td>Guardar estado</td></tr>
+          <tr><td><kbd>F3</kbd></td><td>Pausa / continuar</td></tr>
+          <tr><td><kbd>F4</kbd></td><td>Cargar el último estado</td></tr>
+          <tr><td><kbd>F7</kbd></td><td>Mostrar u ocultar el rendimiento en pantalla</td></tr>
+          <tr><td><kbd>F9</kbd></td><td>Captura de pantalla (PNG)</td></tr>
+          <tr><td><kbd>Alt</kbd> + <kbd>Intro</kbd></td><td>Pantalla completa (o doble clic en la imagen)</td></tr>
+        </tbody>
+      </table>
+      <p class="muted small" id="helpPad"></p>
+      <div class="row spread"><span></span><button class="btn" id="helpClose" type="button">Entendido</button></div>
+    </dialog>
+
+    <div class="toasts" id="toasts" aria-live="polite"></div>
+
     <footer class="muted small footer">
       WasmCube funciona sin instalar nada: abre el archivo en Chrome, Brave o Edge. Las imágenes de disco nunca salen de tu equipo.
       · Código abierto (MIT) · <a href="https://github.com/mrindi2010-code/WasmCube" target="_blank" rel="noopener">GitHub</a>
@@ -546,7 +724,7 @@ tbody tr:hover { background: rgba(139, 92, 246, .08); }
  * tiene que funcionar con doble clic sin servidor. */
 "use strict";
 
-const WASMCUBE_VERSION = "1.2.7";
+const WASMCUBE_VERSION = "1.3.0";
 const GC_MAGIC_WORD = 0xC2339F3D, WII_MAGIC_WORD = 0x5D1C9EA3;
 const BOOT_HEADER_SIZE = 0x0440, BI2_OFFSET = 0x0440, BI2_FULL_SIZE = 0x2000;
 const APPLOADER_OFFSET = 0x2440, DOL_HEADER_SIZE = 0x0100;
@@ -707,7 +885,8 @@ class MemoryCardStore {
 
 const SETTINGS_KEY = "CubeWasmSettings_v2";
 const DEFAULT_SETTINGS = { perfPreset: "auto", frameSkip: "auto", scale: "fit", renderer: "gpu", viIrq: true, showHud: true, triCap: 0,
-  sound: true, volume: 80, muted: false, audioLatency: "normal", controls: null, resScale: "auto", pal60: true };
+  sound: true, volume: 80, muted: false, audioLatency: "normal", controls: null, resScale: "auto", pal60: true,
+  theme: "indigo", crt: "off" };
 
 function loadSettings() {
   try { return Object.assign({}, DEFAULT_SETTINGS, JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}")); }
@@ -762,6 +941,23 @@ const SaveFolder = {
       return { data: new Uint8Array(await f.arrayBuffer()), time: f.lastModified || 0 };
     } catch { return null; }
   }
+};
+
+/* Juegos recientes (lista en IndexedDB, almacén "handles"). Si el navegador da un FileSystemFileHandle (al abrir con
+ * el selector moderno o al soltar el archivo) se guarda con la entrada y el juego se vuelve a abrir con un clic; si
+ * no (Brave sin la API, por ejemplo), la entrada sirve de recordatorio y abre el selector de archivos. */
+const RecentGames = {
+  MAX: 8,
+  async list() { const l = await idbGet("handles", "recentGames"); return Array.isArray(l) ? l : []; },
+  async add(entry) {
+    const l = await this.list(), old = l.find(e => e.id === entry.id);
+    if (old && !entry.handle && old.handle) entry.handle = old.handle;     // no perder el handle de una apertura anterior
+    const out = [entry].concat(l.filter(e => e.id !== entry.id)).slice(0, this.MAX);
+    await idbPut("handles", "recentGames", out);
+    return out;
+  },
+  async remove(id) { const out = (await this.list()).filter(e => e.id !== id); await idbPut("handles", "recentGames", out); return out; },
+  async clear() { await idbPut("handles", "recentGames", []); return []; }
 };
 
 </script>
@@ -4101,6 +4297,9 @@ function encodeGxTexture(mem, addr, w, h, copyFmt, intensity, strideBytes, src) 
 
 const HW_FLOATS = 36;                 // floats por vértice: x,y,z,1/w, color0, color1, (s,t,q)×8 (= V[0..35])
 const HW_ZMAX = 16777215;
+// Ajuste de rango de la niebla (ver fogParams en gpu.js): ze *= r(|x − centro|), interpolando las 10 muestras
+const FOG_RANGE_GLSL = "if(uFogR.x>0.0){float d=abs(gl_FragCoord.x-uFogR.y)*uFogR.z;int ri=min(int(d),9);" +
+  "float rr=ri<9?mix(uFogK[ri],uFogK[ri+1],d-float(ri)):uFogK[9];ze*=rr;}";
 const RAW_MAX = 65536;
 // Factores de mezcla del GX → GL (6 y 7 = alfa del destino, dependen de si el EFB tiene alfa)
 const BLEND_SRC = [0, 1, 0x0306, 0x0307, 0x0302, 0x0303];   // ZERO ONE DST_COLOR ONE_MINUS_DST_COLOR SRC_ALPHA ONE_MINUS_SRC_ALPHA
@@ -4375,8 +4574,8 @@ void main(){
     L.push("in vec4 vC0;in vec4 vC1;in float vZw;in float vIw;");
     for (const c of usedCoords) L.push(`in vec3 vT${c};`);
     for (const m of usedMaps) L.push(`uniform highp sampler2D uS${m};`);
-    L.push("uniform int R[16];uniform int K[16];uniform float uConstA;");
-    if (pe.fog) L.push("uniform vec3 uFog;uniform vec3 uFogC;");
+    L.push("uniform int R[16];uniform int K[16];uniform float uConstA;uniform int uZPre;uniform float uLB[8];");
+    if (pe.fog) L.push("uniform vec3 uFog;uniform vec3 uFogC;uniform vec3 uFogR;uniform float uFogK[10];");
     if (ind) L.push("uniform float uIM[21];");
     L.push("layout(location=0) out vec4 oC;layout(location=1) out uint oZ;");
     L.push("void main(){");
@@ -4391,7 +4590,7 @@ void main(){
     L.push("int tR=255,tG=255,tB=255,tA=255,aR=0,aG=0,aB=0,aA=0,kR=0,kG=0,kB=0,kA=0;");
     if (ind) {
       // Búsquedas indirectas: s = alfa, t = azul, u = verde de la textura (coordenadas divididas por 2^escala)
-      ind.st.forEach((t, i) => L.push(`ivec3 I${i}=ivec4(texture(uS${t.map},tc${t.coord}/vec2(${1 << t.ss}.0,${1 << t.ts}.0))*255.0+0.5).abg;`));
+      ind.st.forEach((t, i) => L.push(`ivec3 I${i}=ivec4(texture(uS${t.map},tc${t.coord}/vec2(${1 << t.ss}.0,${1 << t.ts}.0),uLB[${t.map}])*255.0+0.5).abg;`));
       L.push("vec2 prevUV=vec2(0.0),tci=vec2(0.0);int bumpA=0;");
     }
 
@@ -4447,7 +4646,7 @@ void main(){
           L.push(`prevUV=uv;tci=uv/sz;}`);
           tc = "tci";
         }
-        L.push(`{ivec4 T=ivec4(texture(uS${st.map},${tc})*255.0+0.5);tR=T[${sw[0]}];tG=T[${sw[1]}];tB=T[${sw[2]}];tA=T[${sw[3]}];}`);
+        L.push(`{ivec4 T=ivec4(texture(uS${st.map},${tc},uLB[${st.map}])*255.0+0.5);tR=T[${sw[0]}];tG=T[${sw[1]}];tB=T[${sw[2]}];tA=T[${sw[3]}];}`);
       }
       if (st.usesRas) {
         if (st.chan < 2) {
@@ -4504,7 +4703,7 @@ void main(){
     if (!always) {
       const e0 = cmp(aC0, "fA", aRef0), e1 = cmp(aC1, "fA", aRef1);
       const ex = aLogic === 0 ? `(${e0})&&(${e1})` : aLogic === 1 ? `(${e0})||(${e1})` : aLogic === 2 ? `(${e0})!=(${e1})` : `(${e0})==(${e1})`;
-      L.push(`if(!(${ex}))discard;`);
+      L.push(`if(!(${ex})&&uZPre==0)discard;`);
     }
     // Profundidad lineal en pantalla (como el hardware), truncada a 24 bits
     L.push("float zl=floor(vZw/vIw);zl=clamp(zl,0.0,16777215.0);gl_FragDepth=zl/16777215.0;oZ=uint(zl);");
@@ -4513,6 +4712,7 @@ void main(){
       const type = pe.fog & 7, ortho = (pe.fog >>> 3) & 1;
       L.push("float zs=zl/16777216.0;");
       L.push(ortho ? "float ze=uFog.x*zs;" : "float den=uFog.y-zs;float ze=abs(den)>1e-9?uFog.x/den:1e9;");
+      if (pe.fog & 16) L.push(FOG_RANGE_GLSL);
       L.push("float ff=clamp(ze-uFog.z,0.0,1.0);");
       if (type === 4) L.push("ff=1.0-exp2(-8.0*ff);");
       else if (type === 5) L.push("ff=1.0-exp2(-8.0*ff*ff);");
@@ -4546,7 +4746,7 @@ precision highp float;precision highp int;
 in vec4 vC0;in vec4 vC1;in float vZw;in float vIw;
 `;
     for (let c = 0; c < 8; c++) s += `in vec3 vT${c};uniform highp sampler2D uS${c};\n`;
-    s += `uniform int R[16];uniform int K[16];uniform float uConstA;uniform vec3 uFog;uniform vec3 uFogC;
+    s += `uniform int R[16];uniform int K[16];uniform float uConstA;uniform int uZPre;uniform float uLB[8];uniform vec3 uFogR;uniform float uFogK[10];uniform vec3 uFog;uniform vec3 uFogC;
 uniform highp uvec4 uSt[16];uniform int uN;uniform ivec4 uSw[4];uniform int uProj;uniform ivec4 uPE;
 layout(location=0) out vec4 oC;layout(location=1) out uint oZ;
 ivec4 G0,G1,G2,G3;ivec4 TX;ivec4 RS;ivec4 KK;
@@ -4557,7 +4757,7 @@ ivec4 swz(ivec4 v,ivec4 sw){return ivec4(cmpI(v,sw.x),cmpI(v,sw.y),cmpI(v,sw.z),
 vec3 VT(int c){return c<4?(c<2?(c==0?vT0:vT1):(c==2?vT2:vT3)):(c<6?(c==4?vT4:vT5):(c==6?vT6:vT7));}
 vec2 TCo(int c){vec3 v=VT(c);vec2 t=v.xy;if(((uProj>>c)&1)!=0&&v.z!=0.0)t/=v.z;return t;}
 ivec4 smp(int m,vec2 t,vec2 dx,vec2 dy){
-  vec4 c;
+  vec4 c;float lb=exp2(uLB[m]);dx*=lb;dy*=lb;
   if(m<4){if(m<2){if(m==0)c=textureGrad(uS0,t,dx,dy);else c=textureGrad(uS1,t,dx,dy);}else{if(m==2)c=textureGrad(uS2,t,dx,dy);else c=textureGrad(uS3,t,dx,dy);}}
   else{if(m<6){if(m==4)c=textureGrad(uS4,t,dx,dy);else c=textureGrad(uS5,t,dx,dy);}else{if(m==6)c=textureGrad(uS6,t,dx,dy);else c=textureGrad(uS7,t,dx,dy);}}
   return ivec4(c*255.0+0.5);}
@@ -4631,12 +4831,13 @@ void main(){
   int al=uPE.x;int aRef0=al&255,aRef1=(al>>8)&255,aC0=(al>>16)&7,aC1=(al>>19)&7,aLog=(al>>22)&3;
   bool e0=acmp(aC0,fA,aRef0),e1=acmp(aC1,fA,aRef1);
   bool pass=aLog==0?(e0&&e1):(aLog==1?(e0||e1):(aLog==2?(e0!=e1):(e0==e1)));
-  if(!pass)discard;
+  if(!pass&&uZPre==0)discard;
   float zl=floor(vZw/vIw);zl=clamp(zl,0.0,16777215.0);gl_FragDepth=zl/16777215.0;oZ=uint(zl);
   int fog=uPE.w;
   if(fog!=0){
     int type=fog&7;float zs=zl/16777216.0;float ze;
     if(((fog>>3)&1)!=0)ze=uFog.x*zs;else{float den=uFog.y-zs;ze=abs(den)>1e-9?uFog.x/den:1e9;}
+    if(((fog>>4)&1)!=0){${FOG_RANGE_GLSL}}
     float ff=clamp(ze-uFog.z,0.0,1.0);
     if(type==4)ff=1.0-exp2(-8.0*ff);else if(type==5)ff=1.0-exp2(-8.0*ff*ff);
     else if(type==6)ff=exp2(-8.0*(1.0-ff));else if(type==7)ff=exp2(-8.0*(1.0-ff)*(1.0-ff));
@@ -4713,7 +4914,7 @@ void main(){
     const prog = p.prog;
     let out = null;
     if (gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-      out = { prog, uR: gl.getUniformLocation(prog, "R"), uK: gl.getUniformLocation(prog, "K"), uHalf: gl.getUniformLocation(prog, "uHalf"), uConstA: gl.getUniformLocation(prog, "uConstA"), uS: [], uFog: gl.getUniformLocation(prog, "uFog"), uFogC: gl.getUniformLocation(prog, "uFogC"),
+      out = { prog, uR: gl.getUniformLocation(prog, "R"), uK: gl.getUniformLocation(prog, "K"), uHalf: gl.getUniformLocation(prog, "uHalf"), uConstA: gl.getUniformLocation(prog, "uConstA"), uZPre: gl.getUniformLocation(prog, "uZPre"), lZP: 0, uLB: gl.getUniformLocation(prog, "uLB"), lLB: null, uS: [], uFog: gl.getUniformLocation(prog, "uFog"), uFogC: gl.getUniformLocation(prog, "uFogC"), uFogR: gl.getUniformLocation(prog, "uFogR"), uFogK: gl.getUniformLocation(prog, "uFogK"),
         raw: p.raw, uScOff: gl.getUniformLocation(prog, "uScOff"), uXF: gl.getUniformLocation(prog, "uXF"), uPM: gl.getUniformLocation(prog, "uPM"), uNM: gl.getUniformLocation(prog, "uNM"), mtxVer: -1, uIM: gl.getUniformLocation(prog, "uIM"),
         uSt: gl.getUniformLocation(prog, "uSt"), uN: gl.getUniformLocation(prog, "uN"), uSw: gl.getUniformLocation(prog, "uSw"), uProj: gl.getUniformLocation(prog, "uProj"), uPE: gl.getUniformLocation(prog, "uPE"), uberU: null };
       gl.useProgram(prog);
@@ -4756,8 +4957,31 @@ void main(){
     else for (const m of prog.uS) tex.push(m, units[m]);
     // Alfa de destino constante con mezcla: el hardware la escribe después de mezclar → segunda pasada solo de alfa
     const constA = (pe.dstAlpha & 0x100) && alpUpd && ((blend & 1) || ((blend >>> 11) & 1)) ? (pe.dstAlpha & 255) / 255 : -1;
-    this.cur = { prog, pe, hasDstAlpha, constA, zEn, zUpd, colUpd, alpUpd, tex, sc: { x0: sc.x0, y0: sc.y0, x1: sc.x1, y1: sc.y1 }, R, K,
-      raw: prog.raw, cull: cull | 0, scOffX: scOffX | 0, scOffY: scOffY | 0, U };
+    // Z temprana (BP 0x43 bit 6) con prueba alfa: el hardware escribe la Z antes del TEV, también en los píxeles que
+    // la prueba alfa descarta. En GL el descarte impide escribir la Z, así que se pinta primero solo la Z (sin
+    // descartar) y luego el color con la prueba de Z en "igual".
+    const al = pe.alpha, aC0 = (al >>> 16) & 7, aC1 = (al >>> 19) & 7, aLog = (al >>> 22) & 3;
+    const alphaAlways = (aLog === 0 && aC0 === 7 && aC1 === 7) || (aLog === 1 && (aC0 === 7 || aC1 === 7));
+    const zPre = !!(zUpd && pe.zEarly && !alphaAlways);
+    this.cur = { prog, pe, hasDstAlpha, constA, zPre, zEn, zUpd, colUpd, alpUpd, tex, sc: { x0: sc.x0, y0: sc.y0, x1: sc.x1, y1: sc.y1 }, R, K,
+      raw: prog.raw, cull: cull | 0, scOffX: scOffX | 0, scOffY: scOffY | 0, U, args: [key, stages, coordProj, swaps, pe] };
+    return true;
+  }
+
+  /* Cambia el lote actual entre vértices crudos (transformados en la GPU) y ya transformados en la CPU, con el mismo
+   * TEV. Las líneas y los puntos se ensanchan en pantalla y llegan transformados aunque el resto vaya crudo.
+   * Devuelve false si el programa no está listo (aún se compila en segundo plano). */
+  setRaw(raw) {
+    const c = this.cur;
+    if (!c) return false;
+    raw = !!raw && this.rawOk;
+    if (c.raw === raw) return true;
+    const a = c.args;
+    const prog = c.U ? this.program(null, null, null, null, "#uber", raw, false, this.uberSrc || (this.uberSrc = GxHardware.uberSource()))
+      : this.program(a[1], a[2], a[3], a[4], a[0], raw);
+    if (!prog) return false;
+    this.flush();
+    c.prog = prog; c.raw = prog.raw;
     return true;
   }
 
@@ -4896,7 +5120,16 @@ void main(){
     if (!sameInts(p.lK, cur.K)) { gl.uniform1iv(p.uK, cur.K); p.lK = Array.from(cur.K); }
     if (p.lHw !== this.W || p.lHh !== this.H) { gl.uniform2f(p.uHalf, this.W / 2, this.H / 2); p.lHw = this.W; p.lHh = this.H; }
     if (p.uIM && cur.IM && !sameInts(p.lIM, cur.IM)) { gl.uniform1fv(p.uIM, cur.IM); p.lIM = Array.from(cur.IM); }
-    if (p.uFog && cur.fog && !sameInts(p.lFog, cur.fog)) { const f = cur.fog; gl.uniform3f(p.uFog, f[0], f[1], f[2]); gl.uniform3f(p.uFogC, f[3], f[4], f[5]); p.lFog = Array.from(f); }
+    if (p.uFog && cur.fog) {
+      // El centro del ajuste de rango pasa a píxeles de gl_FragCoord (EFB a escala S); el paso entre muestras, 32·S
+      const f = cur.fog, fr = f.length > 6 ? [1, (f[6] - 342 - cur.scOffX) * S, 1 / (32 * S)] : [0, 0, 0];
+      if (!sameInts(p.lFog, f) || !sameInts(p.lFogR, fr)) {
+        gl.uniform3f(p.uFog, f[0], f[1], f[2]); gl.uniform3f(p.uFogC, f[3], f[4], f[5]);
+        if (p.uFogR) gl.uniform3f(p.uFogR, fr[0], fr[1], fr[2]);
+        if (p.uFogK && f.length > 6) gl.uniform1fv(p.uFogK, f.slice(7, 17));
+        p.lFog = Array.from(f); p.lFogR = fr;
+      }
+    }
     const U = cur.U;
     if (U && p.uberU !== U) {
       // Configuración del TEV para el shader universal (solo cuando cambia)
@@ -4923,6 +5156,13 @@ void main(){
       }
     }
     if (gs.unit !== 0) { gl.activeTexture(gl.TEXTURE0); gs.unit = 0; }   // el resto del código cuenta con la unidad 0
+    if (p.uLB) {
+      // Sesgo de LOD por unidad (solo con mipmaps: sin ellos no cambia nada y así no se sube por cada dibujo)
+      const lb = this.flushLB || (this.flushLB = new Float32Array(8));
+      lb.fill(0);
+      for (let i = 0; i < cur.tex.length; i += 2) { const u = cur.tex[i + 1]; if (!u.gpuTex && u.levels && u.levels.length > 1) lb[cur.tex[i]] = u.lodBias || 0; }
+      if (!sameInts(p.lLB, lb)) { gl.uniform1fv(p.uLB, lb); p.lLB = Array.from(lb); }
+    }
     // Scissor
     const sc = cur.sc, sx = sc.x0 * S, sy = sc.y0 * S, sw = Math.max(0, sc.x1 - sc.x0 + 1) * S, sh = Math.max(0, sc.y1 - sc.y0 + 1) * S;
     if (gs.scOn !== true) { gl.enable(gl.SCISSOR_TEST); gs.scOn = true; }
@@ -4979,8 +5219,20 @@ void main(){
       draw = () => gl.drawArrays(gl.TRIANGLES, 0, n);
     }
     if (p.lCA !== -1) { gl.uniform1f(p.uConstA, -1); p.lCA = -1; }
+    const col = cur.colUpd || cur.alpUpd;
+    if (cur.zPre) {
+      // Primera pasada de la Z temprana: solo el adjunto de la Z entera y la profundidad, sin prueba alfa
+      gl.uniform1i(p.uZPre, 1); p.lZP = 1;
+      if (col) { this.glDrawBuffers(false, true); this.glColorMask(true, true); }
+      draw();
+      if (col) {
+        gl.uniform1i(p.uZPre, 0); p.lZP = 0;
+        this.glDrawBuffers(true, false); this.glColorMask(!!cur.colUpd, !!cur.alpUpd);
+        this.glDepthFunc(gl.EQUAL); this.glDepthMask(false);
+      }
+    } else if (p.lZP !== 0) { gl.uniform1i(p.uZPre, 0); p.lZP = 0; }
     if (cur.constA >= 0) this.glColorMask(!!cur.colUpd, false);
-    draw();
+    if (!cur.zPre || col) draw();
     if (cur.constA >= 0) {
       // Misma geometría y prueba alfa; solo escribe la alfa constante donde pintó la primera pasada
       gl.uniform1f(p.uConstA, cur.constA); p.lCA = cur.constA;
@@ -5998,7 +6250,8 @@ class FlipperWebGL2 {
     // Niebla (BP 0xF1 bits 21-23): 2 lineal, 4 exp, 5 exp², 6 exp inversa, 7 exp² inversa; bit 20 = ortográfica.
     // El tipo y la proyección cambian el shader; los parámetros van como uniforms (fogParams).
     const fogSel = (bp[0xF1] >>> 21) & 7;
-    if (fogSel >= 2 && fogSel !== 3) pe.fog = fogSel | (((bp[0xF1] >>> 20) & 1) << 3);
+    // Bit 4: ajuste de rango (BP 0xE8 bit 10), que espesa la niebla hacia los lados de la pantalla.
+    if (fogSel >= 2 && fogSel !== 3) pe.fog = fogSel | (((bp[0xF1] >>> 20) & 1) << 3) | (((bp[0xE8] >>> 10) & 1) << 4);
     // Texturas indirectas (agua, calor, distorsión): solo en la GPU. GENMODE[16:18] = etapas indirectas;
     // RAS1_IREF (0x27) = textura y coordenada de cada una; RAS1_SS0/1 (0x25/0x26) = escala de sus coordenadas;
     // IND_CMD (0x10+etapa) = cómo desplaza cada etapa TEV sus coordenadas.
@@ -6062,7 +6315,19 @@ class FlipperWebGL2 {
     const f20 = v => { H.u32[0] = ((((v >>> 19) & 1) << 31) | (((v >>> 11) & 0xFF) << 23) | ((v & 0x7FF) << 12)) >>> 0; return H.f32[0]; };
     const bs = bp[0xF0] & 0x1F, a = f20(bp[0xEE] & 0xFFFFF), c = f20(bp[0xF1] & 0xFFFFF);
     const A = a * Math.pow(2, bs), B = ((bp[0xEF] & 0xFFFFFF) / 8388608) * Math.pow(2, bs - 1), col = bp[0xF2];
-    return [A, B, c, (col >>> 16) & 255, (col >>> 8) & 255, col & 255];
+    const out = [A, B, c, (col >>> 16) & 255, (col >>> 8) & 255, col & 255];
+    // Ajuste de rango (BP 0xE8-0xED). La niebla del GX depende de la Z de pantalla, que es la distancia al plano de la
+    // cámara y no al ojo: en los lados de la imagen los objetos están más lejos de lo que dice su Z. El hardware
+    // multiplica la Z del ojo por r(x) = sqrt((x − centro)² + k²) / k, que muestrea en 10 valores (u4.8, 256 = 1,0)
+    // para la mitad de la pantalla (la función es simétrica), cada 32 píxeles, e interpola entre ellos.
+    // BP 0xE8: bits 0-9 = centro en X (con el desplazamiento de 342 de la pantalla), bit 10 = activo.
+    // BP 0xE9-0xED: dos muestras de 12 bits por registro (la par en los bits 0-11, la impar en los 12-23).
+    const rg = bp[0xE8];
+    if ((rg >>> 10) & 1) {
+      out.push(rg & 0x3FF);
+      for (let i = 0; i < 10; i++) out.push(((bp[0xE9 + (i >> 1)] >>> ((i & 1) * 12)) & 0xFFF) / 256);
+    }
+    return out;
   }
 
   /* Matrices indirectas (BP 0x06-0x0E) → 3 × [fila0 (3), fila1 (3)] ya escaladas, y 3 escalas para las dinámicas.
@@ -6093,6 +6358,9 @@ class FlipperWebGL2 {
     // siguen al nivel 0 en memoria. Sin ellos, el ruido fino (p. ej. el mar de Sunshine) parpadea en blanco a lo lejos.
     const mode1 = bp[(hiB ? 0xA4 : 0x84) + i], minF = (mode0 >>> 5) & 7;
     unit.minF = minF; unit.minLod = (mode1 & 0xFF) / 16; unit.maxLod = ((mode1 >>> 8) & 0xFF) / 16;
+    // Sesgo de LOD (TEX_MODE0[9:16], con signo, en 1/32): los juegos lo usan para que una textura lejana no se vea
+    // borrosa (negativo) o para suavizar el ruido (positivo). Solo cuenta con mipmaps.
+    unit.lodBias = (((mode0 >>> 9) & 0xFF) << 24 >> 24) / 32;
     let nLev = 1;
     if ((minF & 3) !== 0 && minF !== 3 && minF !== 7 && unit.maxLod > 0) {
       nLev = Math.min(11, Math.floor(unit.maxLod) + 1);
@@ -6229,7 +6497,9 @@ class FlipperWebGL2 {
     L.push("const b0=e0*inv,b1=e1*inv,b2=e2*inv;");
     if (zEn) {
       L.push("let z=(b0*z0+b1*z1+b2*z2)|0; if(z<0)z=0; else if(z>16777215)z=16777215;");
-      if (earlyZ) L.push(`if(!(${zTest}))continue;`);
+      // Z temprana (BP 0x43 bit 6): la prueba y la escritura de Z van antes del TEV, así que un píxel que luego
+      // descarta la prueba alfa ya ha escrito su Z (las hojas y rejas recortadas con alfa tapan lo de detrás).
+      if (earlyZ) L.push(`if(!(${zTest}))continue;` + (zUpd ? "zb[i]=z;" : ""));
     }
     if (needPersp) L.push("const qs=1/(b0*w0+b1*w1+b2*w2);");
     L.push(...attrs);
@@ -6315,7 +6585,7 @@ class FlipperWebGL2 {
     for (const c of RGBA) L.push(`if(f${c}<0)f${c}=0;else if(f${c}>255)f${c}=255;`);
     if (alphaExpr) L.push(`if(!(${alphaExpr}))continue;`);
     if (zEn && !earlyZ) L.push(`if(!(${zTest}))continue;`);
-    if (zEn && zUpd) L.push("zb[i]=z;");
+    if (zEn && zUpd && !earlyZ) L.push("zb[i]=z;");
     if (colUpd || alpUpd) {
       L.push("const d=efb[i];");
       if (blendEn || sub) {
@@ -6360,7 +6630,8 @@ class FlipperWebGL2 {
   /* ---------------- Primitivas ---------------- */
   drawPrimitive(prim, m, start, count, L) {
     this.gxPrimCount++; this.gxDrawCount += count;
-    if (prim >= 5 || count < 3) return;                // líneas / puntos: no se dibujan
+    if (prim >= 5) { this.drawLinesPoints(prim, m, start, count, L); return; }
+    if (count < 3) return;
     if (this.xf[0x101A] === 0 && this.xf[0x101B] === 0) return; // sin viewport configurado todavía
     if (this.stateDirty || !this.drawState) this.prepareDrawState();
     const st = this.drawState;
@@ -6392,6 +6663,66 @@ class FlipperWebGL2 {
     else if (prim === 2) { for (let i = 0; i + 2 < count; i += 3) tri(i, i + 1, i + 2); }
     else if (prim === 3) { for (let i = 0; i + 2 < count; i++) (i & 1) ? tri(i + 1, i, i + 2) : tri(i, i + 1, i + 2); }
     else if (prim === 4) { for (let i = 1; i + 1 < count; i++) tri(0, i, i + 1); }
+  }
+
+  /* Líneas (5), tira de líneas (6) y puntos (7). El rasterizador del GX no tiene primitivas finas: el hardware las
+   * convierte en cuadriláteros en pantalla. El grosor sale de SU_LPSIZE (BP 0x22): bits 0-7 = ancho de línea y bits
+   * 8-15 = tamaño del punto, los dos en sextos de píxel. Una línea se ensancha en perpendicular a su eje mayor (en Y
+   * si es más horizontal que vertical, en X si no), así que sus extremos quedan rectos; un punto es un cuadrado
+   * centrado. Los vértices se transforman en la CPU porque el desplazamiento es en coordenadas de pantalla. */
+  drawLinesPoints(prim, m, start, count, L) {
+    if (this.xf[0x101A] === 0 && this.xf[0x101B] === 0) return;
+    if (prim === 7 ? count < 1 : count < 2) return;
+    if (this.stateDirty || !this.drawState) this.prepareDrawState();
+    const st = this.drawState;
+    if (!st.drawable) return;
+    const lp = this.bp[0x22], size = (prim === 7 ? (lp >>> 8) & 255 : lp & 255) / 6;
+    if (!(size > 0)) return;
+    const hw = st.hwOk ? this.hw : null;
+    // Con los vértices en la GPU el lote se cambia un momento al programa con vértices ya transformados
+    if (hw !== null && st.hwRaw && !hw.setRaw(false)) { if (!st.raster) return; }
+    const need = (count * 5 + 64) * VS;
+    if (!this._V || this._V.length < need) this._V = new Float64Array(Math.max(need, 4096 * VS));
+    const V = this._V, dec = L.decode || null, va = this._va, mem = this.bus.mem8;
+    for (let i = 0; i < count; i++) {
+      if (dec !== null) dec(this, m, start + i * L.size, va, mem, 0, 1, 0); else this.decodeVertex(m, start + i * L.size, L);
+      this.transformVertex(V, i * VS);
+    }
+    this._vTop = count;
+    const inside = o => V[o + V_CLIP + 3] > 1e-6 && V[o + V_CLIP + 2] + V[o + V_CLIP + 3] >= 0;
+    const h = size / 2, cull = st.cull;
+    st.cull = 0;                                       // la eliminación de caras solo afecta a los triángulos
+    const corner = (src, dx, dy) => {
+      const n = this.newClipVertex();
+      for (let j = 0; j < VS; j++) V[n + j] = V[src + j];
+      V[n] += dx; V[n + 1] += dy;
+      return n;
+    };
+    const quad = (a, b, c, d) => {
+      this.trisTotal += 2;
+      if (this.skipRaster) return;
+      if (this.trisThisFrame >= this.triBudget) { this.trisDropped += 2; return; }
+      this.rasterTri(a, b, c); this.rasterTri(a, c, d);
+    };
+    // Una primitiva que cruza el plano cercano se descarta entera (recortarla perdería el ensanchado en pantalla)
+    if (prim === 7) {
+      for (let i = 0; i < count; i++) {
+        const o = i * VS;
+        if (!inside(o)) continue;
+        quad(corner(o, -h, -h), corner(o, h, -h), corner(o, h, h), corner(o, -h, h));
+      }
+    } else {
+      const step = prim === 5 ? 2 : 1;
+      for (let i = 0; i + 1 < count; i += step) {
+        const a = i * VS, b = (i + 1) * VS;
+        if (!inside(a) || !inside(b)) continue;
+        const dx = V[b] - V[a], dy = V[b + 1] - V[a + 1];
+        const ox = Math.abs(dx) >= Math.abs(dy) ? 0 : h, oy = ox ? 0 : h;
+        quad(corner(a, -ox, -oy), corner(b, -ox, -oy), corner(b, ox, oy), corner(a, ox, oy));
+      }
+    }
+    st.cull = cull;
+    if (hw !== null && st.hwRaw) hw.setRaw(true);
   }
 
   /* Recorte contra el plano cercano (z >= -w) y w > 0, luego rasterizado. */
@@ -7153,6 +7484,7 @@ class CubeEmulator {
     if (this.audio) this.audio.suspend();
     if (this.rafId) cancelAnimationFrame(this.rafId);
     this.rafId = 0;
+    if (this._shot) { const grab = this._shot; this._shot = null; this.gfx.renderFrame(false); grab(); }
     this.emit("state", this.stateName());
   }
   async reset(autoPlay = true) {
@@ -7163,6 +7495,20 @@ class CubeEmulator {
     this.emit("state", "ready");
     this.emit("status", { level: "info", text: "Reiniciado en " + hex32(this.disc.dol.entryPoint) });
     if (autoPlay) this.play();
+  }
+
+  /** Captura PNG de la imagen que se ve (→ Blob). El canvas de WebGL no conserva su contenido entre frames
+   *  (preserveDrawingBuffer: false, que es más rápido), así que se copia justo después de dibujar, en la misma tarea:
+   *  toBlob toma la copia en el momento de la llamada. */
+  screenshot() {
+    return new Promise((res, rej) => {
+      const grab = () => {
+        try { this.gfx.canvas.toBlob(b => (b ? res(b) : rej(new Error("No se pudo capturar la imagen"))), "image/png"); }
+        catch (e) { rej(e); }
+      };
+      if (this.running) this._shot = grab;
+      else { this.gfx.renderFrame(false); grab(); }
+    });
   }
 
   /* ---------------- Bucle principal ---------------- */
@@ -7196,6 +7542,7 @@ class CubeEmulator {
       const r0 = performance.now();
       const hasVideo = gfx.renderFrame(true);
       t.emaRender = t.emaRender * 0.9 + (performance.now() - r0) * 0.1;
+      if (this._shot) { const grab = this._shot; this._shot = null; grab(); }
       t.frames++;
 
       if (now - t.lastStat >= 1000) {
@@ -7377,6 +7724,194 @@ async function runCoreSelfTest(gfx) {
 </script>
   <!-- Launcher -->
   <script>
+// ---- js/ui/perfviz.js ----
+/* WasmCube — gráficos de rendimiento del launcher (SVG a mano, sin dependencias).
+ * Recibe las estadísticas que CubeEmulator emite una vez por segundo y dibuja:
+ *  - el HUD dentro de la pantalla (velocidad, estado con texto y la línea de los últimos 60 s);
+ *  - el panel lateral: cuatro indicadores con su minigráfico y la línea de velocidad de los últimos 2 minutos,
+ *    con cruz y etiqueta al pasar el ratón y una vista en tabla.
+ * Los colores son fijos (variables --viz-* del CSS) y no cambian con el tema: el estado siempre lleva su palabra
+ * (Fluido / Jugable / Lento) además del color, para que no dependa de distinguir colores. */
+"use strict";
+
+const PERF_HISTORY_LEN = 120;      // muestras de 1 s: 2 minutos
+
+class PerfHistory {
+  constructor(len = PERF_HISTORY_LEN) { this.len = len; this.items = []; }
+  push(st) {
+    this.items.push({ t: Date.now(), speed: +st.speedPct || 0, vps: st.vps || 0, hz: st.hz || 60, gameFps: st.gameFps || 0, mips: +st.mips || 0 });
+    if (this.items.length > this.len) this.items.shift();
+  }
+  clear() { this.items.length = 0; }
+  last(n) { return n ? this.items.slice(-n) : this.items; }
+  get latest() { return this.items[this.items.length - 1] || null; }
+}
+
+/* Estado según la velocidad: con 95 % o más el juego se nota a su ritmo; por debajo del 70 % se nota lento. */
+function perfStatus(speed, running) {
+  if (!running) return { cls: "idle", text: "En pausa" };
+  if (speed >= 95) return { cls: "good", text: "Fluido" };
+  if (speed >= 70) return { cls: "warn", text: "Jugable" };
+  return { cls: "crit", text: "Lento" };
+}
+const fmtPct = v => (v < 10 ? v.toFixed(1) : String(Math.round(v)));
+const svgEsc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+
+/* Minigráfico: línea fina en gris (dato secundario) y el último punto en el color de la serie.
+ * ref: línea de referencia discontinua (100 % en la velocidad). */
+function sparklineSvg(values, w, h, opts = {}) {
+  if (!values.length) return `<svg viewBox="0 0 ${w} ${h}" aria-hidden="true"></svg>`;
+  const max = Math.max(opts.min || 1, ...values, opts.ref || 0) * 1.08;
+  const n = Math.max(values.length, opts.slots || values.length);
+  const x = i => (n <= 1 ? w : (i + (n - values.length)) / (n - 1) * (w - 4) + 2);
+  const y = v => h - 2 - (v / max) * (h - 4);
+  let d = "";
+  values.forEach((v, i) => { d += (i ? "L" : "M") + x(i).toFixed(1) + " " + y(v).toFixed(1); });
+  const lx = x(values.length - 1), ly = y(values[values.length - 1]);
+  const ref = opts.ref ? `<line x1="0" x2="${w}" y1="${y(opts.ref).toFixed(1)}" y2="${y(opts.ref).toFixed(1)}" stroke="var(--viz-axis)" stroke-dasharray="3 3" stroke-width="1"/>` : "";
+  return `<svg viewBox="0 0 ${w} ${h}" aria-hidden="true">${ref}` +
+    `<path d="${d}" fill="none" stroke="${opts.color || "rgba(255,255,255,.45)"}" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>` +
+    `<circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="2.5" fill="var(--viz-series)"/></svg>`;
+}
+
+class PerfPanel {
+  constructor(root, history) {
+    this.root = root; this.h = history; this.running = false; this.hover = -1;
+    root.innerHTML = `
+      <div class="kpis">
+        <div class="kpi" data-k="speed"><div class="kpi-label">Velocidad</div><div class="kpi-value">—</div><span class="status idle"><i></i><span>En pausa</span></span><svg></svg></div>
+        <div class="kpi" data-k="vps"><div class="kpi-label">Campos por segundo</div><div class="kpi-value">—</div><svg></svg></div>
+        <div class="kpi" data-k="fps"><div class="kpi-label">FPS del juego</div><div class="kpi-value">—</div><svg></svg></div>
+        <div class="kpi" data-k="mips"><div class="kpi-label">MIPS (CPU emulada)</div><div class="kpi-value">—</div><svg></svg></div>
+      </div>
+      <div class="vchart">
+        <div class="vchart-title">Velocidad, últimos 2 minutos</div>
+        <div class="vchart-sub">% de una GameCube real; la línea discontinua es el 100 %</div>
+        <svg class="vplot" role="img" aria-label="Velocidad de la emulación en los últimos 2 minutos"></svg>
+        <div class="vtip hidden"></div>
+        <details class="vtable"><summary>Ver como tabla</summary>
+          <div class="table-wrap"><table><thead><tr><th>Hace</th><th class="num">Velocidad</th><th class="num">VPS</th><th class="num">FPS</th><th class="num">MIPS</th></tr></thead><tbody></tbody></table></div>
+        </details>
+      </div>`;
+    this.kpi = {};
+    for (const el of root.querySelectorAll(".kpi")) this.kpi[el.dataset.k] = { val: el.querySelector(".kpi-value"), svg: el.querySelector("svg"), el };
+    this.status = root.querySelector(".kpi .status");
+    this.plot = root.querySelector(".vplot"); this.tip = root.querySelector(".vtip");
+    this.table = root.querySelector(".vtable"); this.tbody = this.table.querySelector("tbody");
+    this.plot.addEventListener("pointermove", e => this._onHover(e));
+    this.plot.addEventListener("pointerleave", () => { this.hover = -1; this.tip.classList.add("hidden"); this.drawChart(); });
+    this.table.addEventListener("toggle", () => this.drawTable());
+    if (typeof ResizeObserver === "function") new ResizeObserver(() => this.drawChart()).observe(this.plot);
+    this.update();
+  }
+
+  setRunning(r) { this.running = r; this.update(); }
+
+  update() {
+    const L = this.h.latest, last60 = this.h.last(60);
+    const st = perfStatus(L ? L.speed : 0, this.running && !!L);
+    this.status.className = "status " + st.cls; this.status.lastElementChild.textContent = st.text;
+    // Por indicador: valor (HTML) y minigráfico (serie y opciones)
+    const defs = {
+      speed: [L && fmtPct(L.speed) + "<small>%</small>", s => s.speed, { ref: 100, min: 100 }],
+      vps: [L && L.vps + "<small>/ " + L.hz + "</small>", s => s.vps, { ref: L ? L.hz : 60, min: 1 }],
+      fps: [L && String(L.gameFps), s => s.gameFps, { min: 1 }],
+      mips: [L && L.mips.toFixed(L.mips < 100 ? 1 : 0), s => s.mips, { min: 1 }]
+    };
+    for (const key in this.kpi) {
+      const k = this.kpi[key], [html, pick, opts] = defs[key];
+      k.val.innerHTML = html || "—";
+      k.svg.outerHTML = sparklineSvg(last60.map(pick), 140, 22, Object.assign({ slots: 60 }, opts));
+      k.svg = k.el.querySelector("svg");
+    }
+    this.drawChart(); this.drawTable();
+  }
+
+  /* Escala del gráfico grande. Se recalcula con el tamaño real del SVG para no deformar textos ni grosores. */
+  _geom() {
+    const w = Math.max(200, this.plot.clientWidth || 300), h = 132;
+    const pad = { l: 30, r: 8, t: 10, b: 18 };
+    const data = this.h.items;
+    const top = Math.max(120, Math.ceil(Math.max(0, ...data.map(d => d.speed)) / 20) * 20);
+    const X = i => pad.l + (i + (PERF_HISTORY_LEN - data.length)) / (PERF_HISTORY_LEN - 1) * (w - pad.l - pad.r);
+    const Y = v => pad.t + (1 - Math.min(v, top) / top) * (h - pad.t - pad.b);
+    return { w, h, pad, data, top, X, Y };
+  }
+
+  drawChart() {
+    const g = this._geom(), { w, h, pad, data, top, X, Y } = g;
+    let s = "";
+    // Rejilla y eje: tenues, para que manden los datos
+    for (const v of [0, 50, 100, top > 140 ? top : null].filter(v => v !== null)) {
+      const y = Y(v).toFixed(1);
+      if (v === 100) s += `<line x1="${pad.l}" x2="${w - pad.r}" y1="${y}" y2="${y}" stroke="var(--viz-axis)" stroke-width="1" stroke-dasharray="4 3"/>`;
+      else s += `<line x1="${pad.l}" x2="${w - pad.r}" y1="${y}" y2="${y}" stroke="var(--viz-grid)" stroke-width="1"/>`;
+      s += `<text class="tick" x="${pad.l - 6}" y="${(+y + 3).toFixed(1)}" text-anchor="end">${v}%</text>`;
+    }
+    const xl = [[0, "−2 min"], [60, "−1 min"], [PERF_HISTORY_LEN - 1, "ahora"]];
+    for (const [i, t] of xl) {
+      const x = pad.l + i / (PERF_HISTORY_LEN - 1) * (w - pad.l - pad.r);
+      s += `<text class="tick" x="${x.toFixed(1)}" y="${h - 4}" text-anchor="${i === 0 ? "start" : i === PERF_HISTORY_LEN - 1 ? "end" : "middle"}">${t}</text>`;
+    }
+    if (data.length) {
+      let d = "";
+      data.forEach((p, i) => { d += (i ? "L" : "M") + X(i).toFixed(1) + " " + Y(p.speed).toFixed(1); });
+      const base = Y(0).toFixed(1);
+      s += `<path d="${d}L${X(data.length - 1).toFixed(1)} ${base}L${X(0).toFixed(1)} ${base}Z" fill="var(--viz-series)" fill-opacity=".12"/>`;
+      s += `<path d="${d}" fill="none" stroke="var(--viz-series)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+      const hi = this.hover >= 0 && this.hover < data.length ? this.hover : data.length - 1;
+      if (this.hover >= 0) s += `<line x1="${X(hi).toFixed(1)}" x2="${X(hi).toFixed(1)}" y1="${pad.t}" y2="${h - pad.b}" stroke="var(--viz-axis)" stroke-width="1"/>`;
+      // Marcador de 8 px con un anillo del color del fondo para separarlo de la línea
+      s += `<circle cx="${X(hi).toFixed(1)}" cy="${Y(data[hi].speed).toFixed(1)}" r="4" fill="var(--viz-series)" stroke="var(--panel-solid)" stroke-width="2"/>`;
+    } else {
+      s += `<text class="tick" x="${(pad.l + w - pad.r) / 2}" y="${(h - pad.b) / 2 + 4}" text-anchor="middle">Sin datos: pulsa Jugar</text>`;
+    }
+    s += `<rect x="${pad.l}" y="0" width="${w - pad.l - pad.r}" height="${h}" fill="transparent"/>`;
+    this.plot.setAttribute("viewBox", `0 0 ${w} ${h}`);
+    this.plot.innerHTML = s;
+  }
+
+  _onHover(e) {
+    const g = this._geom(), data = g.data;
+    if (!data.length) return;
+    const r = this.plot.getBoundingClientRect();
+    const px = (e.clientX - r.left) * (g.w / r.width);
+    // Índice más cercano (la zona activa es toda la altura del gráfico, no solo la línea)
+    let best = 0, bd = Infinity;
+    for (let i = 0; i < data.length; i++) { const dd = Math.abs(g.X(i) - px); if (dd < bd) { bd = dd; best = i; } }
+    this.hover = best; this.drawChart();
+    const p = data[best], ago = Math.round((Date.now() - p.t) / 1000);
+    this.tip.innerHTML = `<b>${fmtPct(p.speed)} %</b> · ${p.vps}/${p.hz} VPS · ${p.gameFps} FPS<br><span class="muted">${ago <= 1 ? "ahora" : "hace " + ago + " s"}</span>`;
+    const tx = g.X(best) * r.width / g.w, ty = g.Y(p.speed) * r.height / g.h;
+    this.tip.style.left = Math.max(60, Math.min(r.width - 60, tx)) + "px";
+    this.tip.style.top = (this.plot.offsetTop + ty - 10) + "px";
+    this.tip.classList.remove("hidden");
+  }
+
+  drawTable() {
+    if (!this.table.open) return;
+    const now = Date.now();
+    this.tbody.innerHTML = this.h.items.slice(-30).reverse().map(p => {
+      const ago = Math.round((now - p.t) / 1000);
+      return `<tr><td>${ago <= 1 ? "ahora" : ago + " s"}</td><td class="num">${fmtPct(p.speed)} %</td><td class="num">${p.vps}/${p.hz}</td><td class="num">${p.gameFps}</td><td class="num">${p.mips.toFixed(1)}</td></tr>`;
+    }).join("") || `<tr><td colspan="5" class="muted">Sin datos todavía</td></tr>`;
+  }
+}
+
+/* HUD sobre la imagen del juego */
+function renderPerfHud(el, history, running) {
+  const L = history.latest;
+  if (!L) { el.innerHTML = ""; return; }
+  const st = perfStatus(L.speed, running);
+  el.innerHTML = `<div class="hud-top"><span class="hud-val">${fmtPct(L.speed)}<small>%</small></span>` +
+    `<span class="status ${st.cls}"><i></i>${svgEsc(st.text)}</span></div>` +
+    `<div class="hud-sub">${L.vps}/${L.hz} VPS · ${L.gameFps} FPS</div>` +
+    sparklineSvg(history.last(60).map(s => s.speed), 150, 22, { ref: 100, min: 100, slots: 60, color: "var(--viz-series)" });
+  el.title = "VPS: refrescos de la consola por segundo (" + L.hz + " = velocidad real). FPS: imágenes nuevas por segundo (muchos juegos de GameCube van a 30). MIPS: " + L.mips.toFixed(1);
+}
+
+</script>
+  <script>
 // ---- js/ui/launcher.js ----
 /* WasmCube — launcher: conecta la interfaz con CubeEmulator. No contiene lógica de emulación. */
 "use strict";
@@ -7392,13 +7927,24 @@ async function runCoreSelfTest(gfx) {
   if (typeof WASMCUBE_VERSION !== "undefined" && $("appVersion")) $("appVersion").textContent = "v" + WASMCUBE_VERSION;
   if (typeof WASMCUBE_VERSION !== "undefined" && $("noticeVersion")) $("noticeVersion").textContent = WASMCUBE_VERSION;
 
-  const ui = { fstFiltered: [], fstPage: 1 };
+  const ui = { fstFiltered: [], fstPage: 1, lastReads: 0 };
+  const THEME_BG = { indigo: "#0b0a1c", spice: "#160c07", jade: "#071411", neon: "#0c0716", plata: "#0e0f12" };
+  const perfHist = new PerfHistory();
+  const perf = new PerfPanel($("perfPanel"), perfHist);
 
   /* ---------------- utilidades de interfaz ---------------- */
   function banner(level, html) {
     const b = $("statusBanner");
     if (!level) { b.className = "banner hidden"; b.innerHTML = ""; return; }
     b.className = "banner " + level; b.innerHTML = html;
+  }
+  /* Aviso flotante que desaparece solo (para confirmaciones; los errores siguen en el banner) */
+  function toast(html, level, ms = 3800) {
+    const t = document.createElement("div");
+    t.className = "toast" + (level ? " " + level : ""); t.innerHTML = html;
+    $("toasts").appendChild(t);
+    while ($("toasts").children.length > 4) $("toasts").firstChild.remove();
+    setTimeout(() => { t.classList.add("out"); setTimeout(() => t.remove(), 350); }, ms);
   }
   function chip(el, text, level) { el.textContent = text; el.className = "chip" + (level ? " " + level : ""); }
   function kv(el, pairs) { el.innerHTML = pairs.map(([k, v]) => `<div class="k">${escapeHtml(k)}</div><div class="v">${escapeHtml(v)}</div>`).join(""); }
@@ -7446,6 +7992,7 @@ async function runCoreSelfTest(gfx) {
   $("selRes").value = String(s.resScale || "auto");
   $("chkViIrq").checked = s.viIrq !== false; $("chkHud").checked = s.showHud !== false;
   applyScale(s.scale); refreshPresetUi();
+  applyTheme(s.theme); $("selCrt").value = s.crt || "off"; applyCrt(s.crt);
   $("chkSound").checked = s.sound !== false; $("selLatency").value = s.audioLatency || "normal";
   refreshVolumeUi();
 
@@ -7457,13 +8004,15 @@ async function runCoreSelfTest(gfx) {
   }
 
   /* ---------------- cargar juego ---------------- */
-  async function loadFile(file) {
+  async function loadFile(file, handle) {
     if (!file) return;
+    perfHist.clear(); perf.update();
     banner(null);
     setOverlay(true, "Leyendo " + file.name + "…", "", 5, true);
     try {
       const d = await emu.loadIso(file, $("bnrCanvas"));
       showGame(d);
+      rememberGame(d, handle || null);
       if (d.compat.compatible) setOverlay(true, "Listo — pulsa ▶ Jugar", "Entry point " + hex32(d.dol.entryPoint), 15, false);
       else setOverlay(true, "Esta imagen no se puede arrancar", d.compat.checks.filter(c => !c.ok).map(c => c.label).join(" • "), 0, false);
     } catch (err) {
@@ -7477,6 +8026,8 @@ async function runCoreSelfTest(gfx) {
     const { boot, dol, compat, banner: bnr, file } = d;
     $("dropzone").classList.add("hidden"); $("gameInfo").classList.remove("hidden");
     $("gameTitle").textContent = (bnr && bnr.title) || boot.internalTitle || boot.gameId;
+    $("nowPlaying").textContent = $("gameTitle").textContent + " · " + boot.gameId;
+    $("btnShot").disabled = false;
     $("gameSub").textContent = [boot.gameId, boot.regionInfo.name, MAKER_CODES[boot.makerCode] || ("Fabricante " + boot.makerCode), formatBytes(file.size)].join(" • ");
     chip($("chipCompat"), compat.compatible ? "Arrancable" : "No arrancable", compat.compatible ? "ok" : "err");
     $("compatChecks").innerHTML = compat.checks.map(c => `<span class="${c.ok ? "ok" : "bad"}">${c.ok ? "✓" : "✗"} ${escapeHtml(c.label)}</span>`).join("");
@@ -7506,9 +8057,57 @@ async function runCoreSelfTest(gfx) {
       .catch(err => banner("err", "<strong>No se pudo descargar " + escapeHtml(isoParam) + ":</strong> " + escapeHtml(err.message)));
   }
   $("fileInput").addEventListener("change", e => { loadFile(e.target.files[0]); e.target.value = ""; });
-  $("dropzone").addEventListener("click", () => $("fileInput").click());
-  $("dropzone").addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("fileInput").click(); } });
-  $("btnChange").addEventListener("click", () => { emu.pause(); $("fileInput").click(); });
+  /* Con el selector moderno (Chrome, Edge) se obtiene un handle que permite reabrir el juego desde "Recientes". */
+  async function pickGame() {
+    if (typeof window.showOpenFilePicker !== "function") { $("fileInput").click(); return; }
+    try {
+      const [h] = await window.showOpenFilePicker({ id: "wasmcube-iso", types: [{ description: "Imagen de GameCube", accept: { "application/octet-stream": [".iso", ".gcm"] } }] });
+      if (h) loadFile(await h.getFile(), h);
+    } catch (e) {
+      if (e && e.name === "AbortError") return;
+      $("fileInput").click();                     // la API existe pero no deja usarla aquí: selector clásico
+    }
+  }
+  $("dropzone").addEventListener("click", pickGame);
+  $("dropzone").addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pickGame(); } });
+  $("btnChange").addEventListener("click", () => { emu.pause(); pickGame(); });
+
+  /* ---------------- juegos recientes ---------------- */
+  function renderRecent(list) {
+    $("recentCard").classList.toggle("hidden", !list.length);
+    const ul = $("recentList"); ul.innerHTML = "";
+    for (const g of list) {
+      const li = document.createElement("li"), b = document.createElement("button");
+      b.type = "button";
+      b.title = g.handle ? "Abrir " + g.name : g.name + ": elige el archivo de nuevo (este navegador no deja reabrirlo solo)";
+      const img = g.banner ? `<img src="${escapeHtml(g.banner)}" alt="">` : `<span class="noimg"></span>`;
+      b.innerHTML = img + `<span><b>${escapeHtml(g.title)}</b><small>${escapeHtml(g.gameId + " · " + new Date(g.time).toLocaleDateString())}</small></span>`;
+      b.addEventListener("click", () => openRecent(g));
+      li.appendChild(b); ul.appendChild(li);
+    }
+  }
+  async function rememberGame(d, handle) {
+    let banner = "";
+    try { banner = $("bnrCanvas").toDataURL("image/png"); } catch { /* sin banner */ }
+    const id = d.boot.gameId + "|" + d.file.name;
+    renderRecent(await RecentGames.add({ id, gameId: d.boot.gameId, title: $("gameTitle").textContent, name: d.file.name,
+      size: d.file.size, banner, time: Date.now(), handle }));
+  }
+  async function openRecent(g) {
+    if (!g.handle) { pickGame(); return; }
+    try {
+      // El permiso de lectura caduca al cerrar la pestaña: se vuelve a pedir con este mismo clic
+      if (g.handle.queryPermission && await g.handle.queryPermission({ mode: "read" }) !== "granted" &&
+          await g.handle.requestPermission({ mode: "read" }) !== "granted") return;
+      emu.pause();
+      loadFile(await g.handle.getFile(), g.handle);
+    } catch (e) {
+      banner("warn", "No se pudo abrir " + escapeHtml(g.name) + " (¿se movió o se borró?). Elígelo de nuevo.");
+      renderRecent(await RecentGames.remove(g.id));
+    }
+  }
+  $("btnRecentClear").addEventListener("click", async () => renderRecent(await RecentGames.clear()));
+  RecentGames.list().then(renderRecent);
 
   // Arrastrar y soltar en toda la ventana
   let dragDepth = 0;
@@ -7518,7 +8117,11 @@ async function runCoreSelfTest(gfx) {
   window.addEventListener("drop", e => {
     e.preventDefault(); dragDepth = 0; document.body.classList.remove("dragging");
     const f = e.dataTransfer && e.dataTransfer.files[0];
-    if (f) loadFile(f);
+    if (!f) return;
+    // getAsFileSystemHandle hay que pedirlo ya, dentro del evento: luego el DataTransfer se vacía
+    const it = e.dataTransfer.items && e.dataTransfer.items[0];
+    const hp = it && typeof it.getAsFileSystemHandle === "function" ? it.getAsFileSystemHandle().catch(() => null) : Promise.resolve(null);
+    hp.then(h => loadFile(f, h && h.kind === "file" ? h : null));
   });
 
   /* ---------------- transporte ---------------- */
@@ -7526,7 +8129,7 @@ async function runCoreSelfTest(gfx) {
   $("btnPause").addEventListener("click", () => emu.pause());
   $("btnReset").addEventListener("click", async () => {
     $("btnReset").disabled = true;
-    try { banner(null); await emu.reset(true); }
+    try { banner(null); perfHist.clear(); await emu.reset(true); }
     catch (e) { banner("err", "<strong>No se pudo reiniciar:</strong> " + escapeHtml(e.message)); }
     finally { $("btnReset").disabled = false; }
   });
@@ -7539,11 +8142,14 @@ async function runCoreSelfTest(gfx) {
     $("btnPlay").textContent = st === "halted" ? "↺ Volver a empezar" : "▶ Jugar";
     $("spinner").classList.toggle("paused", !playing);
     $("hud").classList.toggle("hidden", !(playing && $("chkHud").checked));
+    $("ledPower").className = "led" + (playing ? " on" : emu.disc ? " paused" : "");
+    perf.setRunning(playing);
+    if (!playing) setIdle(false);
     if (!playing) { renderCpu(); if (emu.disc) $("overlayTitle").textContent = st === "halted" ? "Detenido" : "En pausa — pulsa ▶ Jugar"; }
     if (st !== "playing" && !emu.stats.hasVideo) setOverlay(!!emu.disc || st === "empty");
   });
 
-  emu.on("status", ({ level, text }) => banner(level, escapeHtml(text)));
+  emu.on("status", ({ level, text }) => { if (level === "info") toast(escapeHtml(text)); else banner(level, escapeHtml(text)); });
 
   /* La carpeta de guardado necesita un clic para renovar el permiso: el siguiente clic o tecla lo pide y guarda. */
   let cardPermAsked = false;
@@ -7565,8 +8171,11 @@ async function runCoreSelfTest(gfx) {
     chip($("chipSpeed"), "Velocidad: " + speed + "%", st.speedPct >= 90 ? "ok" : (st.speedPct >= 40 ? "warn" : "err"));
     // VPS = campos de vídeo por segundo (60, o 50 en PAL, = 100 %). FPS = imágenes distintas del juego:
     // RE4 y Sunshine dibujan 30 por segundo en una GameCube real aunque la tele refresque a 60.
-    $("hud").textContent = `${st.vps}/${st.hz} VPS • ${st.gameFps} FPS juego • ${speed}%`;
-    $("hud").title = "VPS: refrescos de la consola por segundo (" + st.hz + " = velocidad real). FPS juego: imágenes nuevas por segundo (muchos juegos de GameCube van a 30). MIPS: " + st.mips.toFixed(1);
+    perfHist.push(st); perf.update();
+    if ($("chkHud").checked) renderPerfHud($("hud"), perfHist, emu.running);
+    // LED del lector: se enciende si hubo lecturas del DVD en el último segundo
+    const reads = emu.bus.dvdReads || 0;
+    $("ledDisc").classList.toggle("on", reads !== ui.lastReads); ui.lastReads = reads;
     if (st.hasVideo) setOverlay(false);
     else setOverlay(true, st.boot.text, "PC " + hex32(emu.cpu.pc) + " • " + st.mips.toFixed(1) + " MIPS • " + speed + "% de una GameCube", st.boot.pct, true);
     const pad = emu.input.gamepadName;
@@ -7578,7 +8187,7 @@ async function runCoreSelfTest(gfx) {
   const stateBtns = ["btnStateSave", "btnStateLoad", "btnStateExport", "btnStateImport"];
   async function stateAction(fn, okMsg) {
     for (const b of stateBtns) $(b).disabled = true;
-    try { const r = await fn(); if (okMsg) banner("info", okMsg(r)); }
+    try { const r = await fn(); if (okMsg) toast(okMsg(r), null, 6000); }
     catch (e) { banner("err", "<strong>Estado:</strong> " + escapeHtml(e.message)); }
     finally { for (const b of stateBtns) $(b).disabled = !emu.disc; }
   }
@@ -7600,10 +8209,64 @@ async function runCoreSelfTest(gfx) {
   $("stateInput").addEventListener("change", async e => {
     const f = e.target.files[0]; e.target.value = ""; if (f) doLoad(new Uint8Array(await f.arrayBuffer()));
   });
+  /* Atajos. Se escuchan en la fase de captura de window para que Alt+Intro no llegue al mando (Intro = Start). */
   window.addEventListener("keydown", e => {
-    if (!emu.disc || e.repeat) return;
+    if (e.repeat || emu.input.captureKey) return;
+    if (e.key === "Enter" && e.altKey) { e.preventDefault(); e.stopPropagation(); toggleFullscreen(); return; }
+    if (e.key === "F1") { e.preventDefault(); openHelp(); return; }
+    if (e.key === "F7") { e.preventDefault(); $("chkHud").click(); return; }
+    if (!emu.disc) return;
     if (e.key === "F2") { e.preventDefault(); doSave(); }
+    else if (e.key === "F3") { e.preventDefault(); if (emu.running) emu.pause(); else if (!$("btnPlay").disabled) { banner(null); emu.play(); } }
     else if (e.key === "F4") { e.preventDefault(); doLoad(); }
+    else if (e.key === "F9") { e.preventDefault(); takeShot(); }
+  }, true);
+
+  /* ---------------- captura de pantalla ---------------- */
+  async function takeShot() {
+    if (!emu.disc) return;
+    try {
+      const b = await emu.screenshot(), d = new Date(), p = n => String(n).padStart(2, "0");
+      const name = emu.disc.boot.gameId + "-" + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + "-" + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + ".png";
+      download(b, name);
+      toast("📷 Captura guardada: " + escapeHtml(name));
+    } catch (e) { toast("No se pudo hacer la captura: " + escapeHtml(e.message), "err"); }
+  }
+  $("btnShot").addEventListener("click", takeShot);
+
+  /* ---------------- ayuda ---------------- */
+  function openHelp() {
+    const d = $("dlgHelp");
+    if (d.open) return;
+    $("helpPad").textContent = "Mando de GameCube: " + emu.input.helpText();
+    emu.input.enabled = false; emu.input.keys.clear();
+    if (d.showModal) d.showModal(); else d.setAttribute("open", "");
+  }
+  $("btnHelp").addEventListener("click", openHelp);
+  $("helpClose").addEventListener("click", () => $("dlgHelp").close());
+  $("dlgHelp").addEventListener("close", () => { emu.input.enabled = true; });
+
+  /* ---------------- tema y efecto de pantalla ---------------- */
+  function applyTheme(t) {
+    if (!THEME_BG[t]) t = "indigo";
+    document.documentElement.dataset.theme = t;
+    for (const b of document.querySelectorAll("#themePicker .swatch")) b.setAttribute("aria-checked", String(b.dataset.theme === t));
+    const m = document.querySelector('meta[name="theme-color"]'); if (m) m.content = THEME_BG[t];
+  }
+  for (const b of document.querySelectorAll("#themePicker .swatch"))
+    b.addEventListener("click", () => { emu.applySettings({ theme: b.dataset.theme }); applyTheme(b.dataset.theme); });
+  function applyCrt(v) {
+    $("stage").classList.toggle("scan", v === "scan");
+    $("stage").classList.toggle("crt", v === "crt");
+  }
+  $("selCrt").addEventListener("change", e => { emu.applySettings({ crt: e.target.value }); applyCrt(e.target.value); });
+
+  /* ---------------- cursor: se oculta sobre la imagen tras 2,5 s quieto mientras se juega ---------------- */
+  let idleTimer = 0;
+  function setIdle(v) { $("stage").classList.toggle("idle", v); }
+  $("stage").addEventListener("pointermove", () => {
+    setIdle(false); clearTimeout(idleTimer);
+    if (emu.running) idleTimer = setTimeout(() => setIdle(emu.running), 2500);
   });
   emu.on("state", () => { for (const b of stateBtns) $(b).disabled = !emu.disc; });
 
@@ -7616,7 +8279,11 @@ async function runCoreSelfTest(gfx) {
   $("selRenderer").addEventListener("change", e => { emu.applySettings({ renderer: e.target.value }); e.target.value = emu.gfx.renderMode === "soft" ? "soft" : "gpu"; refreshPresetUi(); });
   $("selScale").addEventListener("change", e => { emu.applySettings({ scale: e.target.value }); applyScale(e.target.value); });
   $("selRes").addEventListener("change", e => { emu.applySettings({ resScale: e.target.value }); refreshPresetUi(); });
-  $("chkHud").addEventListener("change", e => { emu.applySettings({ showHud: e.target.checked }); $("hud").classList.toggle("hidden", !(e.target.checked && emu.running)); });
+  $("chkHud").addEventListener("change", e => {
+    emu.applySettings({ showHud: e.target.checked });
+    $("hud").classList.toggle("hidden", !(e.target.checked && emu.running));
+    if (e.target.checked) renderPerfHud($("hud"), perfHist, emu.running);
+  });
   $("selFrameSkip").addEventListener("change", e => { emu.applySettings({ frameSkip: e.target.value }); refreshPresetUi(); });
   $("selTriCap").addEventListener("change", e => { emu.applySettings({ triCap: parseInt(e.target.value, 10) || 0 }); refreshPresetUi(); });
   $("chkViIrq").addEventListener("change", e => emu.applySettings({ viIrq: e.target.checked }));

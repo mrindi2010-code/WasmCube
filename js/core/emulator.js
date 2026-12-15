@@ -207,6 +207,7 @@ class CubeEmulator {
     if (this.audio) this.audio.suspend();
     if (this.rafId) cancelAnimationFrame(this.rafId);
     this.rafId = 0;
+    if (this._shot) { const grab = this._shot; this._shot = null; this.gfx.renderFrame(false); grab(); }
     this.emit("state", this.stateName());
   }
   async reset(autoPlay = true) {
@@ -217,6 +218,20 @@ class CubeEmulator {
     this.emit("state", "ready");
     this.emit("status", { level: "info", text: "Reiniciado en " + hex32(this.disc.dol.entryPoint) });
     if (autoPlay) this.play();
+  }
+
+  /** Captura PNG de la imagen que se ve (→ Blob). El canvas de WebGL no conserva su contenido entre frames
+   *  (preserveDrawingBuffer: false, que es más rápido), así que se copia justo después de dibujar, en la misma tarea:
+   *  toBlob toma la copia en el momento de la llamada. */
+  screenshot() {
+    return new Promise((res, rej) => {
+      const grab = () => {
+        try { this.gfx.canvas.toBlob(b => (b ? res(b) : rej(new Error("No se pudo capturar la imagen"))), "image/png"); }
+        catch (e) { rej(e); }
+      };
+      if (this.running) this._shot = grab;
+      else { this.gfx.renderFrame(false); grab(); }
+    });
   }
 
   /* ---------------- Bucle principal ---------------- */
@@ -250,6 +265,7 @@ class CubeEmulator {
       const r0 = performance.now();
       const hasVideo = gfx.renderFrame(true);
       t.emaRender = t.emaRender * 0.9 + (performance.now() - r0) * 0.1;
+      if (this._shot) { const grab = this._shot; this._shot = null; grab(); }
       t.frames++;
 
       if (now - t.lastStat >= 1000) {

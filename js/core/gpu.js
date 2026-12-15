@@ -746,7 +746,8 @@ class FlipperWebGL2 {
     // Niebla (BP 0xF1 bits 21-23): 2 lineal, 4 exp, 5 exp², 6 exp inversa, 7 exp² inversa; bit 20 = ortográfica.
     // El tipo y la proyección cambian el shader; los parámetros van como uniforms (fogParams).
     const fogSel = (bp[0xF1] >>> 21) & 7;
-    if (fogSel >= 2 && fogSel !== 3) pe.fog = fogSel | (((bp[0xF1] >>> 20) & 1) << 3);
+    // Bit 4: ajuste de rango (BP 0xE8 bit 10), que espesa la niebla hacia los lados de la pantalla.
+    if (fogSel >= 2 && fogSel !== 3) pe.fog = fogSel | (((bp[0xF1] >>> 20) & 1) << 3) | (((bp[0xE8] >>> 10) & 1) << 4);
     // Texturas indirectas (agua, calor, distorsión): solo en la GPU. GENMODE[16:18] = etapas indirectas;
     // RAS1_IREF (0x27) = textura y coordenada de cada una; RAS1_SS0/1 (0x25/0x26) = escala de sus coordenadas;
     // IND_CMD (0x10+etapa) = cómo desplaza cada etapa TEV sus coordenadas.
@@ -810,7 +811,19 @@ class FlipperWebGL2 {
     const f20 = v => { H.u32[0] = ((((v >>> 19) & 1) << 31) | (((v >>> 11) & 0xFF) << 23) | ((v & 0x7FF) << 12)) >>> 0; return H.f32[0]; };
     const bs = bp[0xF0] & 0x1F, a = f20(bp[0xEE] & 0xFFFFF), c = f20(bp[0xF1] & 0xFFFFF);
     const A = a * Math.pow(2, bs), B = ((bp[0xEF] & 0xFFFFFF) / 8388608) * Math.pow(2, bs - 1), col = bp[0xF2];
-    return [A, B, c, (col >>> 16) & 255, (col >>> 8) & 255, col & 255];
+    const out = [A, B, c, (col >>> 16) & 255, (col >>> 8) & 255, col & 255];
+    // Ajuste de rango (BP 0xE8-0xED). La niebla del GX depende de la Z de pantalla, que es la distancia al plano de la
+    // cámara y no al ojo: en los lados de la imagen los objetos están más lejos de lo que dice su Z. El hardware
+    // multiplica la Z del ojo por r(x) = sqrt((x − centro)² + k²) / k, que muestrea en 10 valores (u4.8, 256 = 1,0)
+    // para la mitad de la pantalla (la función es simétrica), cada 32 píxeles, e interpola entre ellos.
+    // BP 0xE8: bits 0-9 = centro en X (con el desplazamiento de 342 de la pantalla), bit 10 = activo.
+    // BP 0xE9-0xED: dos muestras de 12 bits por registro (la par en los bits 0-11, la impar en los 12-23).
+    const rg = bp[0xE8];
+    if ((rg >>> 10) & 1) {
+      out.push(rg & 0x3FF);
+      for (let i = 0; i < 10; i++) out.push(((bp[0xE9 + (i >> 1)] >>> ((i & 1) * 12)) & 0xFFF) / 256);
+    }
+    return out;
   }
 
   /* Matrices indirectas (BP 0x06-0x0E) → 3 × [fila0 (3), fila1 (3)] ya escaladas, y 3 escalas para las dinámicas.
@@ -841,6 +854,9 @@ class FlipperWebGL2 {
     // siguen al nivel 0 en memoria. Sin ellos, el ruido fino (p. ej. el mar de Sunshine) parpadea en blanco a lo lejos.
     const mode1 = bp[(hiB ? 0xA4 : 0x84) + i], minF = (mode0 >>> 5) & 7;
     unit.minF = minF; unit.minLod = (mode1 & 0xFF) / 16; unit.maxLod = ((mode1 >>> 8) & 0xFF) / 16;
+    // Sesgo de LOD (TEX_MODE0[9:16], con signo, en 1/32): los juegos lo usan para que una textura lejana no se vea
+    // borrosa (negativo) o para suavizar el ruido (positivo). Solo cuenta con mipmaps.
+    unit.lodBias = (((mode0 >>> 9) & 0xFF) << 24 >> 24) / 32;
     let nLev = 1;
     if ((minF & 3) !== 0 && minF !== 3 && minF !== 7 && unit.maxLod > 0) {
       nLev = Math.min(11, Math.floor(unit.maxLod) + 1);
@@ -977,7 +993,9 @@ class FlipperWebGL2 {
     L.push("const b0=e0*inv,b1=e1*inv,b2=e2*inv;");
     if (zEn) {
       L.push("let z=(b0*z0+b1*z1+b2*z2)|0; if(z<0)z=0; else if(z>16777215)z=16777215;");
-      if (earlyZ) L.push(`if(!(${zTest}))continue;`);
+      // Z temprana (BP 0x43 bit 6): la prueba y la escritura de Z van antes del TEV, así que un píxel que luego
+      // descarta la prueba alfa ya ha escrito su Z (las hojas y rejas recortadas con alfa tapan lo de detrás).
+      if (earlyZ) L.push(`if(!(${zTest}))continue;` + (zUpd ? "zb[i]=z;" : ""));
     }
     if (needPersp) L.push("const qs=1/(b0*w0+b1*w1+b2*w2);");
     L.push(...attrs);
@@ -1063,7 +1081,7 @@ class FlipperWebGL2 {
     for (const c of RGBA) L.push(`if(f${c}<0)f${c}=0;else if(f${c}>255)f${c}=255;`);
     if (alphaExpr) L.push(`if(!(${alphaExpr}))continue;`);
     if (zEn && !earlyZ) L.push(`if(!(${zTest}))continue;`);
-    if (zEn && zUpd) L.push("zb[i]=z;");
+    if (zEn && zUpd && !earlyZ) L.push("zb[i]=z;");
     if (colUpd || alpUpd) {
       L.push("const d=efb[i];");
       if (blendEn || sub) {
@@ -1108,7 +1126,8 @@ class FlipperWebGL2 {
   /* ---------------- Primitivas ---------------- */
   drawPrimitive(prim, m, start, count, L) {
     this.gxPrimCount++; this.gxDrawCount += count;
-    if (prim >= 5 || count < 3) return;                // líneas / puntos: no se dibujan
+    if (prim >= 5) { this.drawLinesPoints(prim, m, start, count, L); return; }
+    if (count < 3) return;
     if (this.xf[0x101A] === 0 && this.xf[0x101B] === 0) return; // sin viewport configurado todavía
     if (this.stateDirty || !this.drawState) this.prepareDrawState();
     const st = this.drawState;
@@ -1140,6 +1159,66 @@ class FlipperWebGL2 {
     else if (prim === 2) { for (let i = 0; i + 2 < count; i += 3) tri(i, i + 1, i + 2); }
     else if (prim === 3) { for (let i = 0; i + 2 < count; i++) (i & 1) ? tri(i + 1, i, i + 2) : tri(i, i + 1, i + 2); }
     else if (prim === 4) { for (let i = 1; i + 1 < count; i++) tri(0, i, i + 1); }
+  }
+
+  /* Líneas (5), tira de líneas (6) y puntos (7). El rasterizador del GX no tiene primitivas finas: el hardware las
+   * convierte en cuadriláteros en pantalla. El grosor sale de SU_LPSIZE (BP 0x22): bits 0-7 = ancho de línea y bits
+   * 8-15 = tamaño del punto, los dos en sextos de píxel. Una línea se ensancha en perpendicular a su eje mayor (en Y
+   * si es más horizontal que vertical, en X si no), así que sus extremos quedan rectos; un punto es un cuadrado
+   * centrado. Los vértices se transforman en la CPU porque el desplazamiento es en coordenadas de pantalla. */
+  drawLinesPoints(prim, m, start, count, L) {
+    if (this.xf[0x101A] === 0 && this.xf[0x101B] === 0) return;
+    if (prim === 7 ? count < 1 : count < 2) return;
+    if (this.stateDirty || !this.drawState) this.prepareDrawState();
+    const st = this.drawState;
+    if (!st.drawable) return;
+    const lp = this.bp[0x22], size = (prim === 7 ? (lp >>> 8) & 255 : lp & 255) / 6;
+    if (!(size > 0)) return;
+    const hw = st.hwOk ? this.hw : null;
+    // Con los vértices en la GPU el lote se cambia un momento al programa con vértices ya transformados
+    if (hw !== null && st.hwRaw && !hw.setRaw(false)) { if (!st.raster) return; }
+    const need = (count * 5 + 64) * VS;
+    if (!this._V || this._V.length < need) this._V = new Float64Array(Math.max(need, 4096 * VS));
+    const V = this._V, dec = L.decode || null, va = this._va, mem = this.bus.mem8;
+    for (let i = 0; i < count; i++) {
+      if (dec !== null) dec(this, m, start + i * L.size, va, mem, 0, 1, 0); else this.decodeVertex(m, start + i * L.size, L);
+      this.transformVertex(V, i * VS);
+    }
+    this._vTop = count;
+    const inside = o => V[o + V_CLIP + 3] > 1e-6 && V[o + V_CLIP + 2] + V[o + V_CLIP + 3] >= 0;
+    const h = size / 2, cull = st.cull;
+    st.cull = 0;                                       // la eliminación de caras solo afecta a los triángulos
+    const corner = (src, dx, dy) => {
+      const n = this.newClipVertex();
+      for (let j = 0; j < VS; j++) V[n + j] = V[src + j];
+      V[n] += dx; V[n + 1] += dy;
+      return n;
+    };
+    const quad = (a, b, c, d) => {
+      this.trisTotal += 2;
+      if (this.skipRaster) return;
+      if (this.trisThisFrame >= this.triBudget) { this.trisDropped += 2; return; }
+      this.rasterTri(a, b, c); this.rasterTri(a, c, d);
+    };
+    // Una primitiva que cruza el plano cercano se descarta entera (recortarla perdería el ensanchado en pantalla)
+    if (prim === 7) {
+      for (let i = 0; i < count; i++) {
+        const o = i * VS;
+        if (!inside(o)) continue;
+        quad(corner(o, -h, -h), corner(o, h, -h), corner(o, h, h), corner(o, -h, h));
+      }
+    } else {
+      const step = prim === 5 ? 2 : 1;
+      for (let i = 0; i + 1 < count; i += step) {
+        const a = i * VS, b = (i + 1) * VS;
+        if (!inside(a) || !inside(b)) continue;
+        const dx = V[b] - V[a], dy = V[b + 1] - V[a + 1];
+        const ox = Math.abs(dx) >= Math.abs(dy) ? 0 : h, oy = ox ? 0 : h;
+        quad(corner(a, -ox, -oy), corner(b, -ox, -oy), corner(b, ox, oy), corner(a, ox, oy));
+      }
+    }
+    st.cull = cull;
+    if (hw !== null && st.hwRaw) hw.setRaw(true);
   }
 
   /* Recorte contra el plano cercano (z >= -w) y w > 0, luego rasterizado. */
