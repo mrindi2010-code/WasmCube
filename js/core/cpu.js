@@ -63,9 +63,13 @@ for (let i = 0; i < 64; i++) { const s = i < 32 ? i : i - 64; GQR_DEQUANT[i] = M
 class GekkoCPU {
   constructor(bus) {
     this.bus = bus; this.bus.cpu = this;
-    this.gpr = new Uint32Array(32); this.fpr = new Float64Array(32); this.ps1 = new Float64Array(32);
+    // GPR, FPR, PS1 y GQR viven en la memoria Wasm del bus (zona WJ_STATE): el JIT a Wasm los lee y escribe ahí
+    const mb = bus.memory ? bus.memory.buffer : null;
+    this.gpr = mb ? new Uint32Array(mb, WJ_GPR, 32) : new Uint32Array(32);
+    this.fpr = mb ? new Float64Array(mb, WJ_FPR, 32) : new Float64Array(32);
+    this.ps1 = mb ? new Float64Array(mb, WJ_PS1, 32) : new Float64Array(32);
     this.fBuf = new ArrayBuffer(8); this.fView = new DataView(this.fBuf);
-    this.gqr = new Uint32Array(8); this.sprg = new Uint32Array(4); this.sr = new Uint32Array(16);
+    this.gqr = mb ? new Uint32Array(mb, WJ_GQR, 8) : new Uint32Array(8); this.sprg = new Uint32Array(4); this.sr = new Uint32Array(16);
     this.sprMisc = new Uint32Array(1024);
     this.blockTags = new Uint32Array(BLOCK_CACHE_MASK + 1);
     this.blockObjs = new Array(BLOCK_CACHE_MASK + 1);
@@ -77,8 +81,19 @@ class GekkoCPU {
     this.recoverBadJumps = true;
     // Recompilador de bloques a JS (js/core/jit.js); se desactiva solo si el archivo no está cargado
     this.jitEnabled = typeof jitCompileBlock === "function"; this.jitBlocks = 0;
+    // JIT a WebAssembly (js/core/wasmjit.js): opcional. Los bloques que ya compiló el JIT a JS se traducen además a Wasm
+    // por lotes; jitLim es cuántas instrucciones puede encadenar un bloque Wasm antes de volver al despachador.
+    this.wasmJit = null; this.jitLim = 0;
     this.hleLog = [];
     this.reset(0x80000000);
+  }
+  /* Activa el JIT a WebAssembly (?jit=wasm). Devuelve false si el motor o el bus no lo permiten. */
+  enableWasmJit(on) {
+    if (!on) { this.wasmJit = null; return false; }
+    if (this.wasmJit) return true;
+    if (typeof WasmJit !== "function" || !this.bus.memory) return false;
+    try { this.wasmJit = new WasmJit(this); } catch (e) { this.wasmJit = null; return false; }
+    return true;
   }
   reset(entryPc) {
     this.gpr.fill(0); this.fpr.fill(0); this.ps1.fill(0); this.gqr.fill(0); this.sprg.fill(0); this.sr.fill(0); this.sprMisc.fill(0);
@@ -89,7 +104,8 @@ class GekkoCPU {
     this.msr = 0x2030; this.tb = 0;
     this.totalInsns = 0; this.cacheHits = 0; this.cacheMisses = 0;
     this.halted = false; this.haltReason = "";
-    this.blockTags.fill(0); this.blockObjs.fill(undefined); this.blockFn.fill(null); this.compiledBlocks = 0; this.jitBlocks = 0;
+    this.blockTags.fill(0); this.blockObjs.fill(undefined); this.compiledBlocks = 0; this.jitBlocks = 0;
+    if (this.bus.clearJitSlots) this.bus.clearJitSlots(); else this.blockFn.fill(null);
     this.hleLog = ["Reset CPU -> __start=" + hex32(this.pc)];
   }
   /* Avanza el reloj emulado n instrucciones (≈ ciclos): time base y decrementador a 1/12. */
@@ -731,8 +747,9 @@ class GekkoCPU {
     const CHECK = 1024, bus = this.bus;
     let checkCtr = 0, nowCtr = 0;
     if (this.hleLog.length > 40) this.hleLog.splice(0, this.hleLog.length - 20);
-    const tags = this.blockTags, objs = this.blockObjs, gen = this.bus.pageGen, fns = this.blockFn;
+    const tags = this.blockTags, objs = this.blockObjs, gen = this.bus.pageGen, fns = this.blockFn, wj = this.wasmJit;
     this.discWait = false;
+    if (wj) wj.flush();                                     // los bloques que quedaron en cola, a compilar (asíncrono)
     while (!this.halted) {
       const pcCheck = this.pc >>> 0;
       // Camino rápido: bloque ya en caché y válido (un PC en caché siempre es código ejecutable)
@@ -783,23 +800,28 @@ class GekkoCPU {
       else if (blk.jit) {
         // Los bloques del JIT nunca contienen palabras a cero ni ilegales: cortan las rachas que vigila el intérprete
         this._zeroRun = 0; this._illRun = 0;
+        const lim = Math.min(CHECK - checkCtr, bus.nextEventAt - this.totalInsns);   // sin pasarse del siguiente campo de vídeo
+        this.jitLim = lim;                                  // los bloques Wasm se encadenan solos hasta aquí
         i = blk.jit(this);
         // Encadenado: si el siguiente bloque ya está compilado y no hay nada que atender, se ejecuta sin
         // volver a pasar por la recuperación de PC, el vector de IRQ ni la compilación. El reloj se adelanta
         // de una vez al salir (como mucho 256 instrucciones de retraso, lo mismo que la comprobación de eventos).
         let acc = 0;
-        const lim = Math.min(CHECK - checkCtr, bus.nextEventAt - this.totalInsns);   // sin pasarse del siguiente campo de vídeo
         while (acc + i < lim && !this.halted && !this.idleHit && !this.eeRaised) {
           const npc = this.pc >>> 0, slot = (npc >>> 2) & BLOCK_CACHE_MASK, nf = fns[slot];
           if (nf === null || tags[slot] !== npc || npc === 0x80000500 || !(this.msr & 0x2000)) break;
           acc += i;
+          this.jitLim = lim - acc;
           i = nf(this);
         }
         if (acc) { this.advance(acc); checkCtr += acc; }
       } else {
         if (blk.jit === undefined && this.jitEnabled && ++blk.hits >= JIT_HOT_THRESHOLD) {
           blk.jit = jitCompileBlock(this, blk) || false;
-          if (blk.jit) { this.jitBlocks++; fns[(pcCheck >>> 2) & BLOCK_CACHE_MASK] = blk.jit; }
+          if (blk.jit) {
+            this.jitBlocks++; fns[(pcCheck >>> 2) & BLOCK_CACHE_MASK] = blk.jit;
+            if (wj) wj.enqueue(blk, (pcCheck >>> 2) & BLOCK_CACHE_MASK);
+          }
         }
         for (const n = blk.length; i < n; i++) {
           if (this.halted) break;

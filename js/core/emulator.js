@@ -68,6 +68,8 @@ class CubeEmulator {
     if (typeof location !== "undefined") this.gfx.gpuVertices = new URLSearchParams(location.search).get("vtx") !== "cpu";
     // ?speed=max quita el limitador de velocidad (pruebas de rendimiento)
     this.speedLimit = typeof location === "undefined" || new URLSearchParams(location.search).get("speed") !== "max";
+    // ?jit=wasm: JIT a WebAssembly (experimental, js/core/wasmjit.js); ?jit=js o sin parámetro: solo el JIT a JS
+    if (typeof location !== "undefined") this.cpu.enableWasmJit(new URLSearchParams(location.search).get("jit") === "wasm");
     this.bus.viIrqEnabled = this.settings.viIrq !== false;
     this.frameSkip = this.settings.frameSkip === "auto" ? p.skip : (parseInt(this.settings.frameSkip, 10) || 0);
     // Controles

@@ -7,7 +7,7 @@ if (!iso) { console.error("uso: node tests/run-iso.js <iso> [segundos]"); proces
 
 // Se ejecuta en el contexto principal (sin sandbox vm: ~3x más rápido)
 globalThis.TRACE = process.env.TRACE; const ctx = null;
-for (const f of ["constants.js", "disc.js", "dsp.js", "exi.js", "bus.js", "cpu.js", "jit.js", "texture.js", "gpu.js"]) {
+for (const f of ["constants.js", "disc.js", "dsp.js", "exi.js", "bus.js", "cpu.js", "jit.js", "wasmjit.js", "texture.js", "gpu.js"]) {
   vm.runInThisContext(fs.readFileSync(path.join(__dirname, "..", "js", "core", f), "utf8"), { filename: f });
 }
 // File mÃ­nimo respaldado por fs (DiscStreamReader solo usa .size y .slice().arrayBuffer())
@@ -41,6 +41,7 @@ function writePng(file, W, H, raw, zlib) {
     if (dol.bssSize) bus.mem8.fill(0, dol.bssAddr - MEM1_BASE, dol.bssAddr - MEM1_BASE + dol.bssSize);
     for (const s of dol.sections) bus.mem8.set(await reader.readBytes(s.discOffset, s.size), s.ramAddr - MEM1_BASE);
     cpu.reset(dol.entryPoint);
+    if (process.env.JIT === "wasm" && !cpu.enableWasmJit(true)) throw new Error("JIT a Wasm no disponible");
     globalThis.cardData = new Uint8Array(MC_SIZE).fill(0xFF); globalThis.cardWrites = 0;
     bus.attachMemoryCard(cardData, () => cardWrites++);
   })()`);
@@ -144,7 +145,9 @@ function writePng(file, W, H, raw, zlib) {
   console.log(run(`JSON.stringify({ insnsM: +(cpu.totalInsns/1e6).toFixed(1), mips: +(cpu.totalInsns/1e6/${secs}).toFixed(1),
     halted: cpu.halted, haltReason: cpu.haltReason, pc: hex32(cpu.pc), lr: hex32(cpu.lr), irqs: cpu.irqCount,
     fields: bus.fieldCount, dvdReads: bus.dvdReads, efbCopies: gx.efbCopies, tris: gx.trisTotal, prims: gx.gxPrimCount,
-    gxBytes: bus.devCounts.gx, boot: bus.bootActivity, devCounts: bus.devCounts, xfb: hex32(gx.getActiveXfbPhys()) }, null, 1)`));
+    gxBytes: bus.devCounts.gx, jitBlocks: cpu.jitBlocks,
+    wasm: cpu.wasmJit && { blocks: cpu.wasmJit.blocks, rejected: cpu.wasmJit.rejected, stale: cpu.wasmJit.stale, batches: cpu.wasmJit.batches, err: cpu.wasmJit.lastError },
+    boot: bus.bootActivity, devCounts: bus.devCounts, xfb: hex32(gx.getActiveXfbPhys()) }, null, 1)`));
   console.log("Ãšltimos MMIO:", run("bus.mmioTrace.join(' | ')"));
   console.log("Log HLE:", run("cpu.hleLog.slice(-12).join(' | ')"));
   console.log("PC mÃ¡s frecuentes (bloques de 256 B):");

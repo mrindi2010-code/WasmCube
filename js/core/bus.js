@@ -34,7 +34,21 @@ class GcBusBridge {
     // página, la página 0 (vectores de excepción en 0x500/0x900/0xC00 junto a las globales del SO en 0xC0-0xFF, que
     // se escriben en cada cambio de hilo) se invalidaba cientos de veces por segundo y el JIT recompilaba los
     // manejadores sin parar: Sunshine caía al 2-10 % en las escenas con voces.
-    this.codePage = new Uint8Array(PAGE_COUNT); this.pageGen = new Uint32Array(PAGE_COUNT);
+    // La memoria (MEM1, ARAM, caché bloqueada y la zona de estado del JIT a Wasm) se crea aquí, de forma síncrona,
+    // para que la CPU pueda poner sus registros en ella al construirse. Nunca crece: crecer separaría las vistas.
+    this.memory = new WebAssembly.Memory({ initial: WJ_MEM_PAGES, maximum: WJ_MEM_MAX });
+    const buf = this.memory.buffer;
+    this.mem8 = new Uint8Array(buf, 0, MEM1_SIZE);
+    this.mem32 = new Uint32Array(buf, 0, MEM1_SIZE >>> 2);
+    // MEM1 en big-endian para el JIT: getUint32/getFloat32 se quedan en una carga y un bswap, en vez de girar
+    // los bytes a mano (7 operaciones) y pasar los flotantes por un array auxiliar
+    this.dv = new DataView(buf, 0, MEM1_SIZE);
+    this.aram8 = new Uint8Array(buf, MEM1_SIZE, ARAM_SIZE);
+    this.lc8 = new Uint8Array(buf, MEM1_SIZE + ARAM_SIZE, 16384);
+    this.lc32 = new Uint32Array(buf, MEM1_SIZE + ARAM_SIZE, 4096);
+    // Páginas con código y sus generaciones: el JIT a Wasm las lee directamente
+    this.codePage = new Uint8Array(buf, WJ_CODEPAGE, PAGE_COUNT); this.pageGen = new Uint32Array(buf, WJ_PAGEGEN, PAGE_COUNT);
+    this.wjTags = new Uint32Array(buf, WJ_TAGS, WJ_SLOTS);
     this.codeLine = new Uint8Array(MEM1_SIZE >>> 5);
     this.padState = { buttons: 0, stickX: 128, stickY: 128, cX: 128, cY: 128, l: 0, r: 0 };
     this.discGeneration = 0;
@@ -94,20 +108,11 @@ class GcBusBridge {
   async init(reader) {
     this.reader = reader;
     if (!this.wasm) {
-      this.memory = new WebAssembly.Memory({ initial: 656, maximum: 800 });
       const { instance } = await WebAssembly.instantiate(buildMem1WasmBytes(), { env: { memory: this.memory } });
       this.wasm = instance.exports;
-      this.mem8 = new Uint8Array(this.memory.buffer, 0, MEM1_SIZE);
-      this.mem32 = new Uint32Array(this.memory.buffer, 0, MEM1_SIZE >>> 2);
-      // MEM1 en big-endian para el JIT: getUint32/getFloat32 se quedan en una carga y un bswap, en vez de girar
-      // los bytes a mano (7 operaciones) y pasar los flotantes por un array auxiliar
-      this.dv = new DataView(this.memory.buffer, 0, MEM1_SIZE);
-      this.aram8 = new Uint8Array(this.memory.buffer, MEM1_SIZE, ARAM_SIZE);
-      this.lc8 = new Uint8Array(this.memory.buffer, MEM1_SIZE + ARAM_SIZE, 16384);
-      this.lc32 = new Uint32Array(this.memory.buffer, MEM1_SIZE + ARAM_SIZE, 4096);
     }
     this.mem32.fill(0); this.aram8.fill(0); this.lc32.fill(0); this.gxWgpPos = 0;
-    this.codePage.fill(0); this.codeLine.fill(0); for (let i = 0; i < PAGE_COUNT; i++) this.pageGen[i]++; if (this.blockFn) this.blockFn.fill(null);
+    this.codePage.fill(0); this.codeLine.fill(0); for (let i = 0; i < PAGE_COUNT; i++) this.pageGen[i]++; this.clearJitSlots();
     this.resetRegs();
   }
 
@@ -116,7 +121,12 @@ class GcBusBridge {
     this.pageGen[pg]++; this.codePage[pg] = 0; this.codeLine.fill(0, pg << (PAGE_SHIFT - 5), (pg + 1) << (PAGE_SHIFT - 5));
     const f = this.blockFn;                                  // ranuras del encadenado JIT de esta página y la anterior
     if (f) { const M = f.length - 1, s = ((pg - 1) << 10) & M; for (let k = 0; k < 2048; k++) f[(s + k) & M] = null; }
+    // Igual con los enlaces entre bloques Wasm: un bloque solo salta a otro si la ranura lleva su PC
+    const W = this.wjTags, M = WJ_SLOTS - 1, s = ((pg - 1) << 10) & M;
+    for (let k = 0; k < 2048; k++) W[(s + k) & M] = 0;
   }
+  /* Olvida todo el encadenado del JIT (reset, carga de estado). */
+  clearJitSlots() { if (this.blockFn) this.blockFn.fill(null); this.wjTags.fill(0); }
   /* Escritura de la CPU en `p` (física, en MEM1) de una página con código: invalida solo si toca una línea con código. */
   codeWrite(p) { if (this.codeLine[p >>> 5]) this.invalidatePage(p >>> PAGE_SHIFT); }
   notifyRange(phys, len) {

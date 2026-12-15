@@ -12,6 +12,17 @@ const MEM1_BASE = 0x80000000, MEM1_SIZE = 24 * 1024 * 1024, ARAM_SIZE = 16 * 102
 const MEM1_END = MEM1_BASE + MEM1_SIZE, STREAM_CHUNK_SIZE = 64 * 1024, MC_SIZE = 2 * 1024 * 1024;
 const PAGE_SHIFT = 12, PAGE_COUNT = MEM1_SIZE >>> PAGE_SHIFT;
 
+/* Zona de estado compartida con el JIT a WebAssembly (js/core/wasmjit.js), en la misma WebAssembly.Memory que MEM1,
+ * ARAM y la caché bloqueada. El código Wasm no puede leer arrays de JS: los registros de la CPU, las páginas con código,
+ * sus generaciones y la tabla de bloques enlazables viven aquí, y la CPU y el bus usan vistas de estos bytes. */
+const WJ_STATE = MEM1_SIZE + ARAM_SIZE + 0x4000;           // justo después de la caché bloqueada (16 KB)
+const WJ_GPR = WJ_STATE, WJ_FPR = WJ_STATE + 0x100, WJ_PS1 = WJ_STATE + 0x200, WJ_GQR = WJ_STATE + 0x300;
+const WJ_WORDS = WJ_STATE + 0x340;                          // cr, xer, lr, ctr, pc, msr (u32)
+const WJ_DEQ = WJ_STATE + 0x400, WJ_QNT = WJ_STATE + 0x600; // escalas de los GQR (f64 × 64)
+const WJ_CODEPAGE = WJ_STATE + 0x1000, WJ_PAGEGEN = WJ_STATE + 0x3000;
+const WJ_SLOTS = 0x10000, WJ_TAGS = WJ_STATE + 0xA000;      // PC del bloque Wasm de cada ranura (0 = vacía)
+const WJ_MEM_PAGES = 656, WJ_MEM_MAX = 800;                 // páginas de 64 KB de la memoria (fija: nunca crece)
+
 /* Gekko: 486 MHz; el time base avanza a bus/4 = 40.5 MHz → 1 tick cada 12 ciclos.
  * Asumimos ~1 instrucción por ciclo. */
 const CPU_CLOCK_HZ = 486000000, TB_DIVIDER = 12;

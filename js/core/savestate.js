@@ -82,7 +82,7 @@ async function loadSavestate(emu, gz) {
   // Bytes de la tarjeta del estado (los aplica Emulator.loadState, que también la guarda en disco)
   head.cardBytes = head.card !== undefined && blobs[head.card] ? blobs[head.card].slice() : null;
   // Todo lo derivado se reconstruye: código JIT, cachés de vértices/texturas/estado, lecturas de DVD en curso
-  cpu.blockTags.fill(0); cpu.blockObjs.fill(undefined); cpu.blockFn.fill(null);
+  cpu.blockTags.fill(0); cpu.blockObjs.fill(undefined); bus.clearJitSlots();
   bus.codePage.fill(0); bus.codeLine.fill(0); for (let i = 0; i < bus.pageGen.length; i++) bus.pageGen[i]++;
   bus.discGeneration++; bus.diBusy = 0; bus.updateWgpTarget();
   // Lectura de DVD a medias al guardar (DI_CR con TSTART): la lectura asíncrona del archivo se perdió con la sesión

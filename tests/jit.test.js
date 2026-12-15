@@ -1,10 +1,12 @@
 // Prueba diferencial del JIT: bloques aleatorios ejecutados por el intérprete y por el código compilado
 // deben dejar exactamente el mismo estado (registros, CR/XER/LR/CTR, PC y memoria).  node tests/jit.test.js
+// Con JIT=wasm se prueba el JIT a WebAssembly (js/core/wasmjit.js) en vez del de JavaScript.
 "use strict";
 const fs = require("fs"), path = require("path"), vm = require("vm");
 
 const ctx = vm.createContext({ console, performance, TextDecoder, TextEncoder, WebAssembly, Math, setTimeout });
-for (const f of ["constants.js", "dsp.js", "exi.js", "bus.js", "cpu.js", "jit.js"])
+const WASM = process.env.JIT === "wasm";
+for (const f of ["constants.js", "dsp.js", "exi.js", "bus.js", "cpu.js", "jit.js", "wasmjit.js"])
   vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "js", "core", f), "utf8"), ctx, { filename: f });
 const run = code => vm.runInContext(code, ctx);
 
@@ -76,7 +78,7 @@ const MID = [
 
 (async () => {
   await run(`globalThis.bus = new GcBusBridge(); bus.init(null)`);
-  run(`globalThis.cpu = new GekkoCPU(bus);`);
+  run(`globalThis.cpu = new GekkoCPU(bus); globalThis.wj = new WasmJit(cpu); cpu.jitLim = 256;`);
   const CODE = 0x80200000, DATA = 0x80100000;
   run(`globalThis.__snap = () => ({ g: Array.from(cpu.gpr), f: Array.from(cpu.fpr), p: Array.from(cpu.ps1), cr: cpu.cr, xer: cpu.xer,
     lr: cpu.lr, ctr: cpu.ctr, pc: cpu.pc, x: [cpu.srr0, cpu.srr1, cpu.hid2, cpu.msr, ...cpu.sprg, ...cpu.gqr], m: bus.mem8.slice(${DATA - 0x80000000 - 0x2000}, ${DATA - 0x80000000 + 0x2000}), l: bus.lc8.slice(0, 0x800) });
@@ -96,7 +98,7 @@ const MID = [
     BASES.forEach((r, i) => { g[r] = DATA + i * 64; });
     if (ri(4) === 0) g[4] = 0xE0000100;               // a veces en la caché bloqueada (RE4 guarda ahí matrices y vértices)
     const fv = () => pick([0, -0, 1.5, -2.25, 3.0e38, 1e-40, (rnd() / 65536) - 32768, Infinity, NaN, 0.5]);
-    const st = { g, f: Array.from({ length: 32 }, fv), p: Array.from({ length: 32 }, fv), cr: rnd(), xer: rnd() & 0xE000007F,
+    const st = { g, f: Array.from({ length: 32 }, fv), p: Array.from({ length: 32 }, fv), cr: rnd(), xer: (rnd() & 0xE000007F) >>> 0,
       lr: CODE + 0x100, ctr: pick([0, 1, 2, 100, CODE + 0x80]), pc: CODE,
       m: null };
     const mem = Array.from({ length: 1536 }, () => rnd() & 0xFF);
@@ -109,8 +111,11 @@ const MID = [
       for (let i = 0; i < 0x800; i++) bus.lc8[i] = (i * 167 + ${rnd() & 0xFF}) & 0xFF; __st.l = bus.lc8.slice(0, 0x800);`);
     // Mismo decodificado que el emulador (superbloque)
     run(`globalThis.__insns = cpu.decodeBlock(${CODE});`);
+    // El JIT a Wasm especializa psq_l/psq_st para los GQR del momento de compilar: a veces se compila con otros
+    // (el estado de __st trae los buenos) para probar también la guarda y el camino general
+    if (WASM && ri(3) === 0) run(`cpu.gqr.set(${JSON.stringify(Array.from({ length: 8 }, () => ((pick([0, 4, 5, 6, 7]) << 16) | (ri(64) << 24) | pick([0, 4, 5, 6, 7]) | (ri(64) << 8)) >>> 0))})`);
     // Se compila primero: el JIT marca (d._jin) los saltos que resuelve dentro del bloque
-    const ok = run(`(() => { globalThis.__fn = jitCompileBlock(cpu, __insns); return !!__fn; })()`);
+    const ok = run(`(() => { globalThis.__fn = ${WASM ? "wj.compileNow(__insns)" : "jitCompileBlock(cpu, __insns)"}; return !!__fn; })()`);
     // Intérprete: sigue los saltos internos que el JIT resuelve dentro del bloque; los de vuelta atrás, mientras
     // no pase de 256 instrucciones (igual que el bucle del JIT)
     run(`__load(__st); { const n = __insns.length, map = new Map(__insns.map((d, i) => [d.pc >>> 0, i])); let idx = 0, cnt = 0, e0 = 0;
@@ -143,6 +148,7 @@ const MID = [
       console.error("FALLO bloque " + it + ":\n  " + run(`__insns.map(d => cpu.disassembleOne(d.pc)).join("\\n  ")`) + "\n  → " + diffs.slice(0, 6).join("; "));
     }
   }
-  console.log(failed ? `${failed} bloques distintos (de ${compiled} compilados)` : `JIT idéntico al intérprete en ${compiled}/${blocks} bloques aleatorios`);
+  const name = WASM ? "JIT a Wasm" : "JIT";
+  console.log(failed ? `${name}: ${failed} bloques distintos (de ${compiled} compilados)` : `${name} idéntico al intérprete en ${compiled}/${blocks} bloques aleatorios`);
   process.exit(failed ? 1 : 0);
 })();
