@@ -111,6 +111,19 @@ Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documenta
     (en píxeles de dispositivo, para notar también los cambios de `devicePixelRatio`) avisa.
   - Medido en Brave, cargando, tres rondas alternas contra la 1.2.5: RE4 en juego ≈77 → ≈80 %; Sunshine sigue en
     el limitador (≈99-100 %).
+- 1.2.8:
+  - **Líneas y puntos** (primitivas 0xA8, 0xB0 y 0xB8): antes no se dibujaban. Se ensanchan en pantalla como en el
+    hardware, con el grosor de SU_LPSIZE (BP 0x22, en sextos de píxel): una línea en perpendicular a su eje mayor y un
+    punto como un cuadrado centrado. Sus vértices se transforman en la CPU; con los vértices en la GPU el lote cambia
+    un momento al programa de vértices ya transformados (`GxHardware.setRaw`).
+  - **Z temprana** (BP 0x43 bit 6): la prueba y la escritura de Z van antes del TEV, así que los píxeles que descarta
+    la prueba alfa también escriben su Z. En la GPU, primero una pasada solo de Z (sin descartar) y luego el color con
+    la Z en "igual". El software escribía la Z después de la prueba alfa.
+  - **Ajuste de rango de la niebla** (BP 0xE8-0xED): la Z del ojo se multiplica por r(x), 10 muestras u4.8 cada
+    32 píxeles desde el centro, interpoladas. Espesa la niebla hacia los lados de la pantalla.
+  - **Sesgo de LOD** de las texturas con mipmaps (TEX_MODE0 bits 9-16) en la GPU.
+  - Pruebas: `tests/gpu.test.js` comprueba líneas, puntos, la Z temprana y los registros del ajuste de rango. La GPU se
+    comprobó en Chromium sin ventana (SwiftShader) con el shader universal y con el generado.
 - 1.2.7:
   - **Bucles de las voces de JAudio**: en el bloque de la voz, 0x110 es el inicio del bucle, 0x114 el fin y 0x11C el
     total de muestras (los tres campos de la ficha WSYS de la onda; el tamaño en bytes de la ficha llega justo hasta el
@@ -142,9 +155,10 @@ Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documenta
 - Hecho: el especular ya no normaliza K cuando la función difusa es "None" (antes salía hasta 10 veces más brillante).
 - Hecho: los "rayos" en gaviotas y Mario con gráficas Intel. Las matrices por vértice se leían de una textura y el
   driver de Intel lo hacía mal; ahora van como uniforms y la GPU transforma los vértices en todas las gráficas.
-- Hecho: **niebla** en la GPU (BP 0xEE-0xF2: lineal, exp, exp², inversas; perspectiva y ortográfica). Comprobada en el pueblo de RE4. Falta el ajuste de rango (BP 0xE8-0xED).
-- **Mipmaps / LOD:** el software solo usa el nivel 0; falta el sesgo de LOD en la GPU.
-- **Líneas y puntos:** no se dibujan.
+- Hecho: **niebla** en la GPU (BP 0xEE-0xF2: lineal, exp, exp², inversas; perspectiva y ortográfica). Comprobada en el pueblo de RE4. Ajuste de rango (BP 0xE8-0xED) en la 1.2.8.
+- **Mipmaps / LOD:** el software solo usa el nivel 0. Hecho en la 1.2.8: el sesgo de LOD en la GPU.
+- Hecho en la 1.2.8: **líneas y puntos** y la **Z temprana**. Falta el desplazamiento de coordenadas de textura de
+  líneas y puntos (SU_SSIZE bits 18-19).
 
 ### 2. Rendimiento
 - La CPU emulada ya es lo más caro (`runTimeBudget` con más del 20 % del perfil).

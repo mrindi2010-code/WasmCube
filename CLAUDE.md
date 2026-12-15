@@ -82,7 +82,7 @@ con doble clic (`file://`). Licencia MIT.
   8 es solo de la memoria XF.
 - **Prueba también desde `file://`.** Ahí el AudioWorklet no carga desde `blob:`, por eso existe el respaldo `data:`.
 
-## Estado y pendientes (versión 1.2.7)
+## Estado y pendientes (versión 1.2.8)
 - En gameplay, RE4 va al 77-82 % y las cinemáticas al 100 %. El cuello de botella es la CPU emulada (el JIT a JS):
   en Brave, ~30 % del tiempo está en los bloques y ~20 % en despacharlos (una llamada cada 7-9 instrucciones).
   Seguir saltos b/bl para alargar los bloques se midió y no mejora (duplica código y V8 tarda más en optimizarlo);
@@ -91,10 +91,11 @@ con doble clic (`file://`). Licencia MIT.
 - Mide la velocidad con el portátil cargando de verdad (`Win32_Battery.BatteryStatus` = 2): con batería la CPU baja
   a ~45 % y las cifras no sirven.
 - Faltan:
-  - líneas y puntos;
-  - el `zEarly` en la GPU;
-  - el rango de la niebla (BP 0xE8-0xED);
+  - el desplazamiento de coordenadas de textura en líneas y puntos (SU_SSIZE bits 18-19);
+  - la niebla en el rasterizador por software;
   - la reverb de JAudio.
+- Por comprobar en la plaza Delfino de Sunshine (hace falta un `.cwss` allí): Mario "bajo el suelo" y el suelo
+  sobreexpuesto. La 1.2.8 corrige la Z temprana, que es una de las causas posibles.
 - Por comprobar: el ruido blanco en el mar del menú de Sunshine. Seguramente era el bucle mal leído de las voces de
   JAudio (corregido en la 1.2.7): la onda que más ruido metía suena en el aeropuerto, en la pintura y en otras escenas.
   Falta verlo en el propio menú.

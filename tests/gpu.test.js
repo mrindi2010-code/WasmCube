@@ -77,6 +77,40 @@ const check = (n, c, x = "") => { if (c) passed++; else { failed++; console.erro
   run(`gx.bp[0xEE] = 0x3F800; gx.bp[0xEF] = 0x800000; gx.bp[0xF0] = 1; gx.bp[0xF1] = (2 << 21) | 0x3F000; gx.bp[0xF2] = 0x112233`);
   check("parámetros de niebla", run(`JSON.stringify(gx.fogParams())`) === "[2,1,0.5,17,34,51]", run(`JSON.stringify(gx.fogParams())`));
 
+  // Ajuste de rango de la niebla: centro (con +342) y 10 muestras u4.8 de 12 bits, dos por registro
+  run(`gx.bp[0xE8] = (1 << 10) | 662; gx.bp[0xE9] = 256 | (512 << 12); gx.bp[0xED] = (384 << 12)`);
+  check("ajuste de rango de la niebla", run(`JSON.stringify(gx.fogParams().slice(6))`) === "[662,1,2,0,0,0,0,0,0,0,1.5]", run(`JSON.stringify(gx.fogParams())`));
+  run(`gx.bp[0xE8] = 0`);
+
+  // Líneas y puntos (se ensanchan en pantalla según BP 0x22) y Z temprana
+  bytes.length = 0;
+  const draw = (cmd, verts, col) => { u8(cmd); u16(verts.length); for (const [x, y] of verts) { f32(x); f32(y); f32(0); u32(col); } };
+  bp((0x40 << 24) | 0);                                 // sin Z
+  bp((0x22 << 24) | (36 << 8) | 24);                    // línea de 4 px, punto de 6 px
+  draw(0xA8, [[-0.5, 0], [0.5, 0]], 0x00FF00FF);        // LINES horizontal: y = 240, x = 160..480
+  draw(0xB0, [[0.6, 0.2], [0.6, -0.2]], 0xFF0000FF);    // LINESTRIP vertical: x = 512, y = 192..288
+  draw(0xB8, [[0, -0.5]], 0xFFFF00FF);                  // POINTS en (320, 360)
+  send(0, bytes.length);
+  const E = (x, y) => run(`gx.efb32[${y} * 640 + ${x}] & 0xFFFFFF`);
+  check("línea horizontal de 4 px de alto", E(320, 238) === 0x00FF00 && E(320, 241) === 0x00FF00 && E(320, 237) !== 0x00FF00 && E(320, 242) !== 0x00FF00,
+    [237, 238, 241, 242].map(y => E(320, y).toString(16)).join(","));
+  check("tira de líneas vertical (se ensancha en X)", E(510, 240) === 0x0000FF && E(513, 240) === 0x0000FF && E(509, 240) !== 0x0000FF && E(514, 240) !== 0x0000FF, [500, 505, 509, 510, 513, 514, 520].map(x => E(x, 240).toString(16)).join(","));
+  check("punto de 6 px", E(317, 360) === 0x00FFFF && E(322, 360) === 0x00FFFF && E(323, 360) !== 0x00FFFF && E(320, 356) !== 0x00FFFF);
+
+  // Z temprana: con la prueba alfa siempre fallando, el píxel no pinta color pero sí escribe su Z (BP 0x43 bit 6)
+  for (const early of [1, 0]) {
+    bytes.length = 0;
+    run(`gx.zbuf.fill(123)`);
+    bp((0x40 << 24) | 0x1F);                            // Z: siempre, con escritura
+    bp((0xF3 << 24) | (0 << 16) | (0 << 19));           // prueba alfa: nunca
+    bp((0x43 << 24) | (early << 6));
+    draw(0x90, [[-0.5, -0.5], [0.5, -0.5], [0, 0.5]], 0xFF00FFFF);
+    send(0, bytes.length);
+    const z = run(`gx.zbuf[260 * 640 + 320]`), c = E(320, 260);
+    if (early) check("Z temprana escribe la Z aunque falle la prueba alfa", z > 16777000 && c !== 0xFF00FF, "z=" + z);
+    else check("Z tardía no escribe la Z si falla la prueba alfa", z === 123 && c !== 0xFF00FF, "z=" + z);
+  }
+
   console.log(`${passed} pruebas GX OK, ${failed} fallidas`);
   process.exit(failed ? 1 : 0);
 })();
