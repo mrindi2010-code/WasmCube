@@ -207,5 +207,5 @@ Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documenta
 ## Cómo probar
 - Servidor: `python -m http.server 8765` en la raíz.
 - Abrir `index.html?iso=ISO/<archivo>.iso&gx=gpu|soft|compare` (y `&vtx=cpu` para transformar en la CPU).
-- Pruebas: `npm test` (todas). El flujo de GitHub Actions (pruebas + build en cada push) está listo en local pero no subido: el token de la terminal no tiene permiso `workflow`.
+- Pruebas: `npm test` (todas). GitHub Actions (`.github/workflows/ci.yml`) ejecuta las pruebas y el build en cada push y pull request, y falla si el HTML de `build/` no está regenerado.
 - Sin ventana: `tests/run-iso.js` prepara la tarjeta igual que la app (formateada y con el flash ID). `CARD=<ruta.raw>` la carga y la guarda al terminar.
