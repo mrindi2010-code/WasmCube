@@ -18,6 +18,8 @@ function el(id) {
     addEventListener: (t, f) => (listeners[t] = listeners[t] || []).push(f),
     _fire(t, e = {}) { (listeners[t] || []).forEach(f => f(Object.assign({ preventDefault() {}, target: this }, e))); },
     getContext: () => null, click() {}, focus() {}, requestFullscreen: () => Promise.resolve(),
+    dataset: {}, children: [], setAttribute() {}, getAttribute: () => null, appendChild() {}, remove() {},
+    querySelector: () => el("q"), querySelectorAll: () => [], get lastElementChild() { return el("q"); },
     set className(v) { classes.clear(); v.split(/\s+/).filter(Boolean).forEach(c => classes.add(c)); }, get className() { return [...classes].join(" "); }
   };
 }
@@ -25,7 +27,7 @@ const elements = {};
 const document = {
   getElementById: id => { if (!ids.has(id)) { missing.add(id); return null; } return elements[id] || (elements[id] = el(id)); },
   createElement: () => el("tmp"), body: Object.assign(el("body"), { appendChild() {} }), documentElement: el("html"),
-  addEventListener() {}, fullscreenElement: null
+  addEventListener() {}, fullscreenElement: null, querySelector: () => null, querySelectorAll: () => []
 };
 const winListeners = {};
 const window = {

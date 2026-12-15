@@ -12,13 +12,24 @@
   if (typeof WASMCUBE_VERSION !== "undefined" && $("appVersion")) $("appVersion").textContent = "v" + WASMCUBE_VERSION;
   if (typeof WASMCUBE_VERSION !== "undefined" && $("noticeVersion")) $("noticeVersion").textContent = WASMCUBE_VERSION;
 
-  const ui = { fstFiltered: [], fstPage: 1 };
+  const ui = { fstFiltered: [], fstPage: 1, lastReads: 0 };
+  const THEME_BG = { indigo: "#0b0a1c", spice: "#160c07", jade: "#071411", neon: "#0c0716", plata: "#0e0f12" };
+  const perfHist = new PerfHistory();
+  const perf = new PerfPanel($("perfPanel"), perfHist);
 
   /* ---------------- utilidades de interfaz ---------------- */
   function banner(level, html) {
     const b = $("statusBanner");
     if (!level) { b.className = "banner hidden"; b.innerHTML = ""; return; }
     b.className = "banner " + level; b.innerHTML = html;
+  }
+  /* Aviso flotante que desaparece solo (para confirmaciones; los errores siguen en el banner) */
+  function toast(html, level, ms = 3800) {
+    const t = document.createElement("div");
+    t.className = "toast" + (level ? " " + level : ""); t.innerHTML = html;
+    $("toasts").appendChild(t);
+    while ($("toasts").children.length > 4) $("toasts").firstChild.remove();
+    setTimeout(() => { t.classList.add("out"); setTimeout(() => t.remove(), 350); }, ms);
   }
   function chip(el, text, level) { el.textContent = text; el.className = "chip" + (level ? " " + level : ""); }
   function kv(el, pairs) { el.innerHTML = pairs.map(([k, v]) => `<div class="k">${escapeHtml(k)}</div><div class="v">${escapeHtml(v)}</div>`).join(""); }
@@ -66,6 +77,7 @@
   $("selRes").value = String(s.resScale || "auto");
   $("chkViIrq").checked = s.viIrq !== false; $("chkHud").checked = s.showHud !== false;
   applyScale(s.scale); refreshPresetUi();
+  applyTheme(s.theme); $("selCrt").value = s.crt || "off"; applyCrt(s.crt);
   $("chkSound").checked = s.sound !== false; $("selLatency").value = s.audioLatency || "normal";
   refreshVolumeUi();
 
@@ -77,13 +89,15 @@
   }
 
   /* ---------------- cargar juego ---------------- */
-  async function loadFile(file) {
+  async function loadFile(file, handle) {
     if (!file) return;
+    perfHist.clear(); perf.update();
     banner(null);
     setOverlay(true, "Leyendo " + file.name + "…", "", 5, true);
     try {
       const d = await emu.loadIso(file, $("bnrCanvas"));
       showGame(d);
+      rememberGame(d, handle || null);
       if (d.compat.compatible) setOverlay(true, "Listo — pulsa ▶ Jugar", "Entry point " + hex32(d.dol.entryPoint), 15, false);
       else setOverlay(true, "Esta imagen no se puede arrancar", d.compat.checks.filter(c => !c.ok).map(c => c.label).join(" • "), 0, false);
     } catch (err) {
@@ -97,6 +111,8 @@
     const { boot, dol, compat, banner: bnr, file } = d;
     $("dropzone").classList.add("hidden"); $("gameInfo").classList.remove("hidden");
     $("gameTitle").textContent = (bnr && bnr.title) || boot.internalTitle || boot.gameId;
+    $("nowPlaying").textContent = $("gameTitle").textContent + " · " + boot.gameId;
+    $("btnShot").disabled = false;
     $("gameSub").textContent = [boot.gameId, boot.regionInfo.name, MAKER_CODES[boot.makerCode] || ("Fabricante " + boot.makerCode), formatBytes(file.size)].join(" • ");
     chip($("chipCompat"), compat.compatible ? "Arrancable" : "No arrancable", compat.compatible ? "ok" : "err");
     $("compatChecks").innerHTML = compat.checks.map(c => `<span class="${c.ok ? "ok" : "bad"}">${c.ok ? "✓" : "✗"} ${escapeHtml(c.label)}</span>`).join("");
@@ -126,9 +142,57 @@
       .catch(err => banner("err", "<strong>No se pudo descargar " + escapeHtml(isoParam) + ":</strong> " + escapeHtml(err.message)));
   }
   $("fileInput").addEventListener("change", e => { loadFile(e.target.files[0]); e.target.value = ""; });
-  $("dropzone").addEventListener("click", () => $("fileInput").click());
-  $("dropzone").addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("fileInput").click(); } });
-  $("btnChange").addEventListener("click", () => { emu.pause(); $("fileInput").click(); });
+  /* Con el selector moderno (Chrome, Edge) se obtiene un handle que permite reabrir el juego desde "Recientes". */
+  async function pickGame() {
+    if (typeof window.showOpenFilePicker !== "function") { $("fileInput").click(); return; }
+    try {
+      const [h] = await window.showOpenFilePicker({ id: "wasmcube-iso", types: [{ description: "Imagen de GameCube", accept: { "application/octet-stream": [".iso", ".gcm"] } }] });
+      if (h) loadFile(await h.getFile(), h);
+    } catch (e) {
+      if (e && e.name === "AbortError") return;
+      $("fileInput").click();                     // la API existe pero no deja usarla aquí: selector clásico
+    }
+  }
+  $("dropzone").addEventListener("click", pickGame);
+  $("dropzone").addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pickGame(); } });
+  $("btnChange").addEventListener("click", () => { emu.pause(); pickGame(); });
+
+  /* ---------------- juegos recientes ---------------- */
+  function renderRecent(list) {
+    $("recentCard").classList.toggle("hidden", !list.length);
+    const ul = $("recentList"); ul.innerHTML = "";
+    for (const g of list) {
+      const li = document.createElement("li"), b = document.createElement("button");
+      b.type = "button";
+      b.title = g.handle ? "Abrir " + g.name : g.name + ": elige el archivo de nuevo (este navegador no deja reabrirlo solo)";
+      const img = g.banner ? `<img src="${escapeHtml(g.banner)}" alt="">` : `<span class="noimg"></span>`;
+      b.innerHTML = img + `<span><b>${escapeHtml(g.title)}</b><small>${escapeHtml(g.gameId + " · " + new Date(g.time).toLocaleDateString())}</small></span>`;
+      b.addEventListener("click", () => openRecent(g));
+      li.appendChild(b); ul.appendChild(li);
+    }
+  }
+  async function rememberGame(d, handle) {
+    let banner = "";
+    try { banner = $("bnrCanvas").toDataURL("image/png"); } catch { /* sin banner */ }
+    const id = d.boot.gameId + "|" + d.file.name;
+    renderRecent(await RecentGames.add({ id, gameId: d.boot.gameId, title: $("gameTitle").textContent, name: d.file.name,
+      size: d.file.size, banner, time: Date.now(), handle }));
+  }
+  async function openRecent(g) {
+    if (!g.handle) { pickGame(); return; }
+    try {
+      // El permiso de lectura caduca al cerrar la pestaña: se vuelve a pedir con este mismo clic
+      if (g.handle.queryPermission && await g.handle.queryPermission({ mode: "read" }) !== "granted" &&
+          await g.handle.requestPermission({ mode: "read" }) !== "granted") return;
+      emu.pause();
+      loadFile(await g.handle.getFile(), g.handle);
+    } catch (e) {
+      banner("warn", "No se pudo abrir " + escapeHtml(g.name) + " (¿se movió o se borró?). Elígelo de nuevo.");
+      renderRecent(await RecentGames.remove(g.id));
+    }
+  }
+  $("btnRecentClear").addEventListener("click", async () => renderRecent(await RecentGames.clear()));
+  RecentGames.list().then(renderRecent);
 
   // Arrastrar y soltar en toda la ventana
   let dragDepth = 0;
@@ -138,7 +202,11 @@
   window.addEventListener("drop", e => {
     e.preventDefault(); dragDepth = 0; document.body.classList.remove("dragging");
     const f = e.dataTransfer && e.dataTransfer.files[0];
-    if (f) loadFile(f);
+    if (!f) return;
+    // getAsFileSystemHandle hay que pedirlo ya, dentro del evento: luego el DataTransfer se vacía
+    const it = e.dataTransfer.items && e.dataTransfer.items[0];
+    const hp = it && typeof it.getAsFileSystemHandle === "function" ? it.getAsFileSystemHandle().catch(() => null) : Promise.resolve(null);
+    hp.then(h => loadFile(f, h && h.kind === "file" ? h : null));
   });
 
   /* ---------------- transporte ---------------- */
@@ -146,7 +214,7 @@
   $("btnPause").addEventListener("click", () => emu.pause());
   $("btnReset").addEventListener("click", async () => {
     $("btnReset").disabled = true;
-    try { banner(null); await emu.reset(true); }
+    try { banner(null); perfHist.clear(); await emu.reset(true); }
     catch (e) { banner("err", "<strong>No se pudo reiniciar:</strong> " + escapeHtml(e.message)); }
     finally { $("btnReset").disabled = false; }
   });
@@ -159,11 +227,14 @@
     $("btnPlay").textContent = st === "halted" ? "↺ Volver a empezar" : "▶ Jugar";
     $("spinner").classList.toggle("paused", !playing);
     $("hud").classList.toggle("hidden", !(playing && $("chkHud").checked));
+    $("ledPower").className = "led" + (playing ? " on" : emu.disc ? " paused" : "");
+    perf.setRunning(playing);
+    if (!playing) setIdle(false);
     if (!playing) { renderCpu(); if (emu.disc) $("overlayTitle").textContent = st === "halted" ? "Detenido" : "En pausa — pulsa ▶ Jugar"; }
     if (st !== "playing" && !emu.stats.hasVideo) setOverlay(!!emu.disc || st === "empty");
   });
 
-  emu.on("status", ({ level, text }) => banner(level, escapeHtml(text)));
+  emu.on("status", ({ level, text }) => { if (level === "info") toast(escapeHtml(text)); else banner(level, escapeHtml(text)); });
 
   /* La carpeta de guardado necesita un clic para renovar el permiso: el siguiente clic o tecla lo pide y guarda. */
   let cardPermAsked = false;
@@ -185,8 +256,11 @@
     chip($("chipSpeed"), "Velocidad: " + speed + "%", st.speedPct >= 90 ? "ok" : (st.speedPct >= 40 ? "warn" : "err"));
     // VPS = campos de vídeo por segundo (60, o 50 en PAL, = 100 %). FPS = imágenes distintas del juego:
     // RE4 y Sunshine dibujan 30 por segundo en una GameCube real aunque la tele refresque a 60.
-    $("hud").textContent = `${st.vps}/${st.hz} VPS • ${st.gameFps} FPS juego • ${speed}%`;
-    $("hud").title = "VPS: refrescos de la consola por segundo (" + st.hz + " = velocidad real). FPS juego: imágenes nuevas por segundo (muchos juegos de GameCube van a 30). MIPS: " + st.mips.toFixed(1);
+    perfHist.push(st); perf.update();
+    if ($("chkHud").checked) renderPerfHud($("hud"), perfHist, emu.running);
+    // LED del lector: se enciende si hubo lecturas del DVD en el último segundo
+    const reads = emu.bus.dvdReads || 0;
+    $("ledDisc").classList.toggle("on", reads !== ui.lastReads); ui.lastReads = reads;
     if (st.hasVideo) setOverlay(false);
     else setOverlay(true, st.boot.text, "PC " + hex32(emu.cpu.pc) + " • " + st.mips.toFixed(1) + " MIPS • " + speed + "% de una GameCube", st.boot.pct, true);
     const pad = emu.input.gamepadName;
@@ -198,7 +272,7 @@
   const stateBtns = ["btnStateSave", "btnStateLoad", "btnStateExport", "btnStateImport"];
   async function stateAction(fn, okMsg) {
     for (const b of stateBtns) $(b).disabled = true;
-    try { const r = await fn(); if (okMsg) banner("info", okMsg(r)); }
+    try { const r = await fn(); if (okMsg) toast(okMsg(r), null, 6000); }
     catch (e) { banner("err", "<strong>Estado:</strong> " + escapeHtml(e.message)); }
     finally { for (const b of stateBtns) $(b).disabled = !emu.disc; }
   }
@@ -220,10 +294,64 @@
   $("stateInput").addEventListener("change", async e => {
     const f = e.target.files[0]; e.target.value = ""; if (f) doLoad(new Uint8Array(await f.arrayBuffer()));
   });
+  /* Atajos. Se escuchan en la fase de captura de window para que Alt+Intro no llegue al mando (Intro = Start). */
   window.addEventListener("keydown", e => {
-    if (!emu.disc || e.repeat) return;
+    if (e.repeat || emu.input.captureKey) return;
+    if (e.key === "Enter" && e.altKey) { e.preventDefault(); e.stopPropagation(); toggleFullscreen(); return; }
+    if (e.key === "F1") { e.preventDefault(); openHelp(); return; }
+    if (e.key === "F7") { e.preventDefault(); $("chkHud").click(); return; }
+    if (!emu.disc) return;
     if (e.key === "F2") { e.preventDefault(); doSave(); }
+    else if (e.key === "F3") { e.preventDefault(); if (emu.running) emu.pause(); else if (!$("btnPlay").disabled) { banner(null); emu.play(); } }
     else if (e.key === "F4") { e.preventDefault(); doLoad(); }
+    else if (e.key === "F9") { e.preventDefault(); takeShot(); }
+  }, true);
+
+  /* ---------------- captura de pantalla ---------------- */
+  async function takeShot() {
+    if (!emu.disc) return;
+    try {
+      const b = await emu.screenshot(), d = new Date(), p = n => String(n).padStart(2, "0");
+      const name = emu.disc.boot.gameId + "-" + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + "-" + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + ".png";
+      download(b, name);
+      toast("📷 Captura guardada: " + escapeHtml(name));
+    } catch (e) { toast("No se pudo hacer la captura: " + escapeHtml(e.message), "err"); }
+  }
+  $("btnShot").addEventListener("click", takeShot);
+
+  /* ---------------- ayuda ---------------- */
+  function openHelp() {
+    const d = $("dlgHelp");
+    if (d.open) return;
+    $("helpPad").textContent = "Mando de GameCube: " + emu.input.helpText();
+    emu.input.enabled = false; emu.input.keys.clear();
+    if (d.showModal) d.showModal(); else d.setAttribute("open", "");
+  }
+  $("btnHelp").addEventListener("click", openHelp);
+  $("helpClose").addEventListener("click", () => $("dlgHelp").close());
+  $("dlgHelp").addEventListener("close", () => { emu.input.enabled = true; });
+
+  /* ---------------- tema y efecto de pantalla ---------------- */
+  function applyTheme(t) {
+    if (!THEME_BG[t]) t = "indigo";
+    document.documentElement.dataset.theme = t;
+    for (const b of document.querySelectorAll("#themePicker .swatch")) b.setAttribute("aria-checked", String(b.dataset.theme === t));
+    const m = document.querySelector('meta[name="theme-color"]'); if (m) m.content = THEME_BG[t];
+  }
+  for (const b of document.querySelectorAll("#themePicker .swatch"))
+    b.addEventListener("click", () => { emu.applySettings({ theme: b.dataset.theme }); applyTheme(b.dataset.theme); });
+  function applyCrt(v) {
+    $("stage").classList.toggle("scan", v === "scan");
+    $("stage").classList.toggle("crt", v === "crt");
+  }
+  $("selCrt").addEventListener("change", e => { emu.applySettings({ crt: e.target.value }); applyCrt(e.target.value); });
+
+  /* ---------------- cursor: se oculta sobre la imagen tras 2,5 s quieto mientras se juega ---------------- */
+  let idleTimer = 0;
+  function setIdle(v) { $("stage").classList.toggle("idle", v); }
+  $("stage").addEventListener("pointermove", () => {
+    setIdle(false); clearTimeout(idleTimer);
+    if (emu.running) idleTimer = setTimeout(() => setIdle(emu.running), 2500);
   });
   emu.on("state", () => { for (const b of stateBtns) $(b).disabled = !emu.disc; });
 
@@ -236,7 +364,11 @@
   $("selRenderer").addEventListener("change", e => { emu.applySettings({ renderer: e.target.value }); e.target.value = emu.gfx.renderMode === "soft" ? "soft" : "gpu"; refreshPresetUi(); });
   $("selScale").addEventListener("change", e => { emu.applySettings({ scale: e.target.value }); applyScale(e.target.value); });
   $("selRes").addEventListener("change", e => { emu.applySettings({ resScale: e.target.value }); refreshPresetUi(); });
-  $("chkHud").addEventListener("change", e => { emu.applySettings({ showHud: e.target.checked }); $("hud").classList.toggle("hidden", !(e.target.checked && emu.running)); });
+  $("chkHud").addEventListener("change", e => {
+    emu.applySettings({ showHud: e.target.checked });
+    $("hud").classList.toggle("hidden", !(e.target.checked && emu.running));
+    if (e.target.checked) renderPerfHud($("hud"), perfHist, emu.running);
+  });
   $("selFrameSkip").addEventListener("change", e => { emu.applySettings({ frameSkip: e.target.value }); refreshPresetUi(); });
   $("selTriCap").addEventListener("change", e => { emu.applySettings({ triCap: parseInt(e.target.value, 10) || 0 }); refreshPresetUi(); });
   $("chkViIrq").addEventListener("change", e => emu.applySettings({ viIrq: e.target.checked }));

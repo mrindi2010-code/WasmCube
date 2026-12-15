@@ -82,7 +82,8 @@ class MemoryCardStore {
 
 const SETTINGS_KEY = "CubeWasmSettings_v2";
 const DEFAULT_SETTINGS = { perfPreset: "auto", frameSkip: "auto", scale: "fit", renderer: "gpu", viIrq: true, showHud: true, triCap: 0,
-  sound: true, volume: 80, muted: false, audioLatency: "normal", controls: null, resScale: "auto", pal60: true };
+  sound: true, volume: 80, muted: false, audioLatency: "normal", controls: null, resScale: "auto", pal60: true,
+  theme: "indigo", crt: "off" };
 
 function loadSettings() {
   try { return Object.assign({}, DEFAULT_SETTINGS, JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}")); }
@@ -137,4 +138,21 @@ const SaveFolder = {
       return { data: new Uint8Array(await f.arrayBuffer()), time: f.lastModified || 0 };
     } catch { return null; }
   }
+};
+
+/* Juegos recientes (lista en IndexedDB, almacén "handles"). Si el navegador da un FileSystemFileHandle (al abrir con
+ * el selector moderno o al soltar el archivo) se guarda con la entrada y el juego se vuelve a abrir con un clic; si
+ * no (Brave sin la API, por ejemplo), la entrada sirve de recordatorio y abre el selector de archivos. */
+const RecentGames = {
+  MAX: 8,
+  async list() { const l = await idbGet("handles", "recentGames"); return Array.isArray(l) ? l : []; },
+  async add(entry) {
+    const l = await this.list(), old = l.find(e => e.id === entry.id);
+    if (old && !entry.handle && old.handle) entry.handle = old.handle;     // no perder el handle de una apertura anterior
+    const out = [entry].concat(l.filter(e => e.id !== entry.id)).slice(0, this.MAX);
+    await idbPut("handles", "recentGames", out);
+    return out;
+  },
+  async remove(id) { const out = (await this.list()).filter(e => e.id !== id); await idbPut("handles", "recentGames", out); return out; },
+  async clear() { await idbPut("handles", "recentGames", []); return []; }
 };

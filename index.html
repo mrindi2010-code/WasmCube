@@ -4,6 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0b0a1c">
   <title>WasmCube — Emulador de GameCube en el navegador</title>
   <meta name="description" content="WasmCube: emulador de GameCube que funciona en el navegador, sin instalar nada.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M32 4 58 18v28L32 60 6 46V18Z' fill='%238b5cf6'/%3E%3Cpath d='M32 4 58 18 32 32 6 18Z' fill='%23ec4899'/%3E%3Cpath d='M32 32 58 18v28L32 60Z' fill='%2322d3ee'/%3E%3C/svg%3E">
@@ -14,76 +15,121 @@
 
     <header class="topbar">
       <div class="brand">
-        <svg class="logo" viewBox="0 0 64 64" aria-hidden="true">
-          <defs>
-            <linearGradient id="lgTop" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f472b6"/><stop offset="1" stop-color="#a855f7"/></linearGradient>
-            <linearGradient id="lgL" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#7c3aed"/><stop offset="1" stop-color="#3b0f8c"/></linearGradient>
-            <linearGradient id="lgR" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#22d3ee"/><stop offset="1" stop-color="#0e5f9c"/></linearGradient>
-          </defs>
-          <path d="M32 4 58 18 32 32 6 18Z" fill="url(#lgTop)"/>
-          <path d="M6 18 32 32v28L6 46Z" fill="url(#lgL)"/>
-          <path d="M58 18 32 32v28l26-14Z" fill="url(#lgR)"/>
-          <path d="M32 18 44 24.5 32 31 20 24.5Z" fill="#0b0716" opacity=".55"/>
-          <path d="M32 4 58 18v28L32 60 6 46V18Z" fill="none" stroke="#fff" stroke-opacity=".35" stroke-width="1.2" stroke-linejoin="round"/>
-        </svg>
+        <div class="cube3d" aria-hidden="true">
+          <div class="cube outer"><i class="f fr"></i><i class="f bk"></i><i class="f rt"></i><i class="f lt"></i><i class="f tp"></i><i class="f bt"></i></div>
+          <div class="cube inner"><i class="f fr"></i><i class="f bk"></i><i class="f rt"></i><i class="f lt"></i><i class="f tp"></i><i class="f bt"></i></div>
+        </div>
         <div>
-          <h1>WasmCube<span class="ver" id="appVersion">v1.0.0</span></h1>
+          <h1>Wasm<b>Cube</b><span class="ver" id="appVersion">v1.0.0</span></h1>
           <p class="tagline" id="hwLine">Detectando equipo…</p>
         </div>
       </div>
       <div class="topbar-right">
         <span class="chip" id="chipSelfTest">Auto-test…</span>
         <span class="chip" id="chipPreset">Perfil: —</span>
+        <div class="themes" id="themePicker" role="radiogroup" aria-label="Tema de color">
+          <button type="button" class="swatch" data-theme="indigo" role="radio" title="Índigo"></button>
+          <button type="button" class="swatch" data-theme="spice" role="radio" title="Especia"></button>
+          <button type="button" class="swatch" data-theme="jade" role="radio" title="Jade"></button>
+          <button type="button" class="swatch" data-theme="neon" role="radio" title="Neón"></button>
+          <button type="button" class="swatch" data-theme="plata" role="radio" title="Plata"></button>
+        </div>
+        <button class="btn btn-ghost btn-sm btn-icon" id="btnHelp" type="button" title="Atajos de teclado (F1)">?</button>
       </div>
     </header>
 
     <div class="banner hidden" id="statusBanner" role="status"></div>
 
-    <!-- =========================== USUARIO =========================== -->
-    <main class="player">
+    <main class="console">
 
-      <section class="card game-card" id="gameCard">
-        <input type="file" id="fileInput" accept=".iso,.gcm" hidden>
-        <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Cargar juego">
-          <div class="drop-icon" aria-hidden="true">💿</div>
-          <div><strong>Inserta tu disco</strong></div>
-          <div>Arrastra aquí tu juego o haz clic para elegirlo</div>
-          <div class="muted small">Imagen de GameCube sin comprimir: .iso o .gcm</div>
-        </div>
-
-        <div class="game-info hidden" id="gameInfo">
-          <canvas id="bnrCanvas" width="96" height="32" aria-label="Banner del juego"></canvas>
-          <div class="game-text">
-            <div class="game-title-row">
-              <strong id="gameTitle">—</strong>
-              <span class="chip" id="chipCompat">—</span>
+      <!-- ======================= PANTALLA ======================= -->
+      <section class="screen-col">
+        <div class="bezel" id="bezel">
+          <div class="bezel-bar">
+            <span class="led" id="ledPower" title="Encendido"></span>
+            <span class="led disc" id="ledDisc" title="Actividad del lector de disco"></span>
+            <span class="now-playing" id="nowPlaying">Sin disco</span>
+            <span class="chip" id="chipSpeed" title="Velocidad emulada respecto a una GameCube real">Velocidad: —</span>
+          </div>
+          <div class="stage" id="stage">
+            <canvas id="glCanvas" width="640" height="480"></canvas>
+            <div class="overlay" id="overlay">
+              <div class="spinner paused" id="spinner"></div>
+              <div class="overlay-title" id="overlayTitle">Carga un juego para empezar</div>
+              <div class="progress"><div class="progress-bar" id="progressBar"></div></div>
+              <div class="overlay-sub mono" id="overlaySub">&nbsp;</div>
             </div>
-            <div class="muted small" id="gameSub">—</div>
-            <div class="checks" id="compatChecks"></div>
+            <div class="hud hidden" id="hud" aria-live="off"></div>
+            <button class="stage-fs" id="btnFullscreen" type="button" title="Pantalla completa (Alt+Intro o doble clic en la imagen)">⛶</button>
           </div>
-          <div class="transport">
-            <button class="btn btn-play" id="btnPlay" type="button" disabled>▶ Jugar</button>
-            <button class="btn btn-ghost hidden" id="btnPause" type="button">⏸ Pausa</button>
-            <button class="btn btn-ghost" id="btnReset" type="button" disabled title="Reiniciar el juego desde el principio">↺ Reiniciar</button>
-            <button class="btn btn-ghost" id="btnChange" type="button" title="Cargar otro juego">⏏ Cambiar</button>
+          <div class="dock">
+            <span class="dock-group">
+              <button class="btn btn-play" id="btnPlay" type="button" disabled>▶ Jugar</button>
+              <button class="btn btn-ghost hidden" id="btnPause" type="button" title="Pausa (F3)">⏸ Pausa</button>
+              <button class="btn btn-ghost btn-icon" id="btnReset" type="button" disabled title="Reiniciar el juego desde el principio">↺</button>
+              <button class="btn btn-ghost btn-icon" id="btnChange" type="button" title="Cargar otro juego">⏏</button>
+            </span>
+            <span class="dock-group state-btns" aria-label="Estados guardados">
+              <button class="btn btn-ghost btn-sm" id="btnStateSave" type="button" disabled title="Guardar el estado exacto de la partida (F2)">💾 Guardar</button>
+              <button class="btn btn-ghost btn-sm" id="btnStateLoad" type="button" disabled title="Volver al último estado guardado (F4)">↩ Cargar</button>
+              <button class="btn btn-ghost btn-sm btn-icon" id="btnStateExport" type="button" disabled title="Descargar el último estado guardado como archivo">⬇</button>
+              <button class="btn btn-ghost btn-sm btn-icon" id="btnStateImport" type="button" disabled title="Cargar un estado desde un archivo .cwss">⬆</button>
+              <input type="file" id="stateInput" accept=".cwss" hidden>
+            </span>
+            <span class="dock-group">
+              <button class="btn btn-ghost btn-sm btn-icon" id="btnShot" type="button" disabled title="Captura de pantalla en PNG (F9)">📷</button>
+              <button class="btn btn-ghost btn-sm" id="btnControls" type="button" title="Asignar teclas y botones del mando">🎮 Controles</button>
+            </span>
+            <span class="dock-group vol" title="Volumen del sonido">
+              <button class="btn btn-ghost btn-sm btn-icon" id="btnMute" type="button" title="Silenciar / activar sonido">🔊</button>
+              <input type="range" id="rngVolume" min="0" max="100" step="1" value="80" aria-label="Volumen">
+              <span class="mono small" id="volVal">80</span>
+            </span>
           </div>
         </div>
+        <p class="muted small controls-help" id="controlsHelp"></p>
       </section>
 
-      <section class="stage-wrap">
-        <div class="stage" id="stage">
-          <canvas id="glCanvas" width="640" height="480"></canvas>
-          <div class="overlay" id="overlay">
-            <div class="spinner paused" id="spinner"></div>
-            <div class="overlay-title" id="overlayTitle">Carga un juego para empezar</div>
-            <div class="progress"><div class="progress-bar" id="progressBar"></div></div>
-            <div class="overlay-sub mono" id="overlaySub">&nbsp;</div>
-          </div>
-          <div class="hud mono hidden" id="hud"></div>
-          <button class="stage-fs" id="btnFullscreen" type="button" title="Pantalla completa (doble clic en la imagen)">⛶</button>
-        </div>
+      <!-- ======================= LATERAL ======================= -->
+      <aside class="rail">
 
-        <div class="quickbar">
+        <section class="card game-card" id="gameCard">
+          <input type="file" id="fileInput" accept=".iso,.gcm" hidden>
+          <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Cargar juego">
+            <div class="disc-art" aria-hidden="true"><span></span></div>
+            <div><strong>Inserta tu disco</strong></div>
+            <div class="small">Arrastra aquí tu juego o haz clic para elegirlo</div>
+            <div class="muted small">Imagen de GameCube sin comprimir: .iso o .gcm</div>
+          </div>
+
+          <div class="game-info hidden" id="gameInfo">
+            <canvas id="bnrCanvas" width="96" height="32" aria-label="Banner del juego"></canvas>
+            <div class="game-text">
+              <div class="game-title-row">
+                <strong id="gameTitle">—</strong>
+                <span class="chip" id="chipCompat">—</span>
+              </div>
+              <div class="muted small" id="gameSub">—</div>
+              <div class="checks" id="compatChecks"></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="card recent-card hidden" id="recentCard">
+          <div class="row spread"><h2>Recientes</h2><button class="btn btn-ghost btn-xs" id="btnRecentClear" type="button" title="Olvidar la lista de juegos recientes">Borrar</button></div>
+          <ul class="recent-list" id="recentList"></ul>
+        </section>
+
+        <section class="card perf-card">
+          <div class="row spread">
+            <h2>Rendimiento</h2>
+            <label class="toggle small"><input type="checkbox" id="chkHud" checked> <span>En pantalla</span></label>
+          </div>
+          <div class="perf-panel" id="perfPanel"></div>
+        </section>
+
+        <section class="card settings-card">
+          <h2>Ajustes rápidos</h2>
           <label class="field">
             <span>Rendimiento</span>
             <select id="selPreset">
@@ -118,33 +164,24 @@
               <option value="stretch">Estirar 16:9</option>
             </select>
           </label>
-          <label class="toggle"><input type="checkbox" id="chkHud" checked> <span>Mostrar FPS</span></label>
-          <span class="vol" title="Volumen del sonido">
-            <button class="btn btn-ghost btn-sm btn-icon" id="btnMute" type="button" title="Silenciar / activar sonido">🔊</button>
-            <input type="range" id="rngVolume" min="0" max="100" step="1" value="80" aria-label="Volumen">
-            <span class="mono small" id="volVal">80</span>
-          </span>
-          <button class="btn btn-ghost btn-sm" id="btnControls" type="button" title="Asignar teclas y botones del mando">🎮 Controles</button>
-          <span class="state-btns">
-            <button class="btn btn-ghost btn-sm" id="btnStateSave" type="button" disabled title="Guardar el estado exacto de la partida (F2)">💾 Guardar estado</button>
-            <button class="btn btn-ghost btn-sm" id="btnStateLoad" type="button" disabled title="Volver al último estado guardado (F4)">↩ Cargar estado</button>
-            <button class="btn btn-ghost btn-sm" id="btnStateExport" type="button" disabled title="Descargar el último estado guardado como archivo">⬇</button>
-            <button class="btn btn-ghost btn-sm" id="btnStateImport" type="button" disabled title="Cargar un estado desde un archivo .cwss">⬆</button>
-            <input type="file" id="stateInput" accept=".cwss" hidden>
-          </span>
-          <span class="chip" id="chipSpeed" title="Velocidad emulada respecto a una GameCube real">Velocidad: —</span>
-          <span class="chip" id="chipPad" title="Mando detectado">⌨ Teclado</span>
-        </div>
-
-        <p class="muted small controls-help" id="controlsHelp"></p>
-      </section>
-
-      <p class="notice small">
-        <strong>WasmCube <span id="noticeVersion"></span>:</strong> CPU con recompilador JIT, gráficos por WebGL2 (TEV, iluminación,
-        niebla, texturas indirectas, copias EFB, resolución interna hasta 4×), sonido (AX y JAudio), Memory Card, estados guardados
-        y mandos. Todavía faltan líneas y puntos, y la velocidad depende del juego y del equipo.
-      </p>
+          <label class="field">
+            <span>Pantalla</span>
+            <select id="selCrt" title="Efecto sobre la imagen del juego">
+              <option value="off">Limpia</option>
+              <option value="scan">Líneas de TV</option>
+              <option value="crt">Televisor CRT</option>
+            </select>
+          </label>
+          <div class="row pad-row"><span class="chip" id="chipPad" title="Mando detectado">⌨ Teclado</span></div>
+        </section>
+      </aside>
     </main>
+
+    <p class="notice small">
+      <strong>WasmCube <span id="noticeVersion"></span>:</strong> CPU con recompilador JIT, gráficos por WebGL2 (TEV, iluminación,
+      niebla, texturas indirectas, copias EFB, resolución interna hasta 4×), sonido (AX y JAudio), Memory Card, estados guardados
+      y mandos. La velocidad depende del juego y del equipo: el panel de rendimiento la muestra en directo.
+    </p>
 
     <!-- =========================== AVANZADO =========================== -->
     <details class="advanced" id="advanced">
@@ -295,6 +332,25 @@
       </div>
     </dialog>
 
+    <dialog class="dialog dialog-sm" id="dlgHelp" aria-labelledby="helpTitle">
+      <div class="row spread"><h2 id="helpTitle">Atajos de teclado</h2></div>
+      <table class="keys-table">
+        <tbody>
+          <tr><td><kbd>F1</kbd></td><td>Esta ayuda</td></tr>
+          <tr><td><kbd>F2</kbd></td><td>Guardar estado</td></tr>
+          <tr><td><kbd>F3</kbd></td><td>Pausa / continuar</td></tr>
+          <tr><td><kbd>F4</kbd></td><td>Cargar el último estado</td></tr>
+          <tr><td><kbd>F7</kbd></td><td>Mostrar u ocultar el rendimiento en pantalla</td></tr>
+          <tr><td><kbd>F9</kbd></td><td>Captura de pantalla (PNG)</td></tr>
+          <tr><td><kbd>Alt</kbd> + <kbd>Intro</kbd></td><td>Pantalla completa (o doble clic en la imagen)</td></tr>
+        </tbody>
+      </table>
+      <p class="muted small" id="helpPad"></p>
+      <div class="row spread"><span></span><button class="btn" id="helpClose" type="button">Entendido</button></div>
+    </dialog>
+
+    <div class="toasts" id="toasts" aria-live="polite"></div>
+
     <footer class="muted small footer">
       WasmCube funciona sin instalar nada: abre el archivo en Chrome, Brave o Edge. Las imágenes de disco nunca salen de tu equipo.
       · Código abierto (MIT) · <a href="https://github.com/mrindi2010-code/WasmCube" target="_blank" rel="noopener">GitHub</a>
@@ -318,6 +374,7 @@
   <script defer src="js/core/savestate.js"></script>
   <script defer src="js/core/emulator.js"></script>
   <!-- Launcher -->
+  <script defer src="js/ui/perfviz.js"></script>
   <script defer src="js/ui/launcher.js"></script>
 </body>
 </html>

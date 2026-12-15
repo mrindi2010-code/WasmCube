@@ -60,7 +60,10 @@ con doble clic (`file://`). Licencia MIT.
 - **`emulator.js`**: el controlador. Contiene el bucle principal, el limitador de velocidad y las estadísticas
   (VPS = campos de vídeo por segundo; 100 % equivale a 60, o 50 en PAL).
 - **`savestate.js`**, **`storage.js`** e **`input.js`**: estados guardados, ajustes y mandos.
-- **`js/ui/launcher.js`**: la interfaz, que solo habla con `CubeEmulator`.
+- **`js/ui/launcher.js`**: la interfaz, que solo habla con `CubeEmulator`. Temas por `data-theme` en `<html>`
+  (solo variables CSS), juegos recientes (`RecentGames` en `storage.js`), avisos (`toast`) y atajos F1-F9.
+- **`js/ui/perfviz.js`**: HUD y panel de rendimiento en SVG (historial de 2 minutos). Colores fijos `--viz-*`,
+  independientes del tema; el estado siempre lleva su palabra además del color.
 
 ## Invariantes que es fácil romper
 - **El reloj del núcleo cuenta instrucciones** (`cpu.totalInsns`, a 486 MHz), no tiempo real. Dentro del núcleo
@@ -82,7 +85,7 @@ con doble clic (`file://`). Licencia MIT.
   8 es solo de la memoria XF.
 - **Prueba también desde `file://`.** Ahí el AudioWorklet no carga desde `blob:`, por eso existe el respaldo `data:`.
 
-## Estado y pendientes (versión 1.2.8)
+## Estado y pendientes (versión 1.3.0)
 - En gameplay, RE4 va al 77-82 % y las cinemáticas al 100 %. El cuello de botella es la CPU emulada (el JIT a JS):
   en Brave, ~30 % del tiempo está en los bloques y ~20 % en despacharlos (una llamada cada 7-9 instrucciones).
   Seguir saltos b/bl para alargar los bloques se midió y no mejora (duplica código y V8 tarda más en optimizarlo);

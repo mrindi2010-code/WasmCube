@@ -124,6 +124,17 @@ Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documenta
   - **Sesgo de LOD** de las texturas con mipmaps (TEX_MODE0 bits 9-16) en la GPU.
   - Pruebas: `tests/gpu.test.js` comprueba líneas, puntos, la Z temprana y los registros del ajuste de rango. La GPU se
     comprobó en Chromium sin ventana (SwiftShader) con el shader universal y con el generado.
+- 1.3.0 (interfaz):
+  - **Nueva estética**: pantalla dentro de un marco con LEDs (encendido y lector de disco) y la barra de mandos debajo;
+    columna lateral con el disco, recientes, rendimiento y ajustes. Logo de cubo en CSS 3D, fondo con mosaico
+    isométrico y cinco temas de color (`data-theme`, solo variables CSS).
+  - **Panel de rendimiento** (`js/ui/perfviz.js`): cuatro indicadores con minigráfico (velocidad con su estado en
+    texto, VPS, FPS del juego y MIPS) y la velocidad de los últimos 2 minutos con cruz, etiqueta y vista en tabla. El
+    HUD de la imagen pasa a ser una tarjeta con la velocidad y su línea de los últimos 60 s.
+  - **Juegos recientes** con su banner; con el selector moderno o al soltar el archivo se guarda el
+    `FileSystemFileHandle` y se reabren con un clic.
+  - **Capturas PNG** (F9, `CubeEmulator.screenshot`: se copia el canvas justo después de dibujar, porque no se
+    conserva el búfer), atajos F1/F3/F7 y Alt+Intro, avisos flotantes, cursor oculto al jugar y efecto CRT opcional.
 - 1.2.7:
   - **Bucles de las voces de JAudio**: en el bloque de la voz, 0x110 es el inicio del bucle, 0x114 el fin y 0x11C el
     total de muestras (los tres campos de la ficha WSYS de la onda; el tamaño en bytes de la ficha llega justo hasta el
