@@ -49,6 +49,7 @@
             <span class="led" id="ledPower" title="Encendido"></span>
             <span class="led disc" id="ledDisc" title="Actividad del lector de disco"></span>
             <span class="now-playing" id="nowPlaying">Sin disco</span>
+            <span class="chip err hidden" id="chipRec" title="Grabando un reporte de diagnóstico (F8 para parar y descargarlo)">● REC</span>
             <span class="chip" id="chipSpeed" title="Velocidad emulada respecto a una GameCube real">Velocidad: —</span>
           </div>
           <div class="stage" id="stage">
@@ -188,6 +189,25 @@
       <summary>⚙ Avanzado <span class="muted small">— ajustes finos, Memory Card, depurador e información del disco</span></summary>
 
       <div class="adv-grid">
+
+        <section class="card">
+          <h2>Reporte de diagnóstico</h2>
+          <p class="muted small">Graba lo que pasa dentro del emulador mientras juegas: velocidad frame a frame, tiempo de CPU y de
+            dibujo, texturas que se cargan, shaders, bloques del JIT, lecturas del DVD, cortes y chasquidos del sonido, errores…
+            Al parar se descarga un archivo <b>.json</b> para enviarlo y analizarlo. No incluye la ISO ni tus partidas.</p>
+          <label class="field-row">
+            <span>Nivel de detalle</span>
+            <select id="selReportLevel" title="El detallado guarda muchos más eventos y el código de cada bloque compilado; frena un poco la emulación">
+              <option value="normal">Normal (recomendado)</option>
+              <option value="detallado">Detallado (más eventos, algo más lento)</option>
+            </select>
+          </label>
+          <div class="row">
+            <button class="btn" id="btnReport" type="button">⏺ Grabar reporte</button>
+            <span class="muted small"><kbd>F8</kbd> empieza o para la grabación</span>
+          </div>
+          <div class="muted small" id="reportState">Sin grabar. Empieza, reproduce el problema (por ejemplo, el sonido que falla) y para.</div>
+        </section>
 
         <section class="card">
           <h2>Rendimiento y emulación</h2>
@@ -341,6 +361,7 @@
           <tr><td><kbd>F3</kbd></td><td>Pausa / continuar</td></tr>
           <tr><td><kbd>F4</kbd></td><td>Cargar el último estado</td></tr>
           <tr><td><kbd>F7</kbd></td><td>Mostrar u ocultar el rendimiento en pantalla</td></tr>
+          <tr><td><kbd>F8</kbd></td><td>Grabar reporte de diagnóstico / parar y descargarlo</td></tr>
           <tr><td><kbd>F9</kbd></td><td>Captura de pantalla (PNG)</td></tr>
           <tr><td><kbd>Alt</kbd> + <kbd>Intro</kbd></td><td>Pantalla completa (o doble clic en la imagen)</td></tr>
         </tbody>
@@ -374,6 +395,7 @@
   <script defer src="js/core/input.js"></script>
   <script defer src="js/core/savestate.js"></script>
   <script defer src="js/core/emulator.js"></script>
+  <script defer src="js/core/report.js"></script>
   <!-- Launcher -->
   <script defer src="js/ui/perfviz.js"></script>
   <script defer src="js/ui/launcher.js"></script>

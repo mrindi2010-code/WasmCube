@@ -300,6 +300,7 @@
     if (e.key === "Enter" && e.altKey) { e.preventDefault(); e.stopPropagation(); toggleFullscreen(); return; }
     if (e.key === "F1") { e.preventDefault(); openHelp(); return; }
     if (e.key === "F7") { e.preventDefault(); $("chkHud").click(); return; }
+    if (e.key === "F8") { e.preventDefault(); toggleReport(); return; }
     if (!emu.disc) return;
     if (e.key === "F2") { e.preventDefault(); doSave(); }
     else if (e.key === "F3") { e.preventDefault(); if (emu.running) emu.pause(); else if (!$("btnPlay").disabled) { banner(null); emu.play(); } }
@@ -508,6 +509,48 @@
       await emu.adoptSaveFolder();
     } catch (e) { if (e && e.name !== "AbortError") banner("warn", "No se pudo usar la carpeta: " + escapeHtml(e.message)); }
   });
+
+  /* ---------------- reporte de diagnóstico ---------------- */
+  // Graba lo que pasa en el emulador (js/core/report.js) y al parar descarga un .json para analizarlo.
+  const recorder = typeof DiagRecorder === "function" ? new DiagRecorder(emu) : null;
+  emu.recorder = recorder;
+  let reportTimer = 0;
+  const mmss = s => String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(Math.floor(s % 60)).padStart(2, "0");
+  function refreshReportUi() {
+    const st = recorder ? recorder.status() : { active: false };
+    $("btnReport").textContent = st.active ? "⏹ Detener y descargar" : "⏺ Grabar reporte";
+    $("btnReport").classList.toggle("btn-danger", !!st.active);
+    $("selReportLevel").disabled = !!st.active;
+    $("chipRec").classList.toggle("hidden", !st.active);
+    if (st.active) {
+      $("chipRec").textContent = "● REC " + mmss(st.secs);
+      $("reportState").textContent = "Grabando (" + (st.level === "detallado" ? "detallado" : "normal") + ") " + mmss(st.secs) + " • " +
+        st.frames.toLocaleString() + " frames • " + st.events.toLocaleString() + " eventos";
+    }
+  }
+  async function toggleReport() {
+    if (!recorder) { banner("warn", "Este navegador no puede grabar reportes."); return; }
+    if (!recorder.active) {
+      try { recorder.start($("selReportLevel").value); }
+      catch (e) { banner("err", "No se pudo empezar a grabar: " + escapeHtml(e.message)); return; }
+      toast("⏺ Grabando reporte. Reproduce el problema y pulsa <b>F8</b> (o el botón en Avanzado) para pararlo.");
+      reportTimer = setInterval(refreshReportUi, 1000);
+      refreshReportUi();
+      return;
+    }
+    clearInterval(reportTimer); reportTimer = 0;
+    let rep;
+    try { rep = recorder.stop(); }
+    catch (e) { refreshReportUi(); banner("err", "No se pudo generar el reporte: " + escapeHtml(e.message)); return; }
+    refreshReportUi();
+    const { blob, name } = await DiagRecorder.toBlob(rep);
+    download(blob, name);
+    const f = rep.summary.findings;
+    $("reportState").textContent = "Guardado " + name + " (" + formatBytes(blob.size) + ", " + rep.durationS + " s). " +
+      (f.length ? "Hallazgos: " + f.join(" ") : "Sin hallazgos automáticos.");
+    toast("📄 Reporte guardado: <b>" + escapeHtml(name) + "</b> (" + formatBytes(blob.size) + "). Envíalo en el chat para analizarlo.", "ok", 7000);
+  }
+  $("btnReport").addEventListener("click", toggleReport);
 
   /* ---------------- depurador ---------------- */
   function renderCpu() {

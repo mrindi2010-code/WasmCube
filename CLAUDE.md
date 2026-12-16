@@ -61,6 +61,10 @@ con doble clic (`file://`). Licencia MIT.
 - **`emulator.js`**: el controlador. Contiene el bucle principal, el limitador de velocidad y las estadísticas
   (VPS = campos de vídeo por segundo; 100 % equivale a 60, o 50 en PAL).
 - **`savestate.js`**, **`storage.js`** e **`input.js`**: estados guardados, ajustes y mandos.
+- **`report.js`**: grabador de reportes de diagnóstico (Avanzado → Grabar reporte, o F8). Al empezar envuelve métodos de
+  la CPU, el bus, el GX, el audio y el emulador (en el prototipo, con comprobación de instancia, para no cambiar la forma
+  de los objetos que capturan los bloques del JIT) y lo deshace al parar. Descarga un `.json` con una fila por frame,
+  una foto por segundo, eventos y un perfil del PC. `tests/report.test.js` comprueba que todo queda como estaba.
 - **`js/ui/launcher.js`**: la interfaz, que solo habla con `CubeEmulator`. Temas por `data-theme` en `<html>`
   (solo variables CSS), juegos recientes (`RecentGames` en `storage.js`), avisos (`toast`) y atajos F1-F9.
 - **`js/ui/perfviz.js`**: HUD y panel de rendimiento en SVG (historial de 2 minutos). Colores fijos `--viz-*`,
