@@ -111,6 +111,17 @@ const check = (n, c, x = "") => { if (c) passed++; else { failed++; console.erro
     else check("Z tardía no escribe la Z si falla la prueba alfa", z === 123 && c !== 0xFF00FF, "z=" + z);
   }
 
+  // Acceso de la CPU al EFB (0x08000000 | tipo << 22 | y << 12 | x << 2): color 0xAARRGGBB y Z de 24 bits
+  run(`gx.bp[0x43] = 0; gx.efb32[100 * 640 + 50] = 0x80332211; gx.zbuf[100 * 640 + 50] = 0x123456`);
+  const pk = a => run(`bus.read32(${a}) >>> 0`);
+  check("lectura de color del EFB por la CPU", pk(0xC8000000 + (100 << 12) + (50 << 2)) === 0xFF112233, pk(0xC8000000 + (100 << 12) + (50 << 2)).toString(16));
+  check("lectura de Z del EFB por la CPU", pk(0xC8400000 + (100 << 12) + (50 << 2)) === 0x123456);
+  run(`gx.bp[0x43] = 1`);
+  check("alfa del EFB en RGBA6", pk(0xC8000000 + (100 << 12) + (50 << 2)) === 0x80112233);
+  run(`bus.write32(0xC8000000 + (7 << 12) + (9 << 2), 0xFFAABBCC); bus.write32(0xC8400000 + (7 << 12) + (9 << 2), 0x00ABCDEF)`);
+  check("escritura de color y Z del EFB por la CPU", run(`gx.efb32[7 * 640 + 9] >>> 0`) === 0xFFCCBBAA && run(`gx.zbuf[7 * 640 + 9]`) === 0xABCDEF);
+  run(`gx.bp[0x43] = 0`);
+
   console.log(`${passed} pruebas GX OK, ${failed} fallidas`);
   process.exit(failed ? 1 : 0);
 })();

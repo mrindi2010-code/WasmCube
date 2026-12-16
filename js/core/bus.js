@@ -151,6 +151,7 @@ class GcBusBridge {
     if ((u >>> 29) !== 7 && p + 1 < MEM1_SIZE) return ((this.mem8[p] << 8) | this.mem8[p + 1]) >>> 0;
     if ((u & 0xFFFFC000) >>> 0 === 0xE0000000) { const lp = u & 0x3FFF; return ((this.lc8[lp] << 8) | this.lc8[(lp + 1) & 0x3FFF]) >>> 0; }  // caché bloqueada: sin alinear, como la memoria
     if ((p & 0xFFFF0000) >>> 0 === 0x0C000000) return this.mmioRead16(p);
+    if ((p & 0xFF000000) >>> 0 === 0x08000000 && this.gx) return (this.gx.efbPeek(p & ~3) >>> ((2 - (p & 2)) * 8)) & 0xFFFF;
     return 0;
   }
   read32(a) {
@@ -165,6 +166,7 @@ class GcBusBridge {
       return ((l[lp] << 24) | (l[(lp + 1) & 0x3FFF] << 16) | (l[(lp + 2) & 0x3FFF] << 8) | l[(lp + 3) & 0x3FFF]) >>> 0;
     }
     if ((p & 0xFFFF0000) >>> 0 === 0x0C000000) return this.mmioRead32(p) >>> 0;
+    if ((p & 0xFF000000) >>> 0 === 0x08000000 && this.gx) return this.gx.efbPeek(p & ~3) >>> 0;   // EFB (ver efbPeek)
     return 0;
   }
   write8(a, val) {
@@ -213,6 +215,7 @@ class GcBusBridge {
       this.devCounts.gx++;
       return;
     }
+    if ((p & 0xFF000000) >>> 0 === 0x08000000) { if (this.gx) this.gx.efbPoke(p & ~3, v); return; }   // EFB (ver efbPoke)
     if ((p & 0xFFFF0000) >>> 0 === 0x0C000000) this.mmioWrite32(p, v);
   }
 

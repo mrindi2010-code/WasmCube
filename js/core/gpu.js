@@ -134,6 +134,7 @@ class FlipperWebGL2 {
     this.cmdLog = new Array(16); this.cmdLogI = 0; this.badOps = 0; this.firstBad = null;
     this.layoutCache = new Map(); this.layoutByVat = new Array(8).fill(null); this.texCache = new Map(); this.texCacheBytes = 0;
     this.clearColor = 0xFF170D0A >>> 0; this.clearZ = ZMAX;
+    this.efbWrites = 0; this.efbPeeks = 0; this.peekCRows = new Float64Array(1024).fill(-1); this.peekZRows = new Float64Array(1024).fill(-1);
     this.efb32.fill(this.clearColor); this.zbuf.fill(ZMAX);
     this.gxDrawCount = 0; this.gxPrimCount = 0; this.trisThisFrame = 0; this.trisDropped = 0; this.trisTotal = 0;
     this.lastCopyAddr = 0; this.copiesSinceShow = 0; this.framesSinceUpload = 99; this.texCopies = 0;
@@ -1289,7 +1290,11 @@ class FlipperWebGL2 {
         if ((val & (1 << 11))) this.clearEfb(sx, sy, w, h);
         return;
       }
-      if (this.renderMode === "gpu" && this.copyEfbToGpuTexture(val, dst, sx, sy, w, h, stride)) {
+      // Copias diminutas (≤ 32×32 px de origen): van también a la RAM. Algunos juegos no las usan como textura sino
+      // que la CPU lee los píxeles (p. ej. la Z alrededor del sol para medir cuánto se ve) y, si se quedaran solo en
+      // la GPU, la CPU leería la firma y basura. Leer pocas filas cuesta poco.
+      const tiny = w * h <= 1024;
+      if (this.renderMode === "gpu" && !tiny && this.copyEfbToGpuTexture(val, dst, sx, sy, w, h, stride)) {
         if ((val & (1 << 11))) this.clearEfb(sx, sy, w, h);
         return;
       }
@@ -1324,7 +1329,51 @@ class FlipperWebGL2 {
     if ((val & (1 << 11)) && !this.skipRaster) this.clearEfb(sx, sy, w, h);
   }
 
+  /* ---------------- Acceso de la CPU al EFB (0x08000000) ----------------
+   * La CPU puede leer y escribir píxeles sueltos del EFB por una ventana de memoria física:
+   *   dirección = 0x08000000 | tipo << 22 | y << 12 | x << 2   (tipo 0 = color, 1 = Z)
+   * El color se lee como 0xAARRGGBB (sin alfa en el formato RGB8 → 0xFF) y la Z como el entero de 24 bits.
+   * Sunshine lo usa para saber si el sol está tapado: lee la Z donde cae el sol y, si es la del fondo, pinta el
+   * deslumbramiento y los destellos de la lente. Antes la ventana devolvía 0 y el juego no podía decidirlo bien.
+   * En la GPU, leer un píxel obliga a esperarla; por eso se lee la fila entera una vez y se reutiliza mientras no
+   * se dibuje ni se borre nada (el juego suele mirar varios píxeles cercanos seguidos). */
+  efbPeek(p) {
+    const x = (p >>> 2) & 0x3FF, y = (p >>> 12) & 0x3FF, isZ = ((p >>> 22) & 3) === 1;
+    if (x >= this.efbW || y >= this.efbH) return 0;
+    const i = y * this.efbW + x;
+    if (this.renderMode === "gpu" && this.hw) {
+      const hw = this.hw;
+      if (hw.nv > 0 || hw.ni > 0) hw.flush();
+      const gen = hw.draws * 4096 + this.efbWrites, rows = isZ ? this.peekZRows : this.peekCRows;
+      if (rows[y] !== gen) {
+        if (isZ) hw.readDepth(this.zbuf, y, 1); else hw.readColor(this.efb, y, 1);
+        rows[y] = gen;
+      }
+    }
+    this.efbPeeks++;
+    if (isZ) return Math.max(0, Math.min(ZMAX, this.zbuf[i] | 0));
+    const c = this.efb32[i], hasA = (this.bp[0x43] & 7) === 1;
+    return ((hasA ? (c >>> 24) : 0xFF) << 24 | (c & 255) << 16 | (c & 0xFF00) | ((c >>> 16) & 255)) >>> 0;
+  }
+  /* Escritura de un píxel (color 0xAARRGGBB o Z de 24 bits) por la misma ventana. */
+  efbPoke(p, v) {
+    const x = (p >>> 2) & 0x3FF, y = (p >>> 12) & 0x3FF, isZ = ((p >>> 22) & 3) === 1;
+    if (x >= this.efbW || y >= this.efbH) return;
+    const i = y * this.efbW + x;
+    this.efbWrites++;
+    if (isZ) {
+      const z = v & 0xFFFFFF;
+      if (this.useHw) this.hw.clear(x, y, 1, 1, 0, 0, 1, 0, z);
+      this.zbuf[i] = z;
+    } else {
+      const rgba = ((v >>> 16) & 255 | (v & 0xFF00) | (v & 255) << 16 | (v >>> 24) << 24) >>> 0;
+      if (this.useHw) this.hw.clear(x, y, 1, 1, 1, 1, 0, rgba, 0);
+      this.efb32[i] = rgba;
+    }
+  }
+
   clearEfb(sx, sy, w, h) {
+    this.efbWrites++;
     const blend = this.bp[0x41], colUpd = (blend >>> 3) & 1, alpUpd = (blend >>> 4) & 1, zUpd = (this.bp[0x40] >>> 4) & 1;
     if (this.useHw) {
       this.hw.clear(sx, sy, Math.min(w, this.efbW - sx), Math.min(h, this.efbH - sy), colUpd, alpUpd, zUpd, this.clearColor, this.clearZ);

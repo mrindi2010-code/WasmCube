@@ -44,7 +44,8 @@ con doble clic (`file://`). Licencia MIT.
   - Toda instrucción nueva va en los dos archivos. `tests/jit.test.js` comprueba que dan el mismo resultado.
 - **`gpu.js`**: el GX.
   - FIFO, display lists, XF, BP y decodificadores de vértices compilados.
-  - Rasterizador por software y copias EFB.
+  - Rasterizador por software y copias EFB (las de ≤ 32×32 px van también a la RAM, porque la CPU puede leerlas).
+  - Acceso de la CPU al EFB por `0x08000000` (`efbPeek`/`efbPoke`): Sunshine lo usa para saber si el sol está tapado.
   - Contador de frames presentados (`onField`).
 - **`gxgl.js`**: el renderizador WebGL2.
   - El EFB es un framebuffer a resolución interna `S` (de 1 a 4).
