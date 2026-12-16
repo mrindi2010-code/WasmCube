@@ -52,7 +52,7 @@ function writePng(file, W, H, raw, zlib) {
   console.log(`Juego: ${run("boot.gameId")} "${run("boot.internalTitle")}" entry=${run("hex32(dol.entryPoint)")}`);
 
   // HOOK=ruta.js → ejecuta un script de depuración propio con acceso a bus/cpu/gx antes de arrancar
-  globalThis.INPUTS = process.env.INPUTS;
+  globalThis.INPUTS = process.env.INPUTS; globalThis.require = require;
   for (const h of (process.env.HOOK || "").split(";").filter(Boolean)) console.log("HOOK:", run(fs.readFileSync(h, "utf8")));
   // WATCH=0x500 → avisa (una vez por origen) cuando algo escribe en esa dirección física
   if (process.env.WATCH) run(`(() => {
