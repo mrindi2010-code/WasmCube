@@ -7,7 +7,10 @@
 
 const AUDIO_RATE = 32000;
 /* Margen de audio en cola (segundos): más margen = menos cortes si el PC va justo, pero más retraso */
-const AUDIO_LATENCY = { low: 0.05, normal: 0.08, high: 0.15 };
+/* 1.3.1: "normal" pasa de 80 a 120 ms. Con 80 ms, cualquier atasco del hilo principal de más de ~100 ms (compilar un
+ * shader, una lectura de la ISO, el recolector de basura) vaciaba la cola: el audio se repetía, se callaba y volvía con
+ * un fundido; en Sunshine eso pasaba varias veces por minuto y sonaba a "audio roto". */
+const AUDIO_LATENCY = { low: 0.06, normal: 0.12, high: 0.2 };
 
 /* Cola + remuestreo + estirado de tiempo, compartidos por el AudioWorklet y por la salida de reserva (ScriptProcessor).
  * Las muestras de la consola van a un anillo. La salida se construye con ventanas de 40 ms solapadas al 50 % (Hann,
@@ -26,6 +29,8 @@ class CubeAudioCore {
     this.win = new Float32Array(this.Go);
     for (let i = 0; i < this.Go; i++) { const s = Math.sin(Math.PI * i / this.Go); this.win[i] = s * s; }
     this.ref = new Float32Array(256);
+    this.onStats = null; this.statT = 0;               // estadísticas cada ~100 ms (función que recibe un objeto)
+    this.st = { grains: 0, stretched: 0, squeezed: 0, starved: 0, gaps: 0, skips: 0, fillMin: Infinity };
     this.setup();
     this.reset();
   }
@@ -81,12 +86,15 @@ class CubeAudioCore {
     const fill = this.w - (this.g1 + this.Ho * this.base) - span;   // margen más allá de lo que necesita la ventana
     this.avg += (fill - this.avg) * 0.15;
     const ratio = this.avg / this.target;
-    let r = ratio < 0.7 ? Math.max(0.25, ratio / 0.7) : ratio > 1.5 ? Math.min(1.5, 1 + (ratio - 1.5) * 0.5) : 1;
+    // Se empieza a estirar con la cola al 80 % del margen (antes al 70 %): así un atasco la encuentra más llena
+    let r = ratio < 0.8 ? Math.max(0.25, ratio / 0.8) : ratio > 1.5 ? Math.min(1.5, 1 + (ratio - 1.5) * 0.5) : 1;
     if (Math.abs(r - 1) < 0.02) r = 1;
     this.r = r;
+    const st = this.st; st.grains++; if (r < 1) st.stretched++; else if (r > 1) st.squeezed++;
+    if (fill < st.fillMin) st.fillMin = fill;
     let start;
     if (fill > this.maxFill) {                       // demasiado retraso (pestaña en segundo plano): saltar hacia delante
-      start = this.w - this.target - span; this.nom = start; this.avg = this.target; this.starve = 0;
+      start = this.w - this.target - span; this.nom = start; this.avg = this.target; this.starve = 0; st.skips++;
     } else {
       this.nom += this.Ho * this.base * r;
       if (r === 1) start = this.g1 + this.Ho * this.base;
@@ -94,8 +102,8 @@ class CubeAudioCore {
       if (r === 1) this.nom = start;
     }
     if (start > avail) {                             // sin datos: repetir lo último un poco y luego callar
-      start = Math.max(this.g1, avail);
-      if (++this.starve > 3) return false;
+      start = Math.max(this.g1, avail); st.starved++;
+      if (++this.starve > 3) { st.gaps++; return false; }
     } else this.starve = 0;
     this.g0 = this.g1; this.g1 = start;
     // Volumen de la ventana: al repetir por falta de datos baja a 2/3, 1/3 y 0, y vuelve a 1 cuando llegan. Antes
@@ -104,8 +112,20 @@ class CubeAudioCore {
     this.ga = this.gb; this.gb = this.starve ? Math.max(0, 1 - this.starve / 3) : 1;
     return true;
   }
+  /* Manda las estadísticas acumuladas (cuántas ventanas se estiraron, cuántas veces se quedó sin datos…) */
+  report(n) {
+    this.statT += n;
+    if (this.statT < this.sr / 10 || !this.onStats) return;
+    this.statT = 0;
+    const st = this.st;
+    this.onStats({ grains: st.grains, stretched: st.stretched, squeezed: st.squeezed, starved: st.starved, gaps: st.gaps, skips: st.skips,
+      fillMs: this.started ? Math.max(0, this.fill) / this.rate * 1000 : 0, fillMinMs: st.fillMin === Infinity ? 0 : Math.max(0, st.fillMin) / this.rate * 1000,
+      targetMs: this.lat * 1000, r: this.r, playing: this.started });
+    st.fillMin = Infinity;
+  }
   render(L, R) {
     const n = L.length;
+    this.report(n);
     if (!this.started) {
       const span = this.Go * this.base + 2;
       this.fill = this.w - this.rp0;
@@ -136,7 +156,7 @@ class CubeAudioCore {
 }`;
 const AUDIO_WORKLET_SRC = AUDIO_CORE_SRC + `
 class CubeAudio extends AudioWorkletProcessor {
-  constructor() { super(); this.c = new CubeAudioCore(sampleRate); this.port.onmessage = e => this.c.msg(e.data); }
+  constructor() { super(); this.c = new CubeAudioCore(sampleRate); this.port.onmessage = e => this.c.msg(e.data); this.c.onStats = s => this.port.postMessage(s); }
   process(inputs, outputs) { const o = outputs[0]; this.c.render(o[0], o[1] || o[0]); return true; }
 }
 registerProcessor("cube-audio", CubeAudio);
@@ -149,7 +169,11 @@ class AudioOut {
     this.enabled = true; this.volume = 1; this.latency = AUDIO_LATENCY.normal; this.rate = AUDIO_RATE;
     this.buf = new Float32Array(AUDIO_RATE / 4 * 2); this.len = 0;   // hasta 250 ms entre envíos
     this.peak = 0; this.frames = 0;
+    // Lo que cuenta la salida (núcleo del worklet), sumado desde que se arrancó: para el panel y los reportes
+    this.stats = { fillMs: 0, fillMinMs: 0, targetMs: 0, r: 1, playing: false, grains: 0, stretched: 0, squeezed: 0, starved: 0, gaps: 0, skips: 0 };
+    this.statsAt = 0;
   }
+  onStats(s) { this.stats = s; this.statsAt = typeof performance !== "undefined" ? performance.now() : 0; }
 
   /* Debe llamarse desde un gesto del usuario (botón Jugar): los navegadores no dejan sonar antes. */
   start() {
@@ -167,6 +191,7 @@ class AudioOut {
     const attempt = (url, mode) => this.ctx.audioWorklet.addModule(url).then(() => {
       this.node = new AudioWorkletNode(this.ctx, "cube-audio", { numberOfInputs: 0, outputChannelCount: [2] });
       this.port = this.node.port;
+      this.port.onmessage = e => { if (e.data && e.data.grains !== undefined) this.onStats(e.data); };
       this.connect(mode);
     });
     let p = this.ctx.audioWorklet ? attempt(blobUrl, "AudioWorklet")
@@ -182,6 +207,7 @@ class AudioOut {
     try {
       const Core = new Function(AUDIO_CORE_SRC + "\nreturn CubeAudioCore;")();
       const core = new Core(this.ctx.sampleRate);
+      core.onStats = s => this.onStats(s);
       this.node = this.ctx.createScriptProcessor(2048, 0, 2);
       this.node.onaudioprocess = e => core.render(e.outputBuffer.getChannelData(0), e.outputBuffer.getChannelData(1));
       this.port = { postMessage: d => core.msg(d) };

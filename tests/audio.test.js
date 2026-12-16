@@ -89,5 +89,21 @@ const jaMix = (pan, vol) => vm.runInContext(`(() => {
 })()`, dsp);
   check("JAudio: el bucle va de 0x110 a 0x114 sin tocar lo que hay detrás", r.peak <= 20000 && r.last > 10000 && r.done === 0, JSON.stringify(r)); }
 
+// Atascos del hilo principal de 100 ms cada 1,5 s (la emulación pierde ese tiempo: el limitador no lo recupera) con el
+// margen normal: el audio no debe quedarse sin datos. Con el margen de 80 ms de antes se cortaba en cada atasco.
+run(`globalThis.hitch = () => { const c = new Core(48000); c.msg({ cfg: { rate: 32000, latency: AUDIO_LATENCY.normal } });
+  let ph = 0, t = 0, emu = 0, nextBlk = 0, tA = 0, nextRaf = 0, frame = 0; const L = new Float32Array(128), R = new Float32Array(128);
+  const feed = n => { const d = new Float32Array(n * 2); for (let i = 0; i < n; i++) { const v = 0.5 * Math.sin(2 * Math.PI * 440 * ph++ / 32000); d[2 * i] = v; d[2 * i + 1] = v; } c.msg(d); };
+  let stats = null; c.onStats = s => { stats = s; };
+  while (t < 15000) {
+    if (tA <= t) { c.render(L, R); tA += 128 / 48; }
+    if (nextRaf <= t) { let dt = 16.67; if (++frame % 90 === 0) dt += 100; emu += Math.min(dt, 25); while (nextBlk <= emu) { feed(560); nextBlk += 560 / 32; } nextRaf = t + dt; }
+    t = Math.min(tA, nextRaf);
+  }
+  return stats; }`);
+{ const s = run(`hitch()`);
+  check("atascos de 100 ms: sin cortes con el margen normal", s && s.starved === 0 && s.gaps === 0, JSON.stringify(s));
+  check("estadísticas de la cola", s && s.grains > 500 && s.targetMs === 120 && s.stretched > 0, JSON.stringify(s)); }
+
 if (failed) { console.error(`${failed} fallidas, ${passed} OK`); process.exit(1); }
 console.log(`Sonido OK (${passed} pruebas)`);

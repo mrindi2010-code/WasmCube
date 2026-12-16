@@ -254,8 +254,16 @@ class CubeEmulator {
         // Sin él, las escenas ligeras iban por encima del 100 % y la velocidad del juego subía y bajaba.
         // El crédito acumulado se limita a ~1,5 frames: tras un tramo lento la emulación no "recupera" el tiempo
         // perdido corriendo por encima del 100 % (antes llegaba a 106-110 % en escenas ligeras).
-        const lim = CPU_CLOCK_HZ * 0.025;
-        t.credit = Math.max(-lim, Math.min(lim, (t.credit || 0) + CPU_CLOCK_HZ * Math.min(dt, 50) / 1000));
+        // Excepción: si la cola de sonido se ha vaciado por un atasco (shader, lectura de la ISO, recolector), se deja
+        // correr un poco por delante hasta rellenarla. Sin esto, cada atasco perdía para siempre ese trozo de audio, la
+        // cola quedaba casi vacía y el siguiente atasco la agotaba: repeticiones, silencios y fundidos cada pocos segundos.
+        let lim = CPU_CLOCK_HZ * 0.025, extra = 0;
+        const as = this.audio && this.audio.ready && this.audio.stats;
+        if (as && as.playing && now - this.audio.statsAt < 300 && as.fillMs < as.targetMs * 0.75) {
+          extra = CPU_CLOCK_HZ * Math.min(0.005, (as.targetMs * 0.75 - as.fillMs) / 1000 * 0.25);
+          lim = CPU_CLOCK_HZ * 0.04;
+        }
+        t.credit = Math.max(-lim, Math.min(lim, (t.credit || 0) + CPU_CLOCK_HZ * Math.min(dt, 50) / 1000 + extra));
         if (t.credit > 0) { const i0 = cpu.totalInsns; cpu.runTimeBudget(budget, t.credit); t.credit -= cpu.totalInsns - i0; }
       } else cpu.runTimeBudget(budget);
       // Paró a esperar una lectura de la ISO: en cuanto llegue sigue en este mismo frame (no al siguiente)
@@ -281,7 +289,8 @@ class CubeEmulator {
           hasVideo, mode: gfx.modeLabel, tris: gfx.trisThisFrame, dropped: gfx.trisDropped,
           irqs: cpu.irqCount, fields: this.bus.fieldCount,
           cacheRate: (cpu.cacheHits + cpu.cacheMisses) ? cpu.cacheHits / (cpu.cacheHits + cpu.cacheMisses) : 0,
-          boot: this.bootStage()
+          boot: this.bootStage(),
+          audio: this.audioStats(t)
         };
         t.copies = gfx.efbCopies; t.fields = this.bus.fieldCount; t.presented = gfx.presented;
         t.lastStat = now; t.lastInsns = cpu.totalInsns; t.frames = 0;
@@ -322,6 +331,18 @@ class CubeEmulator {
       this.emit("status", { level: "err", text: "Error interno en " + hex32(cpu.pc) + ": " + err.message });
       this.emit("state", this.stateName());
     }
+  }
+
+  /* Estado de la salida de sonido en el último segundo: cola (ms), cuántas ventanas se estiraron (emulación lenta) y
+   * cuántas veces se quedó sin datos (repeticiones y cortes). Para el panel y para los reportes. */
+  audioStats(t) {
+    const a = this.audio;
+    if (!a || !a.ready) return null;
+    const s = a.stats, p = t.audioPrev || s; t.audioPrev = s;
+    const grains = Math.max(1, s.grains - p.grains);
+    return { fillMs: Math.round(s.fillMs), fillMinMs: Math.round(s.fillMinMs), targetMs: Math.round(s.targetMs),
+      stretchPct: Math.round(100 * (s.stretched - p.stretched) / grains), starved: s.starved - p.starved, gaps: s.gaps - p.gaps,
+      totalGaps: s.gaps, totalStarved: s.starved, mode: a.mode };
   }
 
   bootStage() {

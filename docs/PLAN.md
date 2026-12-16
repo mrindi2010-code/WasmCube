@@ -150,6 +150,13 @@ Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documenta
 - RE4: llega al juego. El DSP (HLE de AX) avanza las voces para que el juego vea que el audio corre, y la FIFO
   redirigida de `GXBeginDisplayList` va a la RAM (antes se iba a la GPU y la lista quedaba vacía: cuelgue al "Retry").
 
+- Sonido que se corta (Sunshine, 1.3.x): la mezcla del DSP es correcta (grabada en Node con `tests/audio-capture.js`:
+  sin recortes, sin saltos y ningún bloque cambia mientras suena). Los cortes venían de la salida: con 80 ms de margen,
+  un atasco del hilo principal de ~100 ms vaciaba la cola, y como el limitador no recupera el tiempo perdido la cola
+  quedaba baja y el siguiente atasco la agotaba. Ahora el margen normal es 120 ms, el estirado empieza con la cola al
+  80 %, y si la cola baja del 75 % el limitador deja correr la emulación hasta un 30 % por delante hasta rellenarla.
+  El panel de métricas muestra la cola, el % estirado y las veces sin datos.
+
 ## Pendiente, por prioridad
 
 ### 1. Errores de imagen (Sunshine)

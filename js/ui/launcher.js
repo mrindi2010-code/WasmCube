@@ -551,6 +551,9 @@
       ["Memoria emulada", mb.toFixed(1) + " MB"], ["Lecturas DVD", bus.dvdReads],
       ["Leído del disco", formatBytes(emu.disc ? emu.disc.reader.totalBytesRead : 0)]
     ];
+    // Sonido: cola en ms (mín. del último segundo / objetivo), % del audio estirado y veces sin datos desde el arranque
+    if (st.audio) items.push(["Cola de sonido", st.audio.fillMs + " ms (mín. " + st.audio.fillMinMs + " / " + st.audio.targetMs + ")"],
+      ["Sonido estirado", st.audio.stretchPct + "%"], ["Sonido sin datos", st.audio.totalStarved + " (cortes: " + st.audio.totalGaps + ")"]);
     $("metrics").innerHTML = items.map(([k, v]) => `<div class="metric"><span>${escapeHtml(k)}</span><b>${escapeHtml(v)}</b></div>`).join("");
   }
   function renderFst() {
