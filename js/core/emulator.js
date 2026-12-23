@@ -303,6 +303,7 @@ class CubeEmulator {
         try { this.gfx.canvas.toBlob(b => (b ? res(b) : rej(new Error("No se pudo capturar la imagen"))), "image/png"); }
         catch (e) { rej(e); }
       };
+      this.gfx.forcePresent = true;                      // el lienzo solo se puede copiar justo después de pintarlo
       if (this.running) this._shots.push(grab);
       else { this.gfx.renderFrame(false); grab(); }
     });
