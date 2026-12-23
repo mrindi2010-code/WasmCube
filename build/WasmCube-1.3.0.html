@@ -4290,13 +4290,21 @@ const WJ_F64B = new Float64Array(1), WJ_F64U8 = new Uint8Array(WJ_F64B.buffer);
 /* Importaciones (índices de función) */
 const WI = { R8: 0, R16: 1, R32: 2, W8: 3, W16: 4, W32: 5, RF32: 6, RF64: 7, WF64: 8, CW: 9, VEC: 10, PSL: 11, PSS: 12, EX: 13 };
 
-/* ¿Soporta el motor llamadas de cola? (Chrome 112+, Node 20+). Sin ellas se usa call_indirect + return. */
-const WJ_TAILCALL = (() => {
-  try {
-    return typeof WebAssembly === "object" && WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0,
-      1, 5, 1, 0x60, 0, 1, 0x7F, 3, 2, 1, 0, 10, 6, 1, 4, 0, 0x12, 0, 0x0B]));
-  } catch (e) { return false; }
-})();
+/* Despachador en Wasm: run(ranura, cnt, lim) llama al bloque de esa ranura de la tabla y sigue con el que este le
+ * devuelva hasta que devuelva -1. Es el único módulo que importa la tabla de enlaces: V8 guarda en cada instancia que
+ * la importa una copia de 65 536 entradas (~1,5 MB), y con un módulo por lote eso se comía la memoria. */
+function wjDispatcherBytes() {
+  const o = [0, 97, 115, 109, 1, 0, 0, 0];
+  wjSec(o, 1, [2, 0x60, 2, 0x7F, 0x7F, 2, 0x7F, 0x7F, 0x60, 3, 0x7F, 0x7F, 0x7F, 1, 0x7F]);
+  const imp = [1]; wjStr(imp, "e"); wjStr(imp, "t"); imp.push(0x01, 0x70, 0x00); wjU(imp, WJ_SLOTS);
+  wjSec(o, 2, imp);
+  wjSec(o, 3, [1, 1]);
+  const ex = [1]; wjStr(ex, "run"); ex.push(0, 0); wjSec(o, 7, ex);
+  // (param slot cnt lim): loop { cnt, slot = call_indirect(cnt, lim, slot); br_if slot >= 0 } → cnt
+  const body = [0, 0x03, 0x40, 0x20, 1, 0x20, 2, 0x20, 0, 0x11, 0, 0, 0x21, 0, 0x21, 1, 0x20, 0, 0x41, 0, 0x4E, 0x0D, 0, 0x0B, 0x20, 1, 0x0B];
+  const code = [1]; wjU(code, body.length); code.push(...body); wjSec(o, 10, code);
+  return new Uint8Array(o);
+}
 
 /* Traduce un bloque a los bytes de una función Wasm (cuerpo con sus locales), o null si no conviene (bucles de espera
  * o de caché, palabras a cero). Las instrucciones raras que no se traducen las ejecuta el intérprete sin salir del bloque.
@@ -4802,33 +4810,33 @@ function wjTranslate(cpu, insns, pre) {
     out.push(0x41, 0, 0x20); wjU(out, l); out.push(isF(l) ? 0x39 : 0x36, isF(l) ? 3 : 2); wjU(out, addr(l));
   }
   out.push(0x41, 0, 0x20); wjU(out, WL.NPC); out.push(0x36, 2); wjU(out, WJ_WORDS + 16);   // pc
-  // Enlace: si quedan instrucciones y la ranura del destino lleva su PC, se salta a ese bloque sin volver a JS
-  // (con MSR[FP] apagado no se enlaza: el destino podría usar la FPU y tiene que pasar por el despachador)
+  // Enlace: si quedan instrucciones y la ranura del destino lleva su PC, se devuelve esa ranura y el despachador Wasm
+  // llama a ese bloque sin volver a JS; si no, -1 (con MSR[FP] apagado no se enlaza: el destino podría usar la FPU y
+  // tiene que pasar por el despachador de JS). Devuelve (instrucciones, ranura).
+  out.push(0x41, 0x7F, 0x21, WL.V);
   out.push(0x20, WL.CNT, 0x20, WL.LIM, 0x48, 0x41, 0, 0x28, 2); wjU(out, WJ_WORDS + 20);
   out.push(0x41, 13, 0x76, 0x41, 1, 0x71, 0x71, 0x04, 0x40);
   out.push(0x20, WL.NPC, 0x41, 2, 0x76, 0x41); wjS(out, WJ_SLOTS - 1); out.push(0x71, 0x22, WL.T);
   out.push(0x41, 2, 0x74, 0x28, 2); wjU(out, WJ_TAGS); out.push(0x20, WL.NPC, 0x46, 0x04, 0x40);
-  out.push(0x20, WL.CNT, 0x20, WL.LIM, 0x20, WL.T);
-  if (WJ_TAILCALL) out.push(0x13, 0, 0); else out.push(0x11, 0, 0, 0x0F);
+  out.push(0x20, WL.T, 0x21, WL.V);
   out.push(0x0B, 0x0B);
-  out.push(0x20, WL.CNT, 0x0B);
+  out.push(0x20, WL.CNT, 0x20, WL.V, 0x0B);
   return out;
 }
 
-/* Módulo con varios bloques: importa la memoria, la tabla y los accesos lentos del bus; exporta b0, b1… */
+/* Módulo con varios bloques: importa la memoria y los accesos lentos del bus (no la tabla); exporta b0, b1… */
 function wjModuleBytes(bodies) {
   const o = [0, 97, 115, 109, 1, 0, 0, 0];
   const I32 = 0x7F, F64 = 0x7C;
-  const types = [[[I32, I32], [I32]], [[I32], [I32]], [[I32, I32], []], [[I32], [F64]], [[I32, F64], []], [[I32], []], [[], []],
-    [[I32, I32, I32, I32], []]];
+  const types = [[[I32, I32], [I32, I32]], [[I32], [I32]], [[I32, I32], []], [[I32], [F64]], [[I32, F64], []], [[I32], []], [[], []],
+    [[I32, I32, I32, I32], []], [[I32, I32], [I32]]];
   const t = []; wjU(t, types.length);
   for (const [p, r] of types) { t.push(0x60); wjU(t, p.length); t.push(...p); wjU(t, r.length); t.push(...r); }
   wjSec(o, 1, t);
   const imp = [], fnImp = [["r8", 1], ["r16", 1], ["r32", 1], ["w8", 2], ["w16", 2], ["w32", 2], ["rf32", 3], ["rf64", 3],
-    ["wf64", 4], ["cw", 5], ["vec", 6], ["psl", 7], ["pss", 7], ["ex", 0]];
-  wjU(imp, fnImp.length + 2);
+    ["wf64", 4], ["cw", 5], ["vec", 6], ["psl", 7], ["pss", 7], ["ex", 8]];
+  wjU(imp, fnImp.length + 1);
   wjStr(imp, "e"); wjStr(imp, "m"); imp.push(0x02, 0x01); wjU(imp, WJ_MEM_PAGES); wjU(imp, WJ_MEM_MAX);
-  wjStr(imp, "e"); wjStr(imp, "t"); imp.push(0x01, 0x70, 0x00); wjU(imp, WJ_SLOTS);
   for (const [nm, ty] of fnImp) { wjStr(imp, "e"); wjStr(imp, nm); imp.push(0x00); wjU(imp, ty); }
   wjSec(o, 2, imp);
   const fs = []; wjU(fs, bodies.length); for (let i = 0; i < bodies.length; i++) fs.push(0); wjSec(o, 3, fs);
@@ -4848,7 +4856,7 @@ class WasmJit {
     this.table = new WebAssembly.Table({ element: "anyfunc", initial: WJ_SLOTS });
     const u = a => a >>> 0;
     this.imports = { e: {
-      m: bus.memory, t: this.table,
+      m: bus.memory,
       r8: a => bus.read8(u(a)), r16: a => bus.read16(u(a)), r32: a => bus.read32(u(a)),
       w8: (a, v) => bus.write8(u(a), v & 0xFF), w16: (a, v) => bus.write16(u(a), v & 0xFFFF), w32: (a, v) => bus.write32(u(a), u(v)),
       rf32: a => cpu.readF32Mem(u(a)), rf64: a => cpu.readF64Mem(u(a)), wf64: (a, v) => cpu.writeF64Mem(u(a), v),
@@ -4856,6 +4864,7 @@ class WasmJit {
       psl: (r, a, w, i) => cpu.psqLoad(r, u(a), w, i), pss: (r, a, w, i) => cpu.psqStore(r, u(a), w, i),
       ex: (pc, raw) => this.interp(u(pc), u(raw))
     } };
+    this.run = new WebAssembly.Instance(new WebAssembly.Module(wjDispatcherBytes()), { e: { t: this.table } }).exports.run;
     this.dc = new Map();                     // instrucciones decodificadas para el intérprete, por PC
     new Float64Array(bus.memory.buffer, WJ_DEQ, 64).set(GQR_DEQUANT);
     new Float64Array(bus.memory.buffer, WJ_QNT, 64).set(GQR_QUANT);
@@ -4877,11 +4886,13 @@ class WasmJit {
     return c.halted ? 1 : 0;
   }
   /* Función de entrada con la interfaz de jit.js: fn(cpu) → instrucciones ejecutadas. */
-  entry(fn) {
-    const S = this.st;
+  entry(fn, pc) {
+    const S = this.st, W = this.bus.wjTags, run = this.run, ws = (pc >>> 2) & (WJ_SLOTS - 1);
     return function wasmBlock(c) {
       S[0] = c.cr; S[1] = c.xer; S[2] = c.lr; S[3] = c.ctr; S[5] = c.msr;
-      const n = fn(0, c.jitLim);
+      let n;
+      if (W[ws] === pc) n = run(ws, 0, c.jitLim);          // el bloque está en la tabla: todo dentro de Wasm
+      else { const r = fn(0, c.jitLim); n = r[1] >= 0 ? run(r[1], r[0], c.jitLim) : r[0]; }   // ranura ocupada por otro
       c.cr = S[0]; c.xer = S[1]; c.lr = S[2]; c.ctr = S[3]; c.pc = S[4];
       // blr/bctr a una dirección basura: lo ejecuta el intérprete (como jit.js)
       if (S[6]) { S[6] = 0; c.execDecoded(c.decode(c.pc, c.bus.read32(c.pc))); return n + 1; }
@@ -4913,7 +4924,7 @@ class WasmJit {
     const cpu = this.cpu, b = this.bus, tags = cpu.blockTags, objs = cpu.blockObjs, fns = cpu.blockFn, W = b.wjTags;
     q.forEach((e, i) => {
       if (b.pageGen[e.p0] !== e.g0 || b.pageGen[e.p1] !== e.g1) { this.stale++; return; }   // el código cambió
-      const fn = inst.exports["b" + i], entry = this.entry(fn);
+      const fn = inst.exports["b" + i], entry = this.entry(fn, e.pc);
       e.insns.jit = entry; e.insns.wasm = fn;
       if (tags[e.slot] === e.pc && objs[e.slot] && objs[e.slot].insns === e.insns) fns[e.slot] = entry;
       if (e.pc !== 0x80000500) { const ws = (e.pc >>> 2) & (WJ_SLOTS - 1); this.table.set(ws, fn); W[ws] = e.pc; }
@@ -4925,7 +4936,7 @@ class WasmJit {
     const body = wjTranslate(this.cpu, insns);
     if (!body) return null;
     const inst = new WebAssembly.Instance(new WebAssembly.Module(wjModuleBytes([body])), this.imports);
-    return this.entry(inst.exports.b0);
+    return this.entry(inst.exports.b0, insns[0].pc >>> 0);
   }
 }
 

@@ -1,6 +1,9 @@
 // Banco de pruebas sintético de la CPU emulada: un bucle típico de juego (cargas y escrituras, llamadas a funciones
 // hoja, coma flotante y paired singles con psq_l/psq_st cuantizados) en el JIT a JS y en el JIT a Wasm.
 //   node tests/bench-cpu.js [segundos por ronda = 2] [rondas = 3]
+// Cada ronda va en un proceso nuevo: con varios emuladores en el mismo proceso el JIT a JS se degrada (V8 mezcla los
+// tipos de las CPU de rondas anteriores) y las cifras dejan de parecerse a las del emulador, que solo tiene uno.
+// Con ONE=modo:programa (js|wasm : bucle|tree) se mide solo esa combinación una vez (lo usa la propia prueba).
 "use strict";
 const fs = require("fs"), path = require("path"), vm = require("vm");
 for (const f of ["constants.js", "dsp.js", "exi.js", "bus.js", "cpu.js", "jit.js", "wasmjit.js"])
@@ -52,41 +55,99 @@ function program() {
   return { main, leaf, leaf2 };
 }
 
-function setup(mode) {
+/* Segundo programa, más parecido a un juego: un árbol de 63 funciones con marco de pila (mflr/stw … lwz/mtlr/blr),
+ * bloques cortos y saltos condicionales: la mayor parte del tiempo se va en entrar y salir de bloques. */
+const TREE = 0x80500000, TMAIN = 0x804FF000;
+function treeProgram() {
+  let seed = 1234; const rnd = n => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return (seed >>> 8) % n; };
+  const fns = [];
+  for (let i = 0; i < 63; i++) {
+    const at = TREE + i * 0x200, w = [];
+    const pc = () => at + w.length * 4;
+    w.push(D(37, 1, 1, -32), X(0, 8, 0, 339), D(36, 0, 1, 36));            // stwu r1,-32(r1); mflr r0; stw r0,36(r1)
+    const body = () => {
+      for (let k = 3 + rnd(6); k > 0; k--) {
+        const r = 6 + rnd(7), a = 6 + rnd(7), b = 6 + rnd(7);
+        switch (rnd(8)) {
+          case 0: w.push(D(14, r, a, rnd(200) - 100)); break;
+          case 1: w.push(X(r, a, b, 266)); break;
+          case 2: w.push(((21 << 26) | (a << 21) | (r << 16) | (rnd(32) << 11) | (rnd(16) << 6) | ((16 + rnd(16)) << 1)) >>> 0); break;
+          case 3: w.push(D(32, r, 5, rnd(256) * 4)); break;
+          case 4: w.push(D(36, a, 5, 0x400 + rnd(256) * 4)); break;
+          case 5: w.push(D(48, 1 + rnd(6), 5, rnd(64) * 4), A(59, 1 + rnd(6), 1 + rnd(6), 1 + rnd(6), 1 + rnd(6), 29)); break;
+          case 6: w.push(X(r, a, b, 316)); break;
+          default: w.push(D(11, 0, a, rnd(100)), BC(12, 2, pc() + 4, pc() + 16)); break;   // cmpwi; beq +12
+        }
+      }
+    };
+    body();
+    if (i < 31) { w.push(B(pc(), TREE + (2 * i + 1) * 0x200, 1)); body(); w.push(B(pc(), TREE + (2 * i + 2) * 0x200, 1)); }
+    body();
+    w.push(D(32, 0, 1, 36), X(0, 8, 0, 467), D(14, 1, 1, 32), BLR);        // lwz r0,36(r1); mtlr r0; addi r1,r1,32; blr
+    fns.push(w);
+  }
+  const main = [D(15, 5, 0, DATA >>> 16), D(15, 1, 0, 0x8100), B(TMAIN + 8, TREE, 1), B(TMAIN + 12, TMAIN + 8, 0)];
+  return { fns, main };
+}
+
+function setup(mode, prog) {
   const bus = new GcBusBridge();
   return bus.init(null).then(() => {
     const cpu = new GekkoCPU(bus);
-    const p = program();
-    p.main.forEach((w, i) => bus.write32(CODE + i * 4, w));
-    p.leaf.forEach((w, i) => bus.write32(LEAF + i * 4, w));
-    p.leaf2.forEach((w, i) => bus.write32(LEAF2 + i * 4, w));
+    if (prog === "tree") {
+      const t = treeProgram();
+      t.fns.forEach((f, i) => f.forEach((w, k) => bus.write32(TREE + i * 0x200 + k * 4, w)));
+      t.main.forEach((w, i) => bus.write32(TMAIN + i * 4, w));
+    } else {
+      const p = program();
+      p.main.forEach((w, i) => bus.write32(CODE + i * 4, w));
+      p.leaf.forEach((w, i) => bus.write32(LEAF + i * 4, w));
+      p.leaf2.forEach((w, i) => bus.write32(LEAF2 + i * 4, w));
+    }
     for (let i = 0; i < 0x1000; i += 4) bus.write32(DATA + i, (i * 2654435761) >>> 0 & 0x3FFF3FFF);
-    cpu.reset(CODE); cpu.msr = 0x2032;      // FP activo, sin interrupciones externas
+    cpu.reset(prog === "tree" ? TMAIN : CODE); cpu.msr = 0x2032;      // FP activo, sin interrupciones externas
     cpu.gqr[1] = (7 << 16) | (8 << 24);   // carga s16 escalada
     cpu.gqr[2] = 7 | (4 << 8);            // escritura s16
     cpu.fpr[4] = cpu.ps1[4] = 0.5;
-    if (mode === "wasm") { cpu.enableWasmJit(true); cpu.wasmJit.sync = true; }
+    // En Node se compila en el acto; en el navegador, de forma asíncrona (como en el emulador)
+    if (mode === "wasm") { cpu.enableWasmJit(true); cpu.wasmJit.sync = typeof process !== "undefined"; }
     return { bus, cpu };
   });
 }
 
+async function measure(mode, prog) {
+  const { cpu } = await setup(mode, prog);
+  const t0 = Date.now();
+  while (Date.now() - t0 < 300) { cpu.runTimeBudget(16); await new Promise(r => setTimeout(r, 0)); }   // calentar (compilar)
+  const warm = cpu.totalInsns, t1 = performance.now();
+  while (performance.now() - t1 < secs * 1000) cpu.runTimeBudget(16);
+  const mips = (cpu.totalInsns - warm) / ((performance.now() - t1) / 1000) / 1e6;
+  const w = cpu.wasmJit;
+  return { mips, info: (w ? `  (bloques Wasm ${w.blocks}, rechazados ${w.rejected}, al intérprete ${w.interpCalls})` : "") + (cpu.halted ? "  PARADA: " + cpu.haltReason : "") };
+}
+
 (async () => {
-  const res = { js: [], wasm: [] };
-  for (let r = 0; r < rounds; r++) {
-    for (const mode of ["js", "wasm"]) {
-      const { cpu } = await setup(mode);
-      const t0 = Date.now(); let warm = 0;
-      while (Date.now() - t0 < 300) cpu.runTimeBudget(16);             // calentar (compilar)
-      warm = cpu.totalInsns;
-      const t1 = performance.now();
-      while (performance.now() - t1 < secs * 1000) cpu.runTimeBudget(16);
-      const mips = (cpu.totalInsns - warm) / ((performance.now() - t1) / 1000) / 1e6;
-      res[mode].push(mips);
-      const w = cpu.wasmJit;
-      console.log(`${mode.padEnd(4)} ronda ${r + 1}: ${mips.toFixed(1)} MIPS` + (w ? `  (bloques Wasm ${w.blocks}, rechazados ${w.rejected})` : "") +
-        (cpu.halted ? "  PARADA: " + cpu.haltReason : ""));
-    }
+  const one = typeof process !== "undefined" ? process.env.ONE : (typeof window !== "undefined" && window.BENCH_ONE);
+  if (one) {                                         // una sola medida (proceso o página nueva)
+    const [mode, prog] = one.split(":"), r = await measure(mode, prog);
+    console.log(`RESULT ${r.mips.toFixed(1)}${r.info}`);
+    if (typeof window !== "undefined") window.__done = r.mips;
+    return;
   }
+  const { spawnSync } = require("child_process");
   const med = a => a.slice().sort((x, y) => x - y)[a.length >> 1];
-  console.log(`Mediana: JS ${med(res.js).toFixed(1)} MIPS, Wasm ${med(res.wasm).toFixed(1)} MIPS (${((med(res.wasm) / med(res.js) - 1) * 100).toFixed(1)} %)`);
+  for (const prog of ["bucle", "tree"]) {
+    const res = { js: [], wasm: [] };
+    console.log(prog === "tree" ? "— Árbol de funciones (bloques cortos, llamadas)" : "— Bucle de vértices (psq_l/psq_st, funciones hoja)");
+    for (let r = 0; r < rounds; r++) {
+      for (const mode of ["js", "wasm"]) {
+        const out = spawnSync(process.execPath, [__filename, String(secs)], { env: { ...process.env, ONE: mode + ":" + prog }, encoding: "utf8" }).stdout;
+        const m = /RESULT ([\d.]+)(.*)/.exec(out || "");
+        const mips = m ? +m[1] : 0;
+        res[mode].push(mips);
+        console.log(`${mode.padEnd(4)} ronda ${r + 1}: ${mips.toFixed(1)} MIPS${m ? m[2] : "  (falló: " + out + ")"}`);
+      }
+    }
+    console.log(`Mediana: JS ${med(res.js).toFixed(1)} MIPS, Wasm ${med(res.wasm).toFixed(1)} MIPS (${((med(res.wasm) / med(res.js) - 1) * 100).toFixed(1)} %)`);
+  }
 })();
