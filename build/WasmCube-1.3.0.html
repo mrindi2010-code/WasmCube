@@ -4288,7 +4288,7 @@ function wjSec(out, id, body) { out.push(id); wjU(out, body.length); for (const 
 const WJ_F64B = new Float64Array(1), WJ_F64U8 = new Uint8Array(WJ_F64B.buffer);
 
 /* Importaciones (índices de función) */
-const WI = { R8: 0, R16: 1, R32: 2, W8: 3, W16: 4, W32: 5, RF32: 6, RF64: 7, WF64: 8, CW: 9, VEC: 10, PSL: 11, PSS: 12 };
+const WI = { R8: 0, R16: 1, R32: 2, W8: 3, W16: 4, W32: 5, RF32: 6, RF64: 7, WF64: 8, CW: 9, VEC: 10, PSL: 11, PSS: 12, EX: 13 };
 
 /* ¿Soporta el motor llamadas de cola? (Chrome 112+, Node 20+). Sin ellas se usa call_indirect + return. */
 const WJ_TAILCALL = (() => {
@@ -4298,15 +4298,22 @@ const WJ_TAILCALL = (() => {
   } catch (e) { return false; }
 })();
 
-/* Traduce un bloque a los bytes de una función Wasm (cuerpo con sus locales), o null si tiene algo no soportado. */
-function wjTranslate(cpu, insns) {
+/* Traduce un bloque a los bytes de una función Wasm (cuerpo con sus locales), o null si no conviene (bucles de espera
+ * o de caché, palabras a cero). Las instrucciones raras que no se traducen las ejecuta el intérprete sin salir del bloque.
+ * Va en dos pasadas: la primera solo averigua qué registros usa y escribe el bloque, porque cada llamada al intérprete
+ * tiene que guardarlos antes y volver a leerlos después. */
+function wjTranslate(cpu, insns, pre) {
   const n = insns.length, bus = cpu.bus, SZ = MEM1_SIZE, LCB = MEM1_SIZE + ARAM_SIZE;
   for (const d of insns) { d._jin = false; if (d.raw === 0) return null; }
   const start = insns[0].pc >>> 0;
   const pg0 = ((start & 0x1FFFFFFF) >>> PAGE_SHIFT) % PAGE_COUNT, pg1 = ((insns[n - 1].pc & 0x1FFFFFFF) >>> PAGE_SHIFT) % PAGE_COUNT;
   const g0 = bus.pageGen[pg0], g1 = bus.pageGen[pg1];
+  const addr = l => l >= WL.Q0 ? WJ_PS1 + (l - WL.Q0) * 8 : l >= WL.F0 ? WJ_FPR + (l - WL.F0) * 8
+    : l >= WL.CR ? WJ_WORDS + (l - WL.CR) * 4 : WJ_GPR + (l - WL.R0) * 4;
+  const isF = l => l >= WL.F0;
   const c = [];
   const used = new Set(), dirty = new Set();
+  const preUsed = pre ? [...pre.used].sort((a, b) => a - b) : [], preDirty = preUsed.filter(l => pre.dirty.has(l));
   let dep = 0;                                       // construcciones abiertas dentro del loop (para br)
   const op = (...b) => { for (const x of b) c.push(x); };
   const I = v => { c.push(0x41); wjS(c, v); };
@@ -4405,6 +4412,17 @@ function wjTranslate(cpu, insns) {
   };
   const isCodeConst = t => cpu.isCodeAddr(t);
   const idxOf = new Map(insns.map((d, i) => [d.pc >>> 0, i]));
+  // Instrucción no traducida: el intérprete la ejecuta sobre la memoria (cpu.gpr… y WJ_WORDS), así que antes se guardan
+  // los registros escritos y después se vuelven a leer todos los usados. Si era un salto o paró la CPU, se sale sin
+  // enlazar (puede haber cambiado el MSR: sc, rfi, mtmsr).
+  const fb = k => {
+    const d = insns[k];
+    for (const l of preDirty) { I(0); get(l); mem(isF(l) ? 0x39 : 0x36, addr(l)); }
+    I(d.pc | 0); I(d.raw | 0); call(WI.EX); set(WL.S);
+    for (const l of preUsed) { I(0); mem(isF(l) ? 0x2B : 0x28, addr(l)); set(l); }
+    const out = () => { I(0); set(WL.LIM); get(WL.CNT); I(k + 1); op(0x6A); set(WL.CNT); I(0); mem(0x28, WJ_WORDS + 16); set(WL.NPC); op(0x0C); wjU(c, 1 + dep); };
+    if (d.isTerm) out(); else { get(WL.S); IF(); out(); END(); }
+  };
   const brT = d => d.aa ? (d.branchImm >>> 0) : ((d.pc + d.branchImm) >>> 0);
 
   for (let k = 0; k < n; k++) {
@@ -4493,14 +4511,14 @@ function wjTranslate(cpu, insns) {
         const spr = ra | (rb << 5);
         if (spr === 8) sp(WL.LR); else if (spr === 9) sp(WL.CTR); else if (spr === 1) sp(WL.XER);
         else if (spr >= 912 && spr <= 919) { I(0); mem(0x28, WJ_GQR + (spr - 912) * 4); }
-        else return null;
+        else { fb(k); break; }
         wg(rd); break;
       }
       case OP.MTSPR: {
         const spr = ra | (rb << 5);
         if (spr === 8) { rg(rd); wsp(WL.LR); } else if (spr === 9) { rg(rd); wsp(WL.CTR); } else if (spr === 1) { rg(rd); wsp(WL.XER); }
         else if (spr >= 912 && spr <= 919) { I(0); rg(rd); mem(0x36, WJ_GQR + (spr - 912) * 4); }
-        else return null;
+        else fb(k);
         break;
       }
       case OP.CMPWI: icmp(d, () => rg(ra), () => I(d.simm), true); break;
@@ -4680,7 +4698,7 @@ function wjTranslate(cpu, insns) {
           B(); op(xo === 15 ? 0x9D : 0x9E); tee(WL.X); get(WL.X); op(0x62); IF(0x7F); I(0x80000000 | 0); ELSE(); get(WL.X); op(0xFC, 0x02); END();
           op(0xAD); L64(0x43300000); L64(32); op(0x86, 0x84, 0xBF); wf(rd);
         }
-        else if (xo === 583 || xo === 711) return null;
+        else if (xo === 583 || xo === 711) fb(k);
         else {
           const e = {
             21: () => { A(); B(); op(0xA0); }, 20: () => { A(); B(); op(0xA1); }, 25: () => { A(); C(); op(0xA2); },
@@ -4695,7 +4713,7 @@ function wjTranslate(cpu, insns) {
       }
       case OP.PS: {
         const r = d.raw, x6 = (r >>> 1) & 0x3F, x5 = (r >>> 1) & 0x1F, x10 = d.xo, C = d.mb;
-        if (x6 === 6 || x6 === 7 || x6 === 38 || x6 === 39) return null;
+        if (x6 === 6 || x6 === 7 || x6 === 38 || x6 === 39) { fb(k); break; }
         const a0 = () => rf(ra), a1 = () => rq(ra), b0 = () => rf(rb), b1 = () => rq(rb), c0 = () => rf(C), c1 = () => rq(C);
         const bin = (x, y, o) => () => { x(); y(); op(o); };
         const madd = (a, c_, b, sub, neg) => () => { a(); c_(); op(0xA2); b(); op(sub ? 0xA1 : 0xA0); if (neg) op(0x9A); };
@@ -4721,20 +4739,20 @@ function wjTranslate(cpu, insns) {
         if (mv) { mv[0](); set(WL.X); mv[1](); set(WL.Y); get(WL.X); wf(rd); get(WL.Y); wq(rd); break; }
         if (x10 === 0 || x10 === 32) { fcmp(rd, a0, b0); break; }
         if (x10 === 64 || x10 === 96) { fcmp(rd, a1, b1); break; }
-        return null;
+        fb(k); break;
       }
 
       /* ---- saltos ---- */
       case OP.B: {
         const t = brT(d);
-        if (!isCodeConst(t)) return null;
+        if (!isCodeConst(t)) { fb(k); break; }
         if (d.lk) { I((d.pc + 4) | 0); wsp(WL.LR); }
         if (!d.lk && t === start) { d._jin = true; selfLoop(k); break; }
         exitConst(k + 1, t); break;
       }
       case OP.BC: {
         const bo = rd, bi = ra, t = brT(d), fall = (d.pc + 4) >>> 0;
-        if (!isCodeConst(t)) return null;
+        if (!isCodeConst(t)) { fb(k); break; }
         const shortBack = !d.aa && d.branchImm < 0 && d.branchImm >= -64;
         // Bucles de espera y de caché: los resuelve el JIT a JS (saltarse el tiempo muerto vale más que traducirlos)
         if (shortBack && t < d.pc) {                 // ¿bucle que solo sondea memoria? (el despachador lo salta)
@@ -4765,15 +4783,13 @@ function wjTranslate(cpu, insns) {
         break;
       }
       default:
-        return null;
+        fb(k);
     }
   }
   exitConst(n, (insns[n - 1].pc + 4) | 0);
 
   // Prólogo (cargar lo usado) + block $exit { loop $top { cuerpo } } + epílogo (guardar lo escrito, enlazar)
-  const addr = l => l >= WL.Q0 ? WJ_PS1 + (l - WL.Q0) * 8 : l >= WL.F0 ? WJ_FPR + (l - WL.F0) * 8
-    : l >= WL.CR ? WJ_WORDS + (l - WL.CR) * 4 : WJ_GPR + (l - WL.R0) * 4;
-  const isF = l => l >= WL.F0;
+  if (!pre) return wjTranslate(cpu, insns, { used, dirty });
   const out = [];
   wjU(out, 3); wjU(out, WJ_I32_LOCALS); out.push(0x7F); wjU(out, 1); out.push(0x7E); wjU(out, WJ_F64_LOCALS); out.push(0x7C);
   const sorted = [...used].sort((a, b) => a - b);
@@ -4809,7 +4825,7 @@ function wjModuleBytes(bodies) {
   for (const [p, r] of types) { t.push(0x60); wjU(t, p.length); t.push(...p); wjU(t, r.length); t.push(...r); }
   wjSec(o, 1, t);
   const imp = [], fnImp = [["r8", 1], ["r16", 1], ["r32", 1], ["w8", 2], ["w16", 2], ["w32", 2], ["rf32", 3], ["rf64", 3],
-    ["wf64", 4], ["cw", 5], ["vec", 6], ["psl", 7], ["pss", 7]];
+    ["wf64", 4], ["cw", 5], ["vec", 6], ["psl", 7], ["pss", 7], ["ex", 0]];
   wjU(imp, fnImp.length + 2);
   wjStr(imp, "e"); wjStr(imp, "m"); imp.push(0x02, 0x01); wjU(imp, WJ_MEM_PAGES); wjU(imp, WJ_MEM_MAX);
   wjStr(imp, "e"); wjStr(imp, "t"); imp.push(0x01, 0x70, 0x00); wjU(imp, WJ_SLOTS);
@@ -4837,14 +4853,28 @@ class WasmJit {
       w8: (a, v) => bus.write8(u(a), v & 0xFF), w16: (a, v) => bus.write16(u(a), v & 0xFFFF), w32: (a, v) => bus.write32(u(a), u(v)),
       rf32: a => cpu.readF32Mem(u(a)), rf64: a => cpu.readF64Mem(u(a)), wf64: (a, v) => cpu.writeF64Mem(u(a), v),
       cw: p => bus.codeWrite(p), vec: () => { bus.bootActivity.vectorsSet = true; },
-      psl: (r, a, w, i) => cpu.psqLoad(r, u(a), w, i), pss: (r, a, w, i) => cpu.psqStore(r, u(a), w, i)
+      psl: (r, a, w, i) => cpu.psqLoad(r, u(a), w, i), pss: (r, a, w, i) => cpu.psqStore(r, u(a), w, i),
+      ex: (pc, raw) => this.interp(u(pc), u(raw))
     } };
+    this.dc = new Map();                     // instrucciones decodificadas para el intérprete, por PC
     new Float64Array(bus.memory.buffer, WJ_DEQ, 64).set(GQR_DEQUANT);
     new Float64Array(bus.memory.buffer, WJ_QNT, 64).set(GQR_QUANT);
     this.st = new Uint32Array(bus.memory.buffer, WJ_WORDS, 7);
     this.queue = []; this.inFlight = 0;
     this.sync = false;                       // true: compilar en el acto (pruebas en Node)
-    this.blocks = 0; this.rejected = 0; this.batches = 0; this.stale = 0;
+    this.blocks = 0; this.rejected = 0; this.interpCalls = 0; this.batches = 0; this.stale = 0;
+  }
+  /* Una instrucción no traducida: los registros especiales pasan de la memoria a la CPU y vuelta. Devuelve 1 si la CPU
+   * se detuvo. */
+  interp(pc, raw) {
+    let d = this.dc.get(pc);
+    if (d === undefined || d.raw !== raw) { d = this.cpu.decode(pc, raw); this.dc.set(pc, d); }
+    const c = this.cpu, S = this.st;
+    c.cr = S[0]; c.xer = S[1]; c.lr = S[2]; c.ctr = S[3]; c.pc = pc;
+    c.execDecoded(d);
+    S[0] = c.cr; S[1] = c.xer; S[2] = c.lr; S[3] = c.ctr; S[4] = c.pc; S[5] = c.msr;
+    this.interpCalls++;
+    return c.halted ? 1 : 0;
   }
   /* Función de entrada con la interfaz de jit.js: fn(cpu) → instrucciones ejecutadas. */
   entry(fn) {
