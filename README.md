@@ -78,7 +78,7 @@ js/ui/launcher.js     interfaz: conecta el HTML con CubeEmulator
 js/ui/perfviz.js      gráficos de rendimiento (HUD y panel)
 build/                build.mjs y el archivo único generado
 native/               stubs C++ para un futuro núcleo Wasm (build_wasm.sh, requiere Emscripten)
-tests/                pruebas en Node (npm test = tests/run-all.js): core, gpu, jit, vtx, input, audio, memcard, savestate, launcher.smoke
+tests/                pruebas en Node (npm test = tests/run-all.js): core, gpu, jit, vtx, input, audio, memcard, savestate, stability, launcher.smoke
 ```
 
 Se usan scripts clásicos (no `type="module"`) a propósito: Chrome y Brave bloquean los módulos ES cuando la
