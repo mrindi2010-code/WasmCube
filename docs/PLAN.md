@@ -124,6 +124,20 @@ Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documenta
   - **Sesgo de LOD** de las texturas con mipmaps (TEX_MODE0 bits 9-16) en la GPU.
   - Pruebas: `tests/gpu.test.js` comprueba líneas, puntos, la Z temprana y los registros del ajuste de rango. La GPU se
     comprobó en Chromium sin ventana (SwiftShader) con el shader universal y con el generado.
+- 1.3.x (gráficos): menos trabajo por dibujo y menos tirones, con la misma imagen.
+  - **Texturas**: decodificadores con un bucle por formato y tablas de 65536 colores (256×256 en Node: RGB565 7,7 → 0,5 ms,
+    I8 4,3 → 0,3 ms; CMPR y CI casi igual). Las animadas (vídeos THP, agua) reutilizan su búfer y su textura de WebGL
+    (`texStorage2D` + `texSubImage2D`): antes cada frame de vídeo creaba tres y las viejas esperaban 120 frames en memoria.
+    Con la caché llena (192 MB) salen las menos usadas en vez de vaciarla entera.
+  - **Estado**: las escrituras de BP y XF que no cambian nada ya no cortan el lote ni rehacen el estado, y las
+    configuraciones del TEV se guardan por el valor de sus registros (antes, un `JSON.stringify` por dibujo).
+  - **WebGL**: los registros XF (0x1000-0x105F) van en un uniform en vez de subir una fila de textura por material, y las
+    unidades de textura que no usa el TEV ya no se cambian a la blanca. En una escena sintética de 400 dibujos: 9475 →
+    6688 llamadas por frame. Falta medirlo en juegos reales.
+  - **Presentación**: si el XFB no ha cambiado no se vuelve a pintar el lienzo (`samePicture`).
+  - **Paletas**: dos paletas cargadas en la misma TMEM en un frame salían con los colores de la primera.
+  - La imagen se comparó con la versión anterior en Chromium (SwiftShader), color y Z bit a bit: shader universal y
+    generado, vértices en CPU y GPU, indirectas, líneas, copias, alfa de destino y resolución 2×.
 - 1.3.0 (interfaz):
   - **Nueva estética**: pantalla dentro de un marco con LEDs (encendido y lector de disco) y la barra de mandos debajo;
     columna lateral con el disco, recientes, rendimiento y ajustes. Logo de cubo en CSS 3D, fondo con mosaico

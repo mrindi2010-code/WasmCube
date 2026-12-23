@@ -28,6 +28,12 @@ function sameInts(a, b) {
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
   return true;
 }
+/* Copia de `b` para comparar la próxima vez; reutiliza `a` si es del mismo tamaño (se llama cientos de veces por frame) */
+function keepInts(a, b) {
+  if (!a || a.length !== b.length) return b.slice();
+  for (let i = 0; i < a.length; i++) a[i] = b[i];
+  return a;
+}
 
 class GxHardware {
   constructor(gl, W, H) {
@@ -38,7 +44,7 @@ class GxHardware {
     this.verts = new Float32Array(HW_FLOATS * 3 * 8192); this.nv = 0;
     this.rawVerts = new Float32Array(RAW_FLOATS * RAW_MAX); this.rawBytes = new Uint8ClampedArray(this.rawVerts.buffer);
     this.rawWords = new Uint32Array(this.rawVerts.buffer); this.rawPairs = new Float64Array(this.rawVerts.buffer); this.rawIdx = new Uint32Array(RAW_MAX * 3); this.nr = 0; this.ni = 0;
-    this.xfWords = null; this.xfF32 = null; this.mtxVer = 0; this.xfDirty = 0x1FFFF; this.rawOk = false;
+    this.xfWords = null; this.xfF32 = null; this.mtxVer = 0; this.xrVer = 0; this.xfDirty = 0x1FFFF; this.rawOk = false; this.multi = false;
     this.cur = null; this.draws = 0; this.frame = 0; this.xfbs = new Map(); this.copies = new Map();
     // Shader universal del TEV (?uber=0 vuelve a un programa por configuración) y caché de texturas por unidad
     this.useUber = typeof location === "undefined" || new URLSearchParams(location.search).get("uber") !== "0";
@@ -188,6 +194,8 @@ class GxHardware {
       if (this.rawOk) this.program(null, null, null, null, "#uber", true, false, this.uberSrc);
       this.program(null, null, null, null, "#uber", false, false, this.uberSrc);
     }
+    // El de las copias EFB → textura también, para que el primer efecto que lo use no espere al compilador
+    this.cpLink = this.linkCopyProgram();
   }
 
   /* ---------------- Shaders ---------------- */
@@ -203,7 +211,8 @@ class GxHardware {
 
   /* Vertex shader completo de XF: matriz de posición, proyección, viewport, normales, iluminación de los dos
    * canales y generación de coordenadas de textura (las mismas fórmulas que transformVertex/lightChannel de
-   * gpu.js). Lee la memoria XF de una textura RGBA32UI (palabra `a` = texel (a>>2)&63, fila a>>8). */
+   * gpu.js). Lee la memoria XF de una textura RGBA32UI (palabra `a` = texel (a>>2)&63, fila a>>8) y los registros
+   * (0x1000-0x105F) del uniform uXR. */
   static rawVertexSource() {
     let s = `#version 300 es
 precision highp float;precision highp int;precision highp usampler2D;
@@ -211,10 +220,13 @@ layout(location=0) in vec3 aPos;layout(location=1) in vec3 aNrm;layout(location=
 `;
     for (let t = 0; t < 8; t++) s += `layout(location=${4 + t}) in vec2 aT${t};out vec3 vT${t};\n`;
     s += `layout(location=12) in float aPm;layout(location=13) in vec4 aTmA;layout(location=14) in vec4 aTmB;layout(location=15) in vec3 aFl;
-uniform usampler2D uXF;uniform vec2 uHalf;uniform vec2 uScOff;uniform vec4 uPM[66];uniform vec3 uNM[34];
+uniform usampler2D uXF;uniform uvec4 uXR[24];uniform vec2 uHalf;uniform vec2 uScOff;uniform vec4 uPM[66];uniform vec3 uNM[34];
 out vec4 vC0;out vec4 vC1;out float vZw;out float vIw;
 uint X(int a){uvec4 t=texelFetch(uXF,ivec2((a>>2)&63,a>>8),0);int c=a&3;return c==0?t.x:(c==1?t.y:(c==2?t.z:t.w));}
 float F(int a){return uintBitsToFloat(X(a));}
+// Registros 0x1000-0x105F (viewport, proyección, canales, materiales, coordenadas): cambian casi en cada objeto
+uint Y(int a){uvec4 t=uXR[a>>2];int c=a&3;return c==0?t.x:(c==1?t.y:(c==2?t.z:t.w));}
+float G(int a){return uintBitsToFloat(Y(a));}
 vec4 R4(int a){return uintBitsToFloat(texelFetch(uXF,ivec2((a>>2)&63,a>>8),0));}
 vec4 UC(uint r){return vec4(float((r>>24)&255u),float((r>>16)&255u),float((r>>8)&255u),float(r&255u));}
 vec4 lit(uint ctrl,uint matR,uint ambR,vec4 vcol,vec3 p,vec3 n,bool hasN){
@@ -244,26 +256,26 @@ void main(){
   vec4 P=vec4(aPos,1.0);
   int bi=b>>2;float vx=dot(uPM[bi],P),vy=dot(uPM[bi+1],P),vz=dot(uPM[bi+2],P);
   float cx,cy,cz,w;
-  if(X(0x1026)==1u){cx=F(0x1020)*vx+F(0x1021);cy=F(0x1022)*vy+F(0x1023);cz=F(0x1024)*vz+F(0x1025);w=1.0;}
-  else{cx=F(0x1020)*vx+F(0x1021)*vz;cy=F(0x1022)*vy+F(0x1023)*vz;cz=F(0x1024)*vz+F(0x1025);w=-vz;}
-  float ox=F(0x101D)-342.0-uScOff.x,oy=F(0x101E)-342.0-uScOff.y;
-  gl_Position=vec4((ox*w+cx*F(0x101A))/uHalf.x-w,(oy*w+cy*F(0x101B))/uHalf.y-w,0.5*(cz-w),w);
-  vZw=F(0x101F)*w+cz*F(0x101C);vIw=w;
+  if(Y(0x26)==1u){cx=G(0x20)*vx+G(0x21);cy=G(0x22)*vy+G(0x23);cz=G(0x24)*vz+G(0x25);w=1.0;}
+  else{cx=G(0x20)*vx+G(0x21)*vz;cy=G(0x22)*vy+G(0x23)*vz;cz=G(0x24)*vz+G(0x25);w=-vz;}
+  float ox=G(0x1D)-342.0-uScOff.x,oy=G(0x1E)-342.0-uScOff.y;
+  gl_Position=vec4((ox*w+cx*G(0x1A))/uHalf.x-w,(oy*w+cy*G(0x1B))/uHalf.y-w,0.5*(cz-w),w);
+  vZw=G(0x1F)*w+cz*G(0x1C);vIw=w;
   bool hasN=aFl.x>0.5;vec3 n=vec3(0.0);
   if(hasN){int nb=pm&31;
     n=vec3(dot(uNM[nb],aNrm),dot(uNM[nb+1],aNrm),dot(uNM[nb+2],aNrm));
     float ln=length(n);if(ln>0.0)n/=ln;}
-  int nch=int(min(2u,X(0x1009)&3u));vec3 vp=vec3(vx,vy,vz);
+  int nch=int(min(2u,Y(0x09)&3u));vec3 vp=vec3(vx,vy,vz);
   vC0=vec4(0.0);vC1=vec4(0.0);
-  if(nch>0)vC0=vec4(lit(X(0x100E),X(0x100C),X(0x100A),aC0,vp,n,hasN).rgb,lit(X(0x1010),X(0x100C),X(0x100A),aC0,vp,n,hasN).a);
-  if(nch>1)vC1=vec4(lit(X(0x100F),X(0x100D),X(0x100B),aC1,vp,n,hasN).rgb,lit(X(0x1011),X(0x100D),X(0x100B),aC1,vp,n,hasN).a);
+  if(nch>0)vC0=vec4(lit(Y(0x0E),Y(0x0C),Y(0x0A),aC0,vp,n,hasN).rgb,lit(Y(0x10),Y(0x0C),Y(0x0A),aC0,vp,n,hasN).a);
+  if(nch>1)vC1=vec4(lit(Y(0x0F),Y(0x0D),Y(0x0B),aC1,vp,n,hasN).rgb,lit(Y(0x11),Y(0x0D),Y(0x0B),aC1,vp,n,hasN).a);
   vec2 TS[8]=vec2[8](aT0,aT1,aT2,aT3,aT4,aT5,aT6,aT7);
   float TM[8]=float[8](aTmA.x,aTmA.y,aTmA.z,aTmA.w,aTmB.x,aTmB.y,aTmB.z,aTmB.w);
   vec3 T[8];for(int i=0;i<8;i++)T[i]=vec3(0.0,0.0,1.0);
-  int nt=int(X(0x103F)&15u);bool dual=(X(0x1012)&1u)!=0u;
+  int nt=int(Y(0x3F)&15u);bool dual=(Y(0x12)&1u)!=0u;
   for(int i=0;i<8;i++){
     if(i>=nt)break;
-    uint info=X(0x1040+i);bool proj=((info>>1)&1u)!=0u,ab11=((info>>2)&1u)==0u;uint type=(info>>4)&7u,row=(info>>7)&31u;
+    uint info=Y(0x40+i);bool proj=((info>>1)&1u)!=0u,ab11=((info>>2)&1u)==0u;uint type=(info>>4)&7u,row=(info>>7)&31u;
     float s=0.0,t=0.0,q=1.0;
     if(type==0u){
       vec3 src=vec3(0.0,0.0,1.0);
@@ -274,7 +286,7 @@ void main(){
     }else if(type==1u){vec3 e=T[(info>>12)&7u];s=e.x;t=e.y;q=e.z!=0.0?e.z:1.0;}
     else{vec4 c=type==3u?vC1:vC0;s=c.r/255.0;t=c.g/255.0;}
     if(dual&&type==0u){
-      uint post=X(0x1050+i);
+      uint post=Y(0x50+i);
       if(((post>>8)&1u)!=0u){float l=length(vec3(s,t,q));if(l==0.0)l=1.0;s/=l;t/=l;q/=l;}
       int pmx=0x500+int(post&63u)*4;vec4 S4=vec4(s,t,q,1.0);
       float s2=dot(R4(pmx),S4),t2=dot(R4(pmx+4),S4),q2=dot(R4(pmx+8),S4);
@@ -473,7 +485,10 @@ in vec4 vC0;in vec4 vC1;in float vZw;in float vIw;
 `;
     for (let c = 0; c < 8; c++) s += `in vec3 vT${c};uniform highp sampler2D uS${c};\n`;
     s += `uniform int R[16];uniform int K[16];uniform float uConstA;uniform int uZPre;uniform float uLB[8];uniform vec3 uFogR;uniform float uFogK[10];uniform vec3 uFog;uniform vec3 uFogC;
-uniform highp uvec4 uSt[16];uniform int uN;uniform ivec4 uSw[4];uniform int uProj;uniform ivec4 uPE;
+uniform highp uvec4 uSt[16];uniform ivec4 uSw[6];   // 0-3 swaps, 4 prueba alfa/mezcla/alfa de destino/niebla, 5 etapas y proyección
+#define uPE uSw[4]
+#define uN uSw[5].x
+#define uProj uSw[5].y
 layout(location=0) out vec4 oC;layout(location=1) out uint oZ;
 ivec4 G0,G1,G2,G3;ivec4 TX;ivec4 RS;ivec4 KK;
 // Sin arrays con índice variable (en gráficas integradas van a memoria lenta): selección con ternarios
@@ -584,7 +599,7 @@ void main(){
   uberUniforms(key, stages, coordProj, swaps, pe) {
     let U = this.uberCache.get(key);
     if (U) return U;
-    const st = new Uint32Array(64), sw = new Int32Array(16);
+    const st = new Uint32Array(64), sw = new Int32Array(24);
     stages.forEach((t, i) => {
       st[i * 4] = t.cenv >>> 0; st[i * 4 + 1] = t.aenv >>> 0;
       st[i * 4 + 2] = (t.map & 7) | ((t.coord & 7) << 3) | ((t.usesTex ? 1 : 0) << 6) | ((t.chan & 7) << 7) |
@@ -595,7 +610,8 @@ void main(){
     for (let c = 0; c < 8; c++) if (coordProj[c]) proj |= 1 << c;
     const maps = [];
     for (const t of stages) if (t.usesTex && !maps.includes(t.map)) maps.push(t.map);
-    U = { st, sw, n: stages.length, proj, pe: new Int32Array([pe.alpha | 0, pe.blend | 0, pe.dstAlpha | 0, pe.fog | 0]), maps };
+    sw[16] = pe.alpha | 0; sw[17] = pe.blend | 0; sw[18] = pe.dstAlpha | 0; sw[19] = pe.fog | 0; sw[20] = stages.length; sw[21] = proj;
+    U = { st, sw, n: stages.length, maps };
     if (this.uberCache.size > 4000) this.uberCache.clear();
     this.uberCache.set(key, U);
     return U;
@@ -642,7 +658,7 @@ void main(){
     if (gl.getProgramParameter(prog, gl.LINK_STATUS)) {
       out = { prog, uR: gl.getUniformLocation(prog, "R"), uK: gl.getUniformLocation(prog, "K"), uHalf: gl.getUniformLocation(prog, "uHalf"), uConstA: gl.getUniformLocation(prog, "uConstA"), uZPre: gl.getUniformLocation(prog, "uZPre"), lZP: 0, uLB: gl.getUniformLocation(prog, "uLB"), lLB: null, uS: [], uFog: gl.getUniformLocation(prog, "uFog"), uFogC: gl.getUniformLocation(prog, "uFogC"), uFogR: gl.getUniformLocation(prog, "uFogR"), uFogK: gl.getUniformLocation(prog, "uFogK"),
         raw: p.raw, uScOff: gl.getUniformLocation(prog, "uScOff"), uXF: gl.getUniformLocation(prog, "uXF"), uPM: gl.getUniformLocation(prog, "uPM"), uNM: gl.getUniformLocation(prog, "uNM"), mtxVer: -1, uIM: gl.getUniformLocation(prog, "uIM"),
-        uSt: gl.getUniformLocation(prog, "uSt"), uN: gl.getUniformLocation(prog, "uN"), uSw: gl.getUniformLocation(prog, "uSw"), uProj: gl.getUniformLocation(prog, "uProj"), uPE: gl.getUniformLocation(prog, "uPE"), uberU: null };
+        uSt: gl.getUniformLocation(prog, "uSt"), uSw: gl.getUniformLocation(prog, "uSw"), uXR: gl.getUniformLocation(prog, "uXR"), xrVer: -1, uberU: null };
       gl.useProgram(prog);
       if (out.uXF) gl.uniform1i(out.uXF, 8);
       for (let m = 0; m < 8; m++) { const loc = gl.getUniformLocation(prog, "uS" + m); if (loc) { gl.uniform1i(loc, m); out.uS.push(m); } }
@@ -673,6 +689,7 @@ void main(){
       prog = this.program(null, null, null, null, "#uber", raw && this.rawOk, false, this.uberSrc || (this.uberSrc = GxHardware.uberSource()));
       if (prog) U = this.uberUniforms(key, stages, coordProj, swaps, pe);
     }
+    this.multi = false;
     if (!prog) { this.cur = null; return false; }
     const blend = pe.blend, hasDstAlpha = pe.pixFmt === 1;
     const zEn = pe.zmode & 1, zUpd = zEn && ((pe.zmode >>> 4) & 1);
@@ -689,6 +706,7 @@ void main(){
     const al = pe.alpha, aC0 = (al >>> 16) & 7, aC1 = (al >>> 19) & 7, aLog = (al >>> 22) & 3;
     const alphaAlways = (aLog === 0 && aC0 === 7 && aC1 === 7) || (aLog === 1 && (aC0 === 7 || aC1 === 7));
     const zPre = !!(zUpd && pe.zEarly && !alphaAlways);
+    this.multi = zPre || constA >= 0;
     this.cur = { prog, pe, hasDstAlpha, constA, zPre, zEn, zUpd, colUpd, alpUpd, tex, sc: { x0: sc.x0, y0: sc.y0, x1: sc.x1, y1: sc.y1 }, R, K,
       raw: prog.raw, cull: cull | 0, scOffX: scOffX | 0, scOffY: scOffY | 0, U, args: [key, stages, coordProj, swaps, pe] };
     return true;
@@ -732,11 +750,12 @@ void main(){
     const gl = this.gl, d = this.xfDirty;
     this.xfDirty = 0;
     if (d & 0x11) this.mtxVer++;                       // filas 0x000 (matrices) y 0x400 (normales): uniforms
+    if (d & 0x10000) this.xrVer++;                     // fila 0x1000 (registros): uniform uXR
     if (!this.xfF32 || this.xfF32.buffer !== this.xfWords.buffer)
       this.xfF32 = new Float32Array(this.xfWords.buffer, this.xfWords.byteOffset, this.xfWords.length);
-    // Las filas 0x000 (matrices) y 0x400 (normales) el shader solo las lee como uniforms: no se suben a la textura
+    // Las filas 0x000 (matrices), 0x400 (normales) y 0x1000 (registros) el shader solo las lee como uniforms: no se suben a la textura
     // (eran casi todas las ~770 subidas por campo de RE4). Las demás, en tramos de filas seguidas.
-    const t = d & ~0x11;
+    const t = d & 0xFFEE;
     if (!t) return;
     gl.activeTexture(gl.TEXTURE8); gl.bindTexture(gl.TEXTURE_2D, this.xfTex);
     for (let r = 0; r < 17; r++) if (t & (1 << r)) {
@@ -761,21 +780,24 @@ void main(){
     if (!data || unit.w * unit.h !== data.length) return this.white;
     const lv = unit.levels, nl = lv ? lv.length : 1;
     let e = this.texByData.get(data);
-    if (!e || e.nl !== nl) {
-      if (e) gl.deleteTexture(e.t);
+    if (e && e.nl !== nl) { gl.deleteTexture(e.t); this.invalidateUnits(); this.texByData.delete(data); e = undefined; }
+    if (!e || e.ver !== unit.ver) {
+      const nueva = !e;
       this.invalidateUnits();
-      const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+      if (nueva) {
+        e = { t: gl.createTexture(), bytes: 0, used: this.frame, nl, ver: 0 };
+        gl.bindTexture(gl.TEXTURE_2D, e.t);
+        // Tamaño y niveles fijos: el driver reserva una vez y las texturas animadas solo cambian el contenido
+        gl.texStorage2D(gl.TEXTURE_2D, nl, gl.RGBA8, unit.w, unit.h);
+        this.texByData.set(data, e);
+      } else gl.bindTexture(gl.TEXTURE_2D, e.t);
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-      let bytes = 0;
+      e.bytes = 0; e.ver = unit.ver;
       for (let l = 0; l < nl; l++) {
         const L = l === 0 ? { w: unit.w, h: unit.h, data } : lv[l];
-        gl.texImage2D(gl.TEXTURE_2D, l, gl.RGBA8, L.w, L.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(L.data.buffer, L.data.byteOffset, L.data.length * 4));
-        bytes += L.data.length * 4;
+        gl.texSubImage2D(gl.TEXTURE_2D, l, 0, 0, L.w, L.h, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(L.data.buffer, L.data.byteOffset, L.data.length * 4));
+        e.bytes += L.data.length * 4;
       }
-      // Sin esto una textura con menos niveles que la cadena completa estaría "incompleta" con filtro de mipmap
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, nl - 1);
-      e = { t, bytes, used: this.frame, nl };
-      this.texByData.set(data, e);
     }
     e.used = this.frame;
     return e.t;
@@ -842,10 +864,10 @@ void main(){
     if (gs.fbo !== this.fbo || gs.vw !== vw || gs.vh !== vh) { this.bindEfb(); gs.fbo = this.fbo; gs.vw = vw; gs.vh = vh; }
     if (gs.prog !== p.prog) { gl.useProgram(p.prog); gs.prog = p.prog; }
     // Uniforms: viven en cada programa, así que se recuerdan en él (no los cambia nadie más)
-    if (!sameInts(p.lR, cur.R)) { gl.uniform1iv(p.uR, cur.R); p.lR = Array.from(cur.R); }
-    if (!sameInts(p.lK, cur.K)) { gl.uniform1iv(p.uK, cur.K); p.lK = Array.from(cur.K); }
+    if (!sameInts(p.lR, cur.R)) { gl.uniform1iv(p.uR, cur.R); p.lR = keepInts(p.lR, cur.R); }
+    if (!sameInts(p.lK, cur.K)) { gl.uniform1iv(p.uK, cur.K); p.lK = keepInts(p.lK, cur.K); }
     if (p.lHw !== this.W || p.lHh !== this.H) { gl.uniform2f(p.uHalf, this.W / 2, this.H / 2); p.lHw = this.W; p.lHh = this.H; }
-    if (p.uIM && cur.IM && !sameInts(p.lIM, cur.IM)) { gl.uniform1fv(p.uIM, cur.IM); p.lIM = Array.from(cur.IM); }
+    if (p.uIM && cur.IM && !sameInts(p.lIM, cur.IM)) { gl.uniform1fv(p.uIM, cur.IM); p.lIM = keepInts(p.lIM, cur.IM); }
     if (p.uFog && cur.fog) {
       // El centro del ajuste de rango pasa a píxeles de gl_FragCoord (EFB a escala S); el paso entre muestras, 32·S
       const f = cur.fog, fr = f.length > 6 ? [1, (f[6] - 342 - cur.scOffX) * S, 1 / (32 * S)] : [0, 0, 0];
@@ -860,7 +882,7 @@ void main(){
     if (U && p.uberU !== U) {
       // Configuración del TEV para el shader universal (solo cuando cambia)
       p.uberU = U;
-      gl.uniform4uiv(p.uSt, U.st); gl.uniform1i(p.uN, U.n); gl.uniform4iv(p.uSw, U.sw); gl.uniform1i(p.uProj, U.proj); gl.uniform4iv(p.uPE, U.pe);
+      gl.uniform4uiv(p.uSt, U.st, 0, U.n * 4); gl.uniform4iv(p.uSw, U.sw);
     }
     const ut = this.unitTex, ts = this.flushTex || (this.flushTex = []);
     // Primero se crean/suben todas las texturas y después se enlazan: subir una textura nueva la enlaza en la unidad
@@ -873,9 +895,10 @@ void main(){
       if (this.unitSmp[m] !== smp) { gl.bindSampler(m, smp); this.unitSmp[m] = smp; }
     }
     if (U) {
-      // El shader universal declara las 8 unidades: las que no usa esta configuración, con la textura blanca
-      // (así nunca queda enlazada la Z entera de una copia ni el propio EFB)
-      for (let m = 0; m < 8; m++) if (!U.maps.includes(m) && ut[m] !== this.white) {
+      // El shader universal declara las 8 unidades. En las que no usa esta configuración vale cualquier textura de color
+      // normal, como la del dibujo anterior; solo si no se sabe qué hay (null: pudo quedar la Z entera de una copia o el
+      // propio EFB) se pone la blanca. Ponerla siempre era un tercio de las llamadas a WebGL.
+      for (let m = 0; m < 8; m++) if (ut[m] === null) {
         if (gs.unit !== m) { gl.activeTexture(gl.TEXTURE0 + m); gs.unit = m; }
         gl.bindTexture(gl.TEXTURE_2D, this.white); ut[m] = this.white;
         if (this.unitSmp[m] !== null) { gl.bindSampler(m, null); this.unitSmp[m] = null; }
@@ -887,7 +910,7 @@ void main(){
       const lb = this.flushLB || (this.flushLB = new Float32Array(8));
       lb.fill(0);
       for (let i = 0; i < cur.tex.length; i += 2) { const u = cur.tex[i + 1]; if (!u.gpuTex && u.levels && u.levels.length > 1) lb[cur.tex[i]] = u.lodBias || 0; }
-      if (!sameInts(p.lLB, lb)) { gl.uniform1fv(p.uLB, lb); p.lLB = Array.from(lb); }
+      if (!sameInts(p.lLB, lb)) { gl.uniform1fv(p.uLB, lb); p.lLB = keepInts(p.lLB, lb); }
     }
     // Scissor
     const sc = cur.sc, sx = sc.x0 * S, sy = sc.y0 * S, sw = Math.max(0, sc.x1 - sc.x0 + 1) * S, sh = Math.max(0, sc.y1 - sc.y0 + 1) * S;
@@ -911,7 +934,6 @@ void main(){
       this.glBlend(gl.FUNC_ADD, sf === 6 ? dA1 : sf === 7 ? dA0 : BLEND_SRC[sf], df === 6 ? dA1 : df === 7 ? dA0 : BLEND_DST[df]);
     } else this.glBlend(0, 0, 0);
 
-    let draw;
     if (raw) {
       this.syncXf();
       if (!this.xfBound) {                               // la unidad 8 es solo de la memoria XF: se enlaza una vez
@@ -919,6 +941,7 @@ void main(){
         this.xfBound = true;
       }
       if (p.lSx !== cur.scOffX || p.lSy !== cur.scOffY) { gl.uniform2f(p.uScOff, cur.scOffX, cur.scOffY); p.lSx = cur.scOffX; p.lSy = cur.scOffY; }
+      if (p.xrVer !== this.xrVer) { p.xrVer = this.xrVer; if (p.uXR) gl.uniform4uiv(p.uXR, this.xfWords, 0x1000, 96); }
       if (p.mtxVer !== this.mtxVer) {
         // Matrices de posición/textura y normales como uniforms: se indexan por vértice, y leerlas de la textura XF
         // con un índice por vértice fallaba en gráficas Intel (modelos con varias matrices salían en "rayos")
@@ -936,13 +959,11 @@ void main(){
       if (gs.vbo !== this.rawVbo) { gl.bindBuffer(gl.ARRAY_BUFFER, this.rawVbo); gs.vbo = this.rawVbo; }
       gl.bufferData(gl.ARRAY_BUFFER, this.rawVerts.subarray(0, nr * RAW_FLOATS), gl.STREAM_DRAW);
       gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, this.rawIdx.subarray(0, n), gl.STREAM_DRAW);
-      draw = () => gl.drawElements(gl.TRIANGLES, n, gl.UNSIGNED_INT, 0);
     } else {
       if (gs.cull !== false) { gl.disable(gl.CULL_FACE); gs.cull = false; }
       if (gs.vao !== this.vao) { gl.bindVertexArray(this.vao); gs.vao = this.vao; }
       if (gs.vbo !== this.vbo) { gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo); gs.vbo = this.vbo; }
       gl.bufferData(gl.ARRAY_BUFFER, this.verts.subarray(0, n * HW_FLOATS), gl.STREAM_DRAW);
-      draw = () => gl.drawArrays(gl.TRIANGLES, 0, n);
     }
     if (p.lCA !== -1) { gl.uniform1f(p.uConstA, -1); p.lCA = -1; }
     const col = cur.colUpd || cur.alpUpd;
@@ -950,7 +971,7 @@ void main(){
       // Primera pasada de la Z temprana: solo el adjunto de la Z entera y la profundidad, sin prueba alfa
       gl.uniform1i(p.uZPre, 1); p.lZP = 1;
       if (col) { this.glDrawBuffers(false, true); this.glColorMask(true, true); }
-      draw();
+      this.drawBatch(raw, n);
       if (col) {
         gl.uniform1i(p.uZPre, 0); p.lZP = 0;
         this.glDrawBuffers(true, false); this.glColorMask(!!cur.colUpd, !!cur.alpUpd);
@@ -958,17 +979,22 @@ void main(){
       }
     } else if (p.lZP !== 0) { gl.uniform1i(p.uZPre, 0); p.lZP = 0; }
     if (cur.constA >= 0) this.glColorMask(!!cur.colUpd, false);
-    if (!cur.zPre || col) draw();
+    if (!cur.zPre || col) this.drawBatch(raw, n);
     if (cur.constA >= 0) {
       // Misma geometría y prueba alfa; solo escribe la alfa constante donde pintó la primera pasada
       gl.uniform1f(p.uConstA, cur.constA); p.lCA = cur.constA;
       this.glColorMask(false, true); this.glBlend(0, 0, 0); this.glDepthMask(false);
       this.glDrawBuffers(true, false);
       if (cur.zEn && cur.zUpd) this.glDepthFunc(gl.EQUAL);
-      draw();
+      this.drawBatch(raw, n);
     }
     this.draws++;
     if (this.onFlush) this.onFlush(cur, n);                // depuración (modo comparación por dibujo)
+  }
+
+  drawBatch(raw, n) {
+    const gl = this.gl;
+    if (raw) gl.drawElements(gl.TRIANGLES, n, gl.UNSIGNED_INT, 0); else gl.drawArrays(gl.TRIANGLES, 0, n);
   }
 
   /* Borrado de un rectángulo del EFB (copia con "clear"). */
@@ -1004,7 +1030,8 @@ void main(){
   readDepth(zbuf, y0, h) {
     this.gsOk = false;                                  // toca el estado de GL: flush() lo vuelve a poner
     this.flush(); this.gsOk = false;
-    const gl = this.gl, tmp = new Uint32Array(this.W * h * 4);
+    const gl = this.gl, need = this.W * h * 4;
+    const tmp = this.depthTmp && this.depthTmp.length === need ? this.depthTmp : (this.depthTmp = new Uint32Array(need));
     if (this.S > 1) this.downsample(1, y0, h);
     else { gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo); gl.readBuffer(gl.COLOR_ATTACHMENT1); }
     gl.readPixels(0, y0, this.W, h, gl.RGBA_INTEGER, gl.UNSIGNED_INT, tmp);
@@ -1072,9 +1099,7 @@ void main(){
    * (cuantización del formato, intensidad, canal elegido, media 2×2) y se queda en una textura de la GPU.
    * gpu.js la usa directamente si el juego la lee con el mismo formato y tamaño; si no, la "materializa"
    * en la RAM (lectura + codificación) y sigue el camino normal. */
-  copyProgram() {
-    this.gsOk = false;                                  // toca el estado de GL: flush() lo vuelve a poner
-    if (this.cpProg !== undefined) return this.cpProg;
+  linkCopyProgram() {
     const gl = this.gl;
     const vs = "#version 300 es\nconst vec2 P[4]=vec2[](vec2(-1,-1),vec2(1,-1),vec2(-1,1),vec2(1,1));void main(){gl_Position=vec4(P[gl_VertexID],0.0,1.0);}";
     const fs = `#version 300 es
@@ -1103,16 +1128,22 @@ void main(){
     else{int a=c.a>>5;r=ivec4((c.rgb>>4)*17,(a<<5)|(a<<2)|(a>>1));}}
   else r=c;
   o=vec4(r)/255.0;}`;
-    const p = this.cpProg = (() => {
-      const v = this.compile(gl.VERTEX_SHADER, vs), f = v && this.compile(gl.FRAGMENT_SHADER, fs);
-      if (!f) { console.warn("GX GPU: shader de copias", this.error); return null; }
-      const prog = gl.createProgram(); gl.attachShader(prog, v); gl.attachShader(prog, f); gl.linkProgram(prog);
-      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return null;
-      const u = {}; for (const n of ["uC", "uZ", "uOrg", "uHalf", "uZsrc", "uAlpha", "uFmt", "uInt", "uLayout", "uSc"]) u[n] = gl.getUniformLocation(prog, n);
-      gl.useProgram(prog); gl.uniform1i(u.uC, 0); gl.uniform1i(u.uZ, 1);
-      return { prog, u };
-    })();
-    return p;
+    const mk = (type, src) => { const sh = gl.createShader(type); gl.shaderSource(sh, src); gl.compileShader(sh); return sh; };
+    const v = mk(gl.VERTEX_SHADER, vs), f = mk(gl.FRAGMENT_SHADER, fs), prog = gl.createProgram();
+    gl.attachShader(prog, v); gl.attachShader(prog, f); gl.linkProgram(prog);          // sin preguntar aún: preguntar espera
+    return { prog, v, f };
+  }
+  /* Programa de las copias, enlazado en segundo plano desde init(); null si no compila. */
+  copyProgram() {
+    if (this.cpProg !== undefined) return this.cpProg;
+    this.gsOk = false;                                  // toca el estado de GL: flush() lo vuelve a poner
+    const gl = this.gl, { prog, v, f } = this.cpLink, ok = gl.getProgramParameter(prog, gl.LINK_STATUS);
+    if (!ok) console.warn("GX GPU: shader de copias", gl.getShaderInfoLog(f) || gl.getProgramInfoLog(prog));
+    gl.deleteShader(v); gl.deleteShader(f); this.cpLink = null;
+    if (!ok) { gl.deleteProgram(prog); return (this.cpProg = null); }
+    const u = {}; for (const n of ["uC", "uZ", "uOrg", "uHalf", "uZsrc", "uAlpha", "uFmt", "uInt", "uLayout", "uSc"]) u[n] = gl.getUniformLocation(prog, n);
+    gl.useProgram(prog); gl.uniform1i(u.uC, 0); gl.uniform1i(u.uZ, 1);
+    return (this.cpProg = { prog, u });
   }
 
   /* Copia a la textura de `dst` (ow×oh ya escalada). Devuelve la entrada o null si no se pudo. */
@@ -1166,6 +1197,7 @@ void main(){
     this.gsOk = false;                                  // toca el estado de GL: flush() lo vuelve a poner
     const e = this.copies.get(dst);
     if (e) {
+      this.invalidateUnits();
       this.gl.deleteTexture(e.tex); this.gl.deleteFramebuffer(e.fbo); this.copies.delete(dst);
       if (e.crops) for (const c of e.crops.values()) { this.gl.deleteTexture(c.tex); this.gl.deleteFramebuffer(c.fbo); }
     }
@@ -1205,7 +1237,9 @@ void main(){
     this.frame++;
     if ((this.frame & 63) !== 0) return;
     const gl = this.gl;
-    for (const [k, e] of this.texByData) if (this.frame - e.used > 120) { gl.deleteTexture(e.t); this.texByData.delete(k); }
+    let any = false;
+    for (const [k, e] of this.texByData) if (this.frame - e.used > 120) { gl.deleteTexture(e.t); this.texByData.delete(k); any = true; }
+    if (any) this.invalidateUnits();
   }
 
   /* Olvida qué textura/sampler hay en cada unidad (tras enlazar texturas fuera de flush). */

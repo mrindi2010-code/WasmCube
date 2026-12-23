@@ -94,6 +94,10 @@ con doble clic (`file://`). Licencia MIT.
 - **Cargar, reiniciar y los estados pasan por `_exclusive`** (`emulator.js`), de uno en uno. No llames a `loadIso`,
   `reset`, `saveState` o `loadState` desde dentro de otra de ellas: se esperarían para siempre. Usa las versiones con `_`.
 - **`idbPut` devuelve `false` si no se guardó** (disco lleno, modo privado). Compruébalo antes de decir "guardado".
+- **`writeBp` y `writeXfBlock` se saltan las escrituras repetidas.** Si `prepareDrawState` pasa a depender de un registro
+  nuevo, añádelo a `BP_DRAW` o `XF_DRAW_LIST` (`gpu.js`) y, si cambia la configuración del TEV, a la clave de `tevConfig`.
+  Lo que cambie texturas sin pasar por registros debe subir `texGen`. `tests/gxstate.test.js` compara los triángulos y su
+  estado con los de rehacerlo todo en cada comando.
 - **Prueba también desde `file://`.** Ahí el AudioWorklet no carga desde `blob:`, por eso existe el respaldo `data:`.
 
 ## Estado y pendientes (versión 1.3.0)

@@ -98,6 +98,19 @@ function gxSample(tx, s, t, T) {
 /* Vista flotante de 32 bits para leer flotantes empaquetados de los registros */
 const GX_F32 = (() => { const f32 = new Float32Array(1); return { f32, u32: new Uint32Array(f32.buffer) }; })();
 
+/* Registros BP de los que depende el estado de dibujo (prepareDrawState): etapas del TEV, texturas, indirectas, scissor,
+ * Z, mezcla y niebla. Los demás (copias del EFB, color de borrado, tamaño de línea, escalas SU…) no obligan a cortar el
+ * lote ni a rehacer el estado. 0x45, 0x47, 0x48, 0x52, 0x65, 0x66 y 0xE0-0xE7 tienen su propio tratamiento en writeBp. */
+const BP_DRAW = new Uint8Array(256);
+for (const [a, b] of [[0x00, 0x00], [0x06, 0x0E], [0x10, 0x21], [0x25, 0x2F], [0x40, 0x43], [0x59, 0x59], [0x80, 0xBF], [0xC0, 0xDF], [0xE8, 0xF3], [0xF6, 0xFD]])
+  for (let r = a; r <= b; r++) BP_DRAW[r] = 1;
+const BP_DRAW_LIST = [...BP_DRAW.keys()].filter(r => BP_DRAW[r] === 1);
+/* Registros XF de los que depende: nº de canales, control de los canales y nº/tipo de coordenadas de textura.
+ * Matrices, viewport, proyección, luces y materiales se leen al transformar cada vértice. */
+const XF_DRAW_LIST = [0x1009, 0x100E, 0x100F, 0x1010, 0x1011, 0x103F, 0x1040, 0x1041, 0x1042, 0x1043, 0x1044, 0x1045, 0x1046, 0x1047];
+const XF_DRAW = new Uint8Array(0x1100);
+for (const a of XF_DRAW_LIST) XF_DRAW[a] = 1;
+
 class FlipperWebGL2 {
   constructor(canvas, bus) {
     this.canvas = canvas; this.bus = bus; this.bus.gx = this;
@@ -143,7 +156,7 @@ class FlipperWebGL2 {
    * pierden, igual que al cargar un estado: el juego los vuelve a dibujar en los siguientes frames. */
   rebuildGl() {
     const mode = this.lostMode || this.renderMode, scale = this.lostScale || (this.hw ? this.hw.S : 1), wasGpu = this.renderMode === "gpu";
-    this.lostMode = null; this.lostScale = 0;
+    this.lostMode = null; this.lostScale = 0; this.shown = null;
     this.hw = null; this.renderMode = "soft"; this.drawState = null; this.stateDirty = true;
     this.peekCRows.fill(-1); this.peekZRows.fill(-1); this.copiesSinceShow = 1;
     for (const u of this.texUnits) u.gpuTex = null;
@@ -158,6 +171,7 @@ class FlipperWebGL2 {
   afterStateLoad() {
     this.layoutCache = new Map(); this.layoutByVat = new Array(8).fill(null); this.texCache = new Map(); this.texCacheBytes = 0;
     this.stateDirty = true; this.drawState = null; this.xfbInfo = null; this.dlDepth = 0;
+    this.snapOk = false; this.texGen++; this.tmemGen++; this.shown = null;
     if (this.hw) { this.hw.nv = this.hw.nr = this.hw.ni = 0; this.hw.cur = null; this.hw.xfDirty = 0x1FFFF; this.hw.xfWords = this.xf; for (const d of [...this.hw.copies.keys()]) this.hw.dropCopy(d); }
   }
 
@@ -175,11 +189,18 @@ class FlipperWebGL2 {
     this.xfbInfo = null; this.frameNo = 1;
     this.efbCopies = 0; this.skipEvery = this.skipEvery || 0; this.skipRaster = false;
     this.presented = 0; this.xfbGen = new Map(); this.shownKey = -1; this.peStall = 0;
+    this.shown = null; this.forcePresent = false;
     this.modeLabel = "WebGL2 640×480 (Listo)";
     this.dlDepth = 0;
     this.stateDirty = true; this.drawState = null; this.scOffX = 0; this.scOffY = 0;
+    if (this.hw) this.hw.xfDirty = 0x1FFFF;                // la XF se ha puesto a cero sin pasar por writeXf
+    // Evitar trabajo repetido entre dibujos: registros con los que se calculó drawState, configuraciones de TEV ya
+    // descifradas y versiones de las texturas de la GPU/RAM (texGen) y de la TMEM (tmemGen, tlutHashes)
+    this.snapOk = false; this.bpSnap = new Uint32Array(256); this.xfSnap = new Uint32Array(XF_DRAW_LIST.length); this.snapFrame = -1; this.snapTexGen = -1;
+    this.cfgCache = new Map(); this.cfgRegs = new Uint32Array(96); this._tmpT = new Int32Array(4);
+    this.texGen = (this.texGen | 0) + 1; this.tmemGen = (this.tmemGen | 0) + 1; this.tlutHashes = new Map(); this.tlutHashGen = -1;
     if (this.gpuVertices === undefined) this.gpuVertices = true;  // transformación e iluminación de vértices en la GPU (modo gpu)
-    this.texUnits = Array.from({ length: 8 }, () => ({ w: 1, h: 1, data: new Uint32Array([0xFFFFFFFF]), ws: 0, wt: 0, lin: 0, mw: 0, mh: 0, minF: 0, minLod: 0, maxLod: 0, levels: null }));
+    this.texUnits = Array.from({ length: 8 }, () => ({ w: 1, h: 1, data: new Uint32Array([0xFFFFFFFF]), ws: 0, wt: 0, lin: 0, mw: 0, mh: 0, minF: 0, minLod: 0, maxLod: 0, levels: null, ver: 0, memo: null }));
     this._va = new Float64Array(64); this._lit = new Float64Array(4);
     this._cvSrc = null; this._cv = null;                 // DataView del último buffer de comandos (drawPrimitive)
   }
@@ -201,7 +222,7 @@ class FlipperWebGL2 {
       if (this.renderMode === "gpu" && mode === "soft") this.hw.readColor(this.efb, 0, this.efbH);
       this.hw.restoreDefault();
     }
-    this.renderMode = mode; this.stateDirty = true;
+    this.renderMode = mode; this.stateDirty = true; this.snapOk = false; this.texGen++;
     this.cmp = mode === "compare" ? { frames: 0, bad: 0, last: 0, worst: 0, buf: new Uint8ClampedArray(this.efb.length) } : null;
     return mode;
   }
@@ -305,7 +326,7 @@ class FlipperWebGL2 {
         if (pos + 4 > end) return start;
         const hdr = rdU32(m, pos), n = ((hdr >>> 16) & 0xF) + 1, addr = hdr & 0xFFFF;
         if (pos + 4 + n * 4 > end) return start;
-        for (let i = 0; i < n; i++) this.writeXf(addr + i, rdU32(m, pos + 4 + i * 4));
+        this.writeXfBlock(addr, m, pos + 4, n);
         pos += 4 + n * 4; continue;
       }
       if (cmd === 0x20 || cmd === 0x28 || cmd === 0x30 || cmd === 0x38) {   // XF indexado (matrices/luces)
@@ -367,27 +388,41 @@ class FlipperWebGL2 {
     this.cp[reg] = val >>> 0;
     if (reg >= 0x50 && reg < 0xA0) this.layoutByVat.fill(null);  // VCD / VAT (layoutCache va por clave: se conserva)
   }
-  writeXf(addr, val) {
-    if (this.hw !== null && addr < 0x1100) {
-      if (this.hw.nr) this.hw.flush();                                    // el lote crudo pendiente usa la XF de antes
-      this.hw.xfDirty |= 1 << (addr >>> 8);
+  /* Escribe `n` palabras de la XF desde m[pos]. Los juegos reenvían matrices, luces y materiales aunque no cambien:
+   * solo una palabra distinta corta el lote de vértices crudos (que usa la XF al dibujarse) y marca su fila. */
+  writeXfBlock(addr, m, pos, n) {
+    const xf = this.xf, hw = this.hw;
+    if (hw !== null && hw.multi) hw.flush();
+    for (let i = 0; i < n; i++, addr++, pos += 4) {
+      if (addr >= 0x1100) return;
+      const val = ((m[pos] << 24) | (m[pos + 1] << 16) | (m[pos + 2] << 8) | m[pos + 3]) >>> 0;
+      if (xf[addr] === val) continue;
+      if (hw !== null) { if (hw.nr !== 0) hw.flush(); hw.xfDirty |= 1 << (addr >>> 8); }
+      xf[addr] = val;
+      if (XF_DRAW[addr] === 1) this.stateDirty = true;
     }
-    if (addr < this.xf.length) this.xf[addr] = val >>> 0;
-    if (addr >= 0x1000) this.stateDirty = true;
   }
   loadIndexedXf(n, v) {
     const idx = v >>> 16, size = ((v >>> 12) & 0xF) + 1, addr = v & 0xFFF;
     const base = (this.cp[0xAC + n] & 0x01FFFFFF) >>> 0, stride = this.cp[0xBC + n] & 0xFFFF;
     const src = base + idx * stride, mem = this.bus.mem8;
     if (src + size * 4 > MEM1_SIZE) return;
-    for (let i = 0; i < size; i++) this.writeXf(addr + i, rdU32(mem, src + i * 4));
+    this.writeXfBlock(addr, mem, src, size);
   }
 
   writeBp(v) {
-    if (this.hw !== null && (this.hw.nv || this.hw.ni)) this.hw.flush();                       // el lote pendiente usa el estado de antes
+    const hw = this.hw;
+    // Lotes de varias pasadas (Z temprana, alfa constante): no se juntan con los dibujos siguientes, cambiaría el resultado
+    if (hw !== null && hw.multi) hw.flush();
     const reg = v >>> 24; let val = v & 0xFFFFFF;
     if (reg === 0xFE) { this.bpMask = val; return; }                          // máscara para la siguiente escritura
     if (this.bpMask !== 0xFFFFFF) { val = (this.bp[reg] & ~this.bpMask) | (val & this.bpMask); this.bpMask = 0xFFFFFF; }
+    if (BP_DRAW[reg] === 1) {
+      // El SDK reescribe el material entero en cada objeto: si el valor es el mismo no hay nada que rehacer. Si cambia,
+      // el lote pendiente se pinta en prepareDrawState (ya lleva capturado su estado), y solo si se vuelve a dibujar.
+      if (this.bp[reg] !== val) { this.bp[reg] = val; this.stateDirty = true; }
+      return;
+    }
     this.bp[reg] = val;
     switch (reg) {
       case 0x45: if ((val & 0xFF) === 2) this.bus.peSignalFinish(); return;   // draw done
@@ -397,16 +432,17 @@ class FlipperWebGL2 {
       case 0x50: this.clearColor = ((this.clearColor & 0xFF0000FF) | ((val & 0xFF) << 16) | (val & 0xFF00)) >>> 0; return; // G,B
       case 0x51: this.clearZ = val & ZMAX; return;
       case 0x52: this.efbCopy(val); return;
-      case 0x65: this.loadTlut(); break;
+      case 0x65: this.loadTlut(); this.texGen++; this.stateDirty = true; return;
+      case 0x66: this.texGen++; this.stateDirty = true; return;                // invalidar la caché de texturas
     }
     if (reg >= 0xE0 && reg <= 0xE7) {                                          // registros de color del TEV / constantes
       const i = ((reg - 0xE0) >> 1) * 4, konst = (val >>> 23) & 1, lo = s11(val), hi = s11(val >>> 12);
-      const dst = konst ? this.konst : this.tevReg;
-      if (konst) { if (reg & 1) { dst[i + 2] = val & 255; dst[i + 1] = (val >>> 12) & 255; } else { dst[i] = val & 255; dst[i + 3] = (val >>> 12) & 255; } }
-      else if (reg & 1) { dst[i + 2] = lo; dst[i + 1] = hi; } else { dst[i] = lo; dst[i + 3] = hi; }
-      return;                                                                   // valores leídos en vivo: no recompila
+      const dst = konst ? this.konst : this.tevReg, a = i + (reg & 1 ? 2 : 0), b = i + (reg & 1 ? 1 : 3);
+      const va = konst ? val & 255 : lo, vb = konst ? (val >>> 12) & 255 : hi;
+      if (dst[a] === va && dst[b] === vb) return;
+      if (hw !== null && (hw.nv || hw.ni)) hw.flush();                         // el lote pendiente los lee al dibujarse
+      dst[a] = va; dst[b] = vb;                                                // valores leídos en vivo: no recompila
     }
-    this.stateDirty = true;
   }
 
   /* BP 0x64/0x65: copia una paleta de RAM a la TMEM. */
@@ -415,7 +451,7 @@ class FlipperWebGL2 {
     const len = ((this.bp[0x65] >>> 10) & 0x7FF) * 32, mem = this.bus.mem8;
     if (!mem || !len) return;
     const n = Math.min(len, MEM1_SIZE - src, this.tmem.length - dst);
-    if (n > 0) this.tmem.set(mem.subarray(src, src + n), dst);
+    if (n > 0) { this.tmem.set(mem.subarray(src, src + n), dst); this.tmemGen++; }
   }
 
   /* ---------------- Vértices ---------------- */
@@ -744,8 +780,90 @@ class FlipperWebGL2 {
 
 
   /* ---------------- Estado de dibujo (TEV, texturas, PE) ---------------- */
+  /* ¿Los registros son los mismos con los que se calculó drawState? (se cambiaron y volvieron a su valor sin dibujar) */
+  sameDrawRegs() {
+    if (!this.snapOk || this.snapFrame !== this.frameNo || this.snapTexGen !== this.texGen) return false;
+    const bp = this.bp, a = this.bpSnap, xf = this.xf, b = this.xfSnap, L = BP_DRAW_LIST, X = XF_DRAW_LIST;
+    for (let i = 0; i < L.length; i++) { const r = L[i]; if (bp[r] !== a[r]) return false; }
+    for (let i = 0; i < X.length; i++) if (xf[X[i]] !== b[i]) return false;
+    return true;
+  }
   prepareDrawState() {
     this.stateDirty = false;
+    if (this.sameDrawRegs()) return;
+    const bp = this.bp;
+    const { stages, coordProj, swaps, pe, key, maps, numTexGens, numColorChans, anyLighting } = this.tevConfig();
+    const hw = this.useHw ? this.hw : null, soft = !hw || this.renderMode === "compare";
+    let raster = null;
+    if (soft) {
+      raster = this.rasterCache.get(key);
+      if (raster === undefined) {
+        if (this.rasterCache.size > 4000) this.rasterCache.clear();
+        raster = this.compileRaster(stages, coordProj, swaps, pe);
+        this.rasterCache.set(key, raster);
+      }
+    }
+    if (hw) hw.flush();
+    for (let i = 0; i < maps.length; i++) this.bindTexture(maps[i]);
+    // Scissor (con el desplazamiento de 342 del hardware) y su offset
+    const sc0 = bp[0x20], sc1 = bp[0x21], off = bp[0x59];
+    this.scOffX = off ? (off & 0x3FF) * 2 - 342 : 0; this.scOffY = off ? ((off >>> 10) & 0x3FF) * 2 - 342 : 0;
+    let sx0 = 0, sy0 = 0, sx1 = this.efbW - 1, sy1 = this.efbH - 1;
+    if (sc0 || sc1) {
+      sx0 = Math.max(0, ((sc0 >>> 12) & 0x7FF) - 342 - this.scOffX); sy0 = Math.max(0, (sc0 & 0x7FF) - 342 - this.scOffY);
+      sx1 = Math.min(this.efbW - 1, ((sc1 >>> 12) & 0x7FF) - 342 - this.scOffX); sy1 = Math.min(this.efbH - 1, (sc1 & 0x7FF) - 342 - this.scOffY);
+    }
+    const S = { efb: this.efb32, zb: this.zbuf, W: this.efbW, R: this.tevReg, K: this.konst, tex: this.texUnits, T: this._tmpT,
+      x0: sx0, y0: sy0, x1: sx1, y1: sy1, pixels: 0 };
+    let hwOk = false;
+    if (hw) {
+      const blend = pe.blend, zEn = pe.zmode & 1;
+      const writes = ((blend >>> 3) & 1) || ((blend >>> 4) & 1) || (zEn && ((pe.zmode >>> 4) & 1));
+      hwOk = !!writes && hw.setState(key, stages, coordProj, swaps, pe, this.texUnits, S, this.tevReg, this.konst,
+        this.gpuVertices && this.renderMode === "gpu", (bp[0x00] >>> 14) & 3, this.scOffX, this.scOffY);
+      if (hwOk && pe.ind) hw.cur.IM = this.indMatrices();
+      if (hwOk && pe.fog) hw.cur.fog = this.fogParams();
+    }
+    this.drawState = {
+      raster, hwOk, hwRaw: hwOk && hw.cur.raw, drawable: hw ? hwOk : !!raster, numTexGens, numColorChans, anyLighting, cull: (bp[0x00] >>> 14) & 3, S
+    };
+    // Con un dibujo saltado (shader aún compilándose) no se guarda la foto: hay que volver a intentarlo
+    this.snapOk = !hw || hwOk;
+    if (this.snapOk) {
+      this.bpSnap.set(bp); this.snapFrame = this.frameNo; this.snapTexGen = this.texGen;
+      for (let i = 0; i < XF_DRAW_LIST.length; i++) this.xfSnap[i] = this.xf[XF_DRAW_LIST[i]];
+    }
+  }
+
+  /* Configuración del TEV, la prueba alfa, la mezcla y la niebla a partir de los registros. Descifrarla y formar su clave
+   * costaba más que el propio dibujo; se guarda por el valor de los registros de los que depende (se comparan todos: la
+   * suma solo elige la entrada). */
+  tevConfig() {
+    const bp = this.bp, xr = this.xf, r = this.cfgRegs, ns = ((bp[0x00] >>> 10) & 15) + 1;
+    let n = 0;
+    r[n++] = bp[0x00] & 0x73C00;                                                // etapas TEV e indirectas
+    r[n++] = bp[0xF3]; r[n++] = bp[0x40]; r[n++] = bp[0x41]; r[n++] = bp[0x42]; r[n++] = bp[0x43];
+    r[n++] = bp[0xF1] & 0xF00000; r[n++] = bp[0xE8] & 0x400; r[n++] = bp[0x25]; r[n++] = bp[0x26]; r[n++] = bp[0x27];
+    r[n++] = xr[0x1009]; r[n++] = xr[0x103F];
+    r[n++] = (xr[0x100E] | xr[0x1010]) & 2; r[n++] = (xr[0x100F] | xr[0x1011]) & 2;
+    let proj = 0;
+    for (let c = 0; c < 8; c++) { proj |= ((xr[0x1040 + c] >>> 1) & 1) << c; r[n++] = bp[0xF6 + c]; }
+    r[n++] = proj;
+    for (let s = 0; s < ns; s++) { r[n++] = bp[0xC0 + s * 2]; r[n++] = bp[0xC1 + s * 2]; r[n++] = bp[0x10 + s]; if (!(s & 1)) r[n++] = bp[0x28 + (s >> 1)]; }
+    let h = n;
+    for (let i = 0; i < n; i++) { h = Math.imul(h ^ r[i], 0x01000193); h ^= h >>> 15; }
+    const e = this.cfgCache.get(h);
+    if (e !== undefined && e.regs.length === n) {
+      let i = 0; const q = e.regs;
+      while (i < n && q[i] === r[i]) i++;
+      if (i === n) return e.cfg;
+    }
+    if (this.cfgCache.size > 4000) this.cfgCache.clear();
+    const cfg = this.decodeTevConfig();
+    this.cfgCache.set(h, { regs: r.slice(0, n), cfg });
+    return cfg;
+  }
+  decodeTevConfig() {
     const bp = this.bp, xr = this.xf;
     const nStages = ((bp[0x00] >>> 10) & 15) + 1;
     const numTexGens = xr[0x103F] & 15, numColorChans = Math.min(2, xr[0x1009] & 3);
@@ -803,40 +921,7 @@ class FlipperWebGL2 {
     }
     const key = JSON.stringify([stages.map(s => [s.cenv, s.aenv, s.usesTex ? s.map : -1, s.usesTex ? s.coord : -1, s.usesRas ? s.chan : -1, s.kc, s.ka]),
       coordProj, swaps, pe]);
-    const hw = this.useHw ? this.hw : null, soft = !hw || this.renderMode === "compare";
-    let raster = null;
-    if (soft) {
-      raster = this.rasterCache.get(key);
-      if (raster === undefined) {
-        if (this.rasterCache.size > 4000) this.rasterCache.clear();
-        raster = this.compileRaster(stages, coordProj, swaps, pe);
-        this.rasterCache.set(key, raster);
-      }
-    }
-    if (hw) hw.flush();
-    for (const m of usedMaps) this.bindTexture(m);
-    // Scissor (con el desplazamiento de 342 del hardware) y su offset
-    const sc0 = bp[0x20], sc1 = bp[0x21], off = bp[0x59];
-    this.scOffX = off ? (off & 0x3FF) * 2 - 342 : 0; this.scOffY = off ? ((off >>> 10) & 0x3FF) * 2 - 342 : 0;
-    let sx0 = 0, sy0 = 0, sx1 = this.efbW - 1, sy1 = this.efbH - 1;
-    if (sc0 || sc1) {
-      sx0 = Math.max(0, ((sc0 >>> 12) & 0x7FF) - 342 - this.scOffX); sy0 = Math.max(0, (sc0 & 0x7FF) - 342 - this.scOffY);
-      sx1 = Math.min(this.efbW - 1, ((sc1 >>> 12) & 0x7FF) - 342 - this.scOffX); sy1 = Math.min(this.efbH - 1, (sc1 & 0x7FF) - 342 - this.scOffY);
-    }
-    const S = { efb: this.efb32, zb: this.zbuf, W: this.efbW, R: this.tevReg, K: this.konst, tex: this.texUnits, T: new Int32Array(4),
-      x0: sx0, y0: sy0, x1: sx1, y1: sy1, pixels: 0 };
-    let hwOk = false;
-    if (hw) {
-      const blend = pe.blend, zEn = pe.zmode & 1;
-      const writes = ((blend >>> 3) & 1) || ((blend >>> 4) & 1) || (zEn && ((pe.zmode >>> 4) & 1));
-      hwOk = !!writes && hw.setState(key, stages, coordProj, swaps, pe, this.texUnits, S, this.tevReg, this.konst,
-        this.gpuVertices && this.renderMode === "gpu", (bp[0x00] >>> 14) & 3, this.scOffX, this.scOffY);
-      if (hwOk && pe.ind) hw.cur.IM = this.indMatrices();
-      if (hwOk && pe.fog) hw.cur.fog = this.fogParams();
-    }
-    this.drawState = {
-      raster, hwOk, hwRaw: hwOk && hw.cur.raw, drawable: hw ? hwOk : !!raster, numTexGens, numColorChans, anyLighting, cull: (bp[0x00] >>> 14) & 3, S
-    };
+    return { stages, coordProj, swaps, pe, key, maps: [...usedMaps], numTexGens, numColorChans, anyLighting };
   }
 
   /* Parámetros de la niebla → [A, B, C, R, G, B] para fog = A / (B − z) − C (perspectiva) o A·z − C (ortográfica),
@@ -885,11 +970,15 @@ class FlipperWebGL2 {
     const addr = ((img3 & 0xFFFFFF) << 5) & 0x01FFFFFF;
     const isCi = fmt === 8 || fmt === 9 || fmt === 10;
     const tlutOff = (tl & 0x3FF) << 9, tlutFmt = (tl >>> 10) & 3;
-    const unit = this.texUnits[map];
+    const unit = this.texUnits[map], mode1 = bp[(hiB ? 0xA4 : 0x84) + i];
+    // Misma textura que la última vez en esta unidad, en el mismo frame y sin copias ni paletas nuevas: ya está puesta
+    const mm = unit.memo || (unit.memo = { a: -1, b: -1, c: -1, d: -1, e: -1, frame: -1, gen: -1 });
+    if (mm.a === mode0 && mm.b === img0 && mm.c === img3 && mm.d === tl && mm.e === mode1 && mm.frame === this.frameNo && mm.gen === this.texGen) return;
+    mm.a = mode0; mm.b = img0; mm.c = img3; mm.d = tl; mm.e = mode1; mm.frame = this.frameNo; mm.gen = this.texGen;
     unit.ws = mode0 & 3; unit.wt = (mode0 >>> 2) & 3; unit.lin = (mode0 >>> 4) & 1; unit.gpuTex = null;
     // Filtro de reducción (TEX_MODE0[5:7]) y rango de LOD (TEX_MODE1, en 1/16): con mipmaps, los niveles
     // siguen al nivel 0 en memoria. Sin ellos, el ruido fino (p. ej. el mar de Sunshine) parpadea en blanco a lo lejos.
-    const mode1 = bp[(hiB ? 0xA4 : 0x84) + i], minF = (mode0 >>> 5) & 7;
+    const minF = (mode0 >>> 5) & 7;
     unit.minF = minF; unit.minLod = (mode1 & 0xFF) / 16; unit.maxLod = ((mode1 >>> 8) & 0xFF) / 16;
     // Sesgo de LOD (TEX_MODE0[9:16], con signo, en 1/32): los juegos lo usan para que una textura lejana no se vea
     // borrosa (negativo) o para suavizar el ruido (positivo). Solo cuenta con mipmaps.
@@ -920,47 +1009,83 @@ class FlipperWebGL2 {
     let size = size0;
     for (let l = 1; l < nLev; l++) size += texDataSize(Math.max(1, w >>> l), Math.max(1, h >>> l), fmt);
     if (addr + size > MEM1_SIZE) { nLev = 1; size = size0; }
-    const key = addr + ":" + w + ":" + h + ":" + fmt + ":" + nLev + (isCi ? ":" + tlutOff + ":" + tlutFmt : "");
+    // La paleta entra en la clave por su contenido: un juego puede cargar otra en la misma TMEM a mitad de frame
+    const key = addr + ":" + w + ":" + h + ":" + fmt + ":" + nLev + (isCi ? ":" + tlutFmt + ":" + this.tlutHash(tlutOff, fmt === 8 ? 32 : fmt === 9 ? 512 : 32768) : "");
     let e = this.texCache.get(key);
     if (!e || e.frame !== this.frameNo) {
-      const hash = this.hashRange(this.bus.mem32, addr >>> 2, (addr + size + 3) >>> 2,
-        isCi ? this.hashBytes(this.tmem, tlutOff, Math.min(this.tmem.length, tlutOff + (fmt === 8 ? 32 : fmt === 9 ? 512 : 32768))) : 0);
+      const hash = this.hashRange(this.bus.mem32, addr >>> 2, (addr + size + 3) >>> 2);
       if (!e || e.hash !== hash) {
-        if (e) this.texCacheBytes -= e.data.length * 4;
-        if (this.texCacheBytes > 192 * 1024 * 1024 || this.texCache.size > 4096) { this.texCache.clear(); this.texCacheBytes = 0; }
-        const tlut = isCi ? { mem: this.tmem, off: tlutOff, fmt: tlutFmt } : null;
-        e = { addr, size, hash, frame: this.frameNo, data: decodeGxTexture(this.bus.mem8, addr, w, h, fmt, tlut), levels: null };
+        const tlut = isCi ? { mem: this.tmem, off: tlutOff, fmt: tlutFmt } : null, mem = this.bus.mem8;
+        if (!e) {
+          if (this.texCacheBytes > 192 * 1024 * 1024 || this.texCache.size > 4096) this.trimTextures();
+          e = { addr, size, hash: 0, frame: 0, data: null, levels: null, ver: 0, bytes: 0 };
+          this.texCache.set(key, e);
+        }
+        // Textura animada (vídeos, agua): se decodifica sobre su mismo búfer y la GPU actualiza la suya (`ver`), en vez de
+        // crear las dos en cada frame. El lote pendiente ya se pintó en prepareDrawState.
+        e.hash = hash; e.ver++;
+        e.data = decodeGxTexture(mem, addr, w, h, fmt, tlut, e.data);
+        let bytes = e.data.length * 4;
         if (nLev > 1 && this.hw !== null) {
           // Los mipmaps solo los usa la GPU (el software sigue con el nivel 0)
-          e.levels = [{ w, h, data: e.data }];
+          const lv = e.levels || (e.levels = [{ w, h, data: e.data }]);
           let a = addr + size0;
           for (let l = 1; l < nLev; l++) {
-            const lw = Math.max(1, w >>> l), lh = Math.max(1, h >>> l);
-            e.levels.push({ w: lw, h: lh, data: decodeGxTexture(this.bus.mem8, a, lw, lh, fmt, tlut) });
-            a += texDataSize(lw, lh, fmt);
+            const lw = Math.max(1, w >>> l), lh = Math.max(1, h >>> l), old = lv[l];
+            lv[l] = { w: lw, h: lh, data: decodeGxTexture(mem, a, lw, lh, fmt, tlut, old && old.data) };
+            bytes += lw * lh * 4; a += texDataSize(lw, lh, fmt);
           }
         }
-        this.texCache.set(key, e); this.texCacheBytes += e.data.length * 4;
+        this.texCacheBytes += bytes - e.bytes; e.bytes = bytes;
       }
       e.frame = this.frameNo;
     }
+    unit.ver = e.ver;
     unit.w = w; unit.h = h; unit.data = e.data; unit.levels = e.levels;
     // Repetición con tamaño potencia de 2: el ajuste de coordenadas es un simple AND
     unit.mw = (unit.ws === 1 && (w & (w - 1)) === 0) ? w - 1 : -1;
     unit.mh = (unit.wt === 1 && (h & (h - 1)) === 0) ? h - 1 : -1;
   }
-  hashRange(m32, a, b, seed) {
-    let h = (0x811C9DC5 ^ seed) >>> 0;
-    for (let i = a; i < b; i++) h = Math.imul(h ^ m32[i], 0x01000193);
-    return h >>> 0;
+  /* Suma de comprobación de una textura en RAM (se mira una vez por frame, por si la CPU la cambió). Cuatro cadenas
+   * independientes: el procesador las calcula a la vez, y el desplazamiento reparte también los bits altos. */
+  hashRange(m32, a, b) {
+    const P = 0x01000193;
+    let h0 = 0x811C9DC5 | 0, h1 = 0x2F0B4C47, h2 = 0x5BD1E995, h3 = 0x1B873593, i = a;
+    for (const e = b - 3; i < e; i += 4) {
+      h0 = Math.imul(h0 ^ m32[i], P); h0 ^= h0 >>> 15;
+      h1 = Math.imul(h1 ^ m32[i + 1], P); h1 ^= h1 >>> 15;
+      h2 = Math.imul(h2 ^ m32[i + 2], P); h2 ^= h2 >>> 15;
+      h3 = Math.imul(h3 ^ m32[i + 3], P); h3 ^= h3 >>> 15;
+    }
+    for (; i < b; i++) { h0 = Math.imul(h0 ^ m32[i], P); h0 ^= h0 >>> 15; }
+    h0 = Math.imul(h0 ^ h1, P); h0 = Math.imul(h0 ^ (h0 >>> 13) ^ h2, P); h0 = Math.imul(h0 ^ (h0 >>> 13) ^ h3, P);
+    return (h0 ^ (h0 >>> 16)) >>> 0;
   }
-  hashBytes(m, a, b) {
-    let h = 0x811C9DC5;
-    for (let i = a; i < b; i++) h = Math.imul(h ^ m[i], 0x01000193);
-    return h >>> 0;
+  /* Suma de una paleta de la TMEM; se guarda hasta la siguiente carga de paleta. */
+  tlutHash(off, len) {
+    if (this.tlutHashGen !== this.tmemGen) { this.tlutHashes.clear(); this.tlutHashGen = this.tmemGen; }
+    const k = off * 65536 + len;
+    let h = this.tlutHashes.get(k);
+    if (h === undefined) {
+      const m = this.tmem, e = Math.min(m.length, off + len);
+      h = 0x811C9DC5 | 0;
+      for (let i = off; i < e; i++) { h = Math.imul(h ^ m[i], 0x01000193); h ^= h >>> 15; }
+      this.tlutHashes.set(k, h);
+    }
+    return h;
+  }
+  /* Caché llena: fuera las que llevan más tiempo sin usarse. Vaciarla entera obligaba a decodificar y subir toda la
+   * escena en un solo frame. Si con las de este frame ya no cabe, entonces sí se vacía. */
+  trimTextures() {
+    for (const age of [120, 10, 1]) {
+      for (const [k, e] of this.texCache) if (this.frameNo - e.frame >= age) { this.texCache.delete(k); this.texCacheBytes -= e.bytes; }
+      if (this.texCacheBytes < 144 * 1024 * 1024 && this.texCache.size < 3072) return;
+    }
+    this.texCache.clear(); this.texCacheBytes = 0;
   }
   invalidateTextures(addr, len) {
-    for (const [k, e] of this.texCache) if (e.addr < addr + len && addr < e.addr + e.size) { this.texCache.delete(k); this.texCacheBytes -= e.data.length * 4; }
+    this.texGen++;
+    for (const [k, e] of this.texCache) if (e.addr < addr + len && addr < e.addr + e.size) { this.texCache.delete(k); this.texCacheBytes -= e.bytes; }
   }
 
   /* Genera la función que rasteriza un triángulo con esta configuración de TEV/PE.
@@ -1305,6 +1430,7 @@ class FlipperWebGL2 {
 
   /* ---------------- Copias del EFB (BP 0x52) ---------------- */
   efbCopy(val) {
+    this.stateDirty = true; this.texGen++;               // las texturas de la GPU pueden cambiar
     const tl = this.bp[0x49], wh = this.bp[0x4A];
     const sx = tl & 0x3FF, sy = (tl >>> 10) & 0x3FF;
     const w = Math.min(this.efbW - sx, (wh & 0x3FF) + 1), h = Math.min(this.efbH - sy, ((wh >>> 10) & 0x3FF) + 1);
@@ -1372,7 +1498,7 @@ class FlipperWebGL2 {
    * El color se lee como 0xAARRGGBB (sin alfa en el formato RGB8 → 0xFF) y la Z como el entero de 24 bits.
    * Sunshine lo usa para saber si el sol está tapado: lee la Z donde cae el sol y, si es la del fondo, pinta el
    * deslumbramiento y los destellos de la lente. Antes la ventana devolvía 0 y el juego no podía decidirlo bien.
-   * En la GPU, leer un píxel obliga a esperarla; por eso se lee la fila entera una vez y se reutiliza mientras no
+   * En la GPU, leer un píxel obliga a esperarla; por eso se leen 16 filas enteras una vez y se reutilizan mientras no
    * se dibuje ni se borre nada (el juego suele mirar varios píxeles cercanos seguidos). */
   efbPeek(p) {
     const x = (p >>> 2) & 0x3FF, y = (p >>> 12) & 0x3FF, isZ = ((p >>> 22) & 3) === 1;
@@ -1383,8 +1509,10 @@ class FlipperWebGL2 {
       if (hw.nv > 0 || hw.ni > 0) hw.flush();
       const gen = hw.draws * 4096 + this.efbWrites, rows = isZ ? this.peekZRows : this.peekCRows;
       if (rows[y] !== gen) {
-        if (isZ) hw.readDepth(this.zbuf, y, 1); else hw.readColor(this.efb, y, 1);
-        rows[y] = gen;
+        // 16 filas de una vez: esperar a la GPU cuesta mucho más que los datos, y se miran píxeles de filas vecinas
+        const y0 = y & ~15, h = Math.min(16, this.efbH - y0);
+        if (isZ) hw.readDepth(this.zbuf, y0, h); else hw.readColor(this.efb, y0, h);
+        rows.fill(gen, y0, y0 + h);
       }
     }
     this.efbPeeks++;
@@ -1546,12 +1674,29 @@ class FlipperWebGL2 {
     return this.hw ? this.hw.setScale(k) : 1;
   }
 
+  /* ¿El lienzo ya muestra este XFB? Un juego a 30 fps en un monitor de 60-144 Hz repite cada imagen varias veces: si no
+   * se dibuja en el lienzo, el navegador conserva la anterior y se ahorra pintarla y componerla otra vez. Se redibuja de
+   * todos modos cada 15 refrescos, si cambia el tamaño y cuando lo pide una captura (forcePresent). */
+  samePicture(xfb) {
+    const s = this.shown, c = this.canvas;
+    if (!s || this.forcePresent || this.renderMode !== "gpu") { this.forcePresent = false; return false; }
+    const m = this.bus.mem8, a = s.a;
+    return s.xfb === xfb && s.w === c.width && s.h === c.height && s.near === this.pixelated && ++s.n < 15 &&
+      this.hw.xfbs.has(a) && this.hw.xfbs.get(a).sig === s.sig &&
+      m[a] === 0x43 && m[a + 1] === 0x57 && ((m[a + 2] << 8) | m[a + 3]) === (s.sig & 0xFFFF);
+  }
+
   renderFrame(isRunning) {
     const gl = this.gl;
     if (!gl || !this.shadersOk || this.glLost) return false;
-    if (this.hw !== null) { this.hw.flush(); this.hw.restoreDefault(); }
     const xfb = this.getActiveXfbPhys();
     this.fitCanvas();
+    if (this.hw !== null) {
+      this.hw.flush();
+      if (this.samePicture(xfb)) { gl.flush(); return true; }
+      this.hw.restoreDefault();
+    }
+    this.shown = null;
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
     // XFB que se quedó en la GPU (y la CPU no lo ha sobrescrito): se dibuja directamente
     if (xfb > 0 && this.hw !== null && this.renderMode === "gpu" && this.rgbProg) {
@@ -1566,6 +1711,7 @@ class FlipperWebGL2 {
         gl.uniform2f(this.uRatioRgb, x.w * S / this.canvas.width, x.h * S / this.canvas.height); gl.uniform1i(this.uNearRgb, this.pixelated ? 1 : 0);
         gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, x.tex);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        this.shown = { xfb, a, sig: x.sig, w: this.canvas.width, h: this.canvas.height, near: this.pixelated, n: 0 };
         this.copiesSinceShow = 0;
         this.modeLabel = "GPU " + hex32(xfb) + " " + x.w + "×" + x.h + " • " + this.trisTotal + " tri";
         return true;
