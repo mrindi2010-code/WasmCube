@@ -118,6 +118,40 @@ class FlipperWebGL2 {
     this.resetState();
     if (this.gl) this.initShaders();
     this.gpuName = this.detectGpuName();
+    this.watchContext();
+  }
+
+  /* El navegador puede quitarle la GPU a la página (reinicio del driver, suspensión del portátil, falta de memoria de
+   * vídeo). Sin preventDefault() no la devuelve nunca; al devolverla, todos los objetos de WebGL han desaparecido y hay
+   * que crearlos de nuevo. onContext("lost" | "restored" | "failed") lo pone el emulador, que para y reanuda. */
+  watchContext() {
+    const c = this.canvas;
+    this.glLost = false; this.onContext = null; this.lostMode = null; this.lostScale = 0;
+    if (!this.gl || !c || !c.addEventListener) return;
+    c.addEventListener("webglcontextlost", e => {
+      e.preventDefault(); this.glLost = true;
+      if (this.onContext) this.onContext("lost");
+    });
+    c.addEventListener("webglcontextrestored", () => {
+      this.glLost = false;
+      let ok = false;
+      try { ok = this.rebuildGl(); } catch (e) { console.error("No se pudieron rehacer los gráficos:", e); }
+      if (this.onContext) this.onContext(ok ? "restored" : "failed");
+    });
+  }
+  /* Rehace shaders, texturas y renderizador tras recuperar la GPU. El EFB y las copias que solo vivían en ella se
+   * pierden, igual que al cargar un estado: el juego los vuelve a dibujar en los siguientes frames. */
+  rebuildGl() {
+    const mode = this.lostMode || this.renderMode, scale = this.lostScale || (this.hw ? this.hw.S : 1), wasGpu = this.renderMode === "gpu";
+    this.lostMode = null; this.lostScale = 0;
+    this.hw = null; this.renderMode = "soft"; this.drawState = null; this.stateDirty = true;
+    this.peekCRows.fill(-1); this.peekZRows.fill(-1); this.copiesSinceShow = 1;
+    for (const u of this.texUnits) u.gpuTex = null;
+    if (wasGpu) this.efb32.fill(this.clearColor);              // la copia en RAM no se actualiza en modo GPU: es vieja
+    this.initShaders();
+    if (!this.shadersOk) return false;
+    this.setRenderer(mode); this.setResScale(scale);
+    return true;
   }
 
   /* Tras cargar un estado guardado: descarta todo lo derivado de los registros y de la RAM. */
@@ -154,6 +188,7 @@ class FlipperWebGL2 {
    * manda el software y en cada frame se mide cuánto difiere la imagen de la GPU). */
   setRenderer(mode) {
     if (mode !== "gpu" && mode !== "compare") mode = "soft";
+    if (this.glLost) { this.lostMode = mode; return this.renderMode; }      // se aplica al recuperar la GPU
     if (mode !== "soft" && !this.hw && this.gl && typeof GxHardware === "function") {
       const hw = new GxHardware(this.gl, this.efbW, this.efbH);
       if (hw.ok) { this.hw = hw; hw.xfWords = this.xf; } else this.hwError = hw.error;
@@ -289,7 +324,8 @@ class FlipperWebGL2 {
         // PE_CTRL = PE_CTRL | 4, que reescribe también el bit de FINISH pendiente y lo borraba: el juego se quedaba
         // esperando el draw done para siempre (pantalla negra en Sunshine al terminar un vídeo).
         const reg = m[pos];
-        if ((reg === 0x45 || reg === 0x48) && m === this.bus.gxWgp && this.pePending()) {
+        // (con la FIFO casi llena no se espera: lo que no cupiera se perdería y desincronizaría todos los comandos)
+        if ((reg === 0x45 || reg === 0x48) && m === this.bus.gxWgp && end < m.length - 65536 && this.pePending()) {
           if (++this.peStall < 4096) return start;                           // (tope por si la CPU no la atiende)
         }
         this.peStall = 0;
@@ -1286,6 +1322,7 @@ class FlipperWebGL2 {
           this.xfbInfo = { addr: dst, w: w & ~1, h: lines, stride: (this.bp[0x4D] & 0x3FF) * 32 || w * 2, gpu: true };
         }
         this.trisThisFrame = 0; this.hw.endFrame();
+        if ((this.frameNo & 63) === 0) this.dropStaleCopies();
         this.efbCopies++; this.frameNo++; this.stateDirty = true;
         if ((val & (1 << 11))) this.clearEfb(sx, sy, w, h);
         return;
@@ -1434,7 +1471,14 @@ class FlipperWebGL2 {
     const px = this.hw.readCopy(e), w = e.w;
     this.hw.dropCopy(dst);
     encodeGxTexture(this.bus.mem8, dst, e.w, e.h, e.layout, false, e.stride, (x, y) => px[y * w + x]);
-    this.invalidateTextures(dst, e.len);
+    this.invalidateTextures(dst, e.len); this.bus.notifyRange(dst, e.len);
+  }
+  /* Las copias que el juego ya pisó en la RAM no se volverán a usar: se liberan. Antes solo se borraban si el juego
+   * leía justo esa dirección, y con direcciones que cambian (cada zona del juego) la memoria de vídeo crecía sin fin. */
+  dropStaleCopies() {
+    const m = this.bus.mem8;
+    for (const [a, c] of this.hw.copies)
+      if (((m[a] << 24 | m[a + 1] << 16 | m[a + 2] << 8 | m[a + 3]) >>> 0) !== c.sig) this.hw.dropCopy(a);
   }
 
   copyEfbToTexture(val, dst, sx, sy, w, h, stride) {
@@ -1497,11 +1541,14 @@ class FlipperWebGL2 {
     if (w >= 64 && h >= 48 && (w !== c.width || h !== c.height)) { c.width = w; c.height = h; }
   }
   /* Resolución interna del renderizador de la GPU (1 = nativa 640×528 … 4). Devuelve la aplicada. */
-  setResScale(k) { return this.hw ? this.hw.setScale(k) : 1; }
+  setResScale(k) {
+    if (this.glLost) { this.lostScale = k; return k; }
+    return this.hw ? this.hw.setScale(k) : 1;
+  }
 
   renderFrame(isRunning) {
     const gl = this.gl;
-    if (!gl || !this.shadersOk) return false;
+    if (!gl || !this.shadersOk || this.glLost) return false;
     if (this.hw !== null) { this.hw.flush(); this.hw.restoreDefault(); }
     const xfb = this.getActiveXfbPhys();
     this.fitCanvas();

@@ -191,6 +191,12 @@ class AudioOut {
     const attempt = (url, mode) => this.ctx.audioWorklet.addModule(url).then(() => {
       this.node = new AudioWorkletNode(this.ctx, "cube-audio", { numberOfInputs: 0, outputChannelCount: [2] });
       this.port = this.node.port;
+      // Si el procesador lanza, el navegador lo deja mudo para siempre: se pasa a la salida de reserva
+      this.node.onprocessorerror = () => {
+        console.warn("Audio: el AudioWorklet falló, se usa ScriptProcessor");
+        this.ready = false; this.node.disconnect(); if (this.gain) this.gain.disconnect();
+        this.startScriptProcessor();
+      };
       this.port.onmessage = e => { if (e.data && e.data.grains !== undefined) this.onStats(e.data); };
       this.connect(mode);
     });

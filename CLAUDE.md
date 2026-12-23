@@ -15,7 +15,7 @@ con doble clic (`file://`). Licencia MIT.
 
 ## Comandos
 - `npm test` (equivale a `node tests/run-all.js`): pruebas sin navegador (CPU, JIT, GX, vértices, sonido, mandos,
-  Memory Card, estados guardados).
+  Memory Card, estados guardados, estabilidad).
 - `npm run build` (equivale a `node build/build.mjs`): genera `build/WasmCube-<versión>.html`. Cada versión
   sustituye al HTML de la anterior.
 - `node tests/run-iso.js "<iso>" <segundos>`: arranca una ISO en Node, solo con el rasterizador por software.
@@ -88,6 +88,11 @@ con doble clic (`file://`). Licencia MIT.
 - **`flush()` de `gxgl.js` cachea el estado de GL (`this.gs`).** Todo método nuevo que toque el estado de GL (fuera de
   `flush`) debe poner `this.gsOk = false` al empezar y después de cada `this.flush()` interno. La unidad de textura
   8 es solo de la memoria XF.
+- **La GPU se puede perder en cualquier momento** (`webglcontextlost`). `rebuildGl()` de `gpu.js` crea de nuevo todo lo
+  de WebGL: un recurso nuevo debe nacer en `initShaders` o en el constructor de `GxHardware`, o no volverá.
+- **Cargar, reiniciar y los estados pasan por `_exclusive`** (`emulator.js`), de uno en uno. No llames a `loadIso`,
+  `reset`, `saveState` o `loadState` desde dentro de otra de ellas: se esperarían para siempre. Usa las versiones con `_`.
+- **`idbPut` devuelve `false` si no se guardó** (disco lleno, modo privado). Compruébalo antes de decir "guardado".
 - **Prueba también desde `file://`.** Ahí el AudioWorklet no carga desde `blob:`, por eso existe el respaldo `data:`.
 
 ## Estado y pendientes (versión 1.3.0)

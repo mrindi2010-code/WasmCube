@@ -36,7 +36,8 @@ function ssUnpack(p, blobs, cur, ctx) {
   let o = cur;
   if (p.$c) {
     const C = SS_CLASSES()[p.$c];
-    if (!o || !(o instanceof C)) { o = Object.create(C.prototype); o.bus = ctx.bus; }
+    // El ucode se rehace entero: sus campos se crean sobre la marcha y los que no trae el estado serían de la partida actual
+    if (!o || !(o instanceof C) || p.$c === "DspUcodeHle") { o = Object.create(C.prototype); o.bus = ctx.bus; }
   } else if (!o || typeof o !== "object") o = {};
   for (const k of Object.keys(p)) if (k !== "$c") o[k] = ssUnpack(p[k], blobs, o[k], ctx);
   return o;
@@ -68,17 +69,57 @@ async function createSavestate(emu) {
   return ssGzip(out, true);
 }
 
+const SS_ARRAYS = new Set(["Uint8Array", "Int8Array", "Uint8ClampedArray", "Uint16Array", "Int16Array", "Uint32Array", "Int32Array", "Float32Array", "Float64Array"]);
+/* Comprueba el estado entero antes de tocar nada: si el archivo está cortado o dañado, la partida en curso sigue intacta. */
+function ssCheck(p, blobs) {
+  if (p === null || typeof p !== "object") return;
+  if (Array.isArray(p)) { for (const x of p) ssCheck(x, blobs); return; }
+  if (p.$t !== undefined) {
+    if (!SS_ARRAYS.has(p.$t) || !blobs[p.$b] || blobs[p.$b].length % globalThis[p.$t].BYTES_PER_ELEMENT) throw new Error("bloque no válido");
+    return;
+  }
+  if (p.$c !== undefined && !SS_CLASSES()[p.$c]) throw new Error("clase desconocida");
+  for (const k of Object.keys(p)) ssCheck(p[k], blobs);
+}
+/* Las memorias y los registros se rellenan en su sitio (el JIT captura sus vistas): tienen que medir lo mismo. */
+function ssCheckSizes(obj, packed, fields, blobs) {
+  if (!packed || typeof packed !== "object") throw new Error("faltan datos");
+  for (const k of Object.keys(packed)) {
+    if (!fields.includes(k)) throw new Error("campo desconocido " + k);
+    if (ArrayBuffer.isView(obj[k]) && !(packed[k] && packed[k].$t && blobs[packed[k].$b].length === obj[k].byteLength)) throw new Error("tamaño de " + k);
+  }
+}
+/* Descomprime y separa cabecera y bloques. */
+async function ssParse(gz) {
+  const raw = await ssGzip(gz, false), dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  if (raw[0] !== 0x43 || raw[1] !== 0x57 || raw[2] !== 0x53 || raw[3] !== 0x53) throw new Error("firma");
+  if (dv.getUint32(4) !== SAVESTATE_VERSION) return { version: dv.getUint32(4) };
+  const jl = dv.getUint32(8), head = JSON.parse(new TextDecoder().decode(raw.subarray(12, 12 + jl)));
+  const blobs = []; let o = 12 + jl;
+  while (o < raw.length) {
+    const n = dv.getUint32(o);
+    if (o + 4 + n > raw.length) throw new Error("archivo cortado");
+    blobs.push(raw.subarray(o + 4, o + 4 + n)); o += 4 + n;
+  }
+  return { version: SAVESTATE_VERSION, head, blobs };
+}
+
 /* Restaura un estado creado por createSavestate. Devuelve la cabecera (juego, fecha). */
 async function loadSavestate(emu, gz) {
-  const raw = await ssGzip(gz, false), dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-  if (raw[0] !== 0x43 || raw[1] !== 0x57 || raw[2] !== 0x53 || raw[3] !== 0x53) throw new Error("No es un estado de WasmCube.");
-  if (dv.getUint32(4) !== SAVESTATE_VERSION) throw new Error("Estado de otra versión de WasmCube.");
-  const jl = dv.getUint32(8), head = JSON.parse(new TextDecoder().decode(raw.subarray(12, 12 + jl)));
+  const bad = e => new Error("El archivo no es un estado de WasmCube o está dañado (" + (e && e.message || e) + ").");
+  let st;
+  try { st = await ssParse(gz); } catch (e) { throw bad(e); }
+  if (st.version !== SAVESTATE_VERSION) throw new Error("Estado de otra versión de WasmCube.");
+  const { head, blobs } = st;
   if (emu.disc && head.game && head.game !== emu.disc.boot.gameId) throw new Error("Este estado es de otro juego (" + head.game + ").");
-  const blobs = []; let o = 12 + jl;
-  while (o < raw.length) { const n = dv.getUint32(o); blobs.push(raw.subarray(o + 4, o + 4 + n)); o += 4 + n; }
   const cpu = emu.cpu, bus = emu.bus, gfx = emu.gfx, ctx = { bus };
+  try {
+    ssCheck(head, blobs);
+    ssCheckSizes(cpu, head.cpu, SS_CPU_FIELDS, blobs); ssCheckSizes(bus, head.bus, SS_BUS_FIELDS, blobs); ssCheckSizes(gfx, head.gfx, SS_GFX_FIELDS, blobs);
+  } catch (e) { throw bad(e); }
   ssPut(cpu, head.cpu, blobs, ctx); ssPut(bus, head.bus, blobs, ctx); ssPut(gfx, head.gfx, blobs, ctx);
+  // El tamaño que anuncia la tarjeta es el de la conectada ahora, que puede no ser la del estado (tarjeta importada)
+  if (bus.memCard && bus.memCard.data) bus.memCard.id = (bus.memCard.data.length / 0x20000) >>> 0;
   // Bytes de la tarjeta del estado (los aplica Emulator.loadState, que también la guarda en disco)
   head.cardBytes = head.card !== undefined && blobs[head.card] ? blobs[head.card].slice() : null;
   // Todo lo derivado se reconstruye: código JIT, cachés de vértices/texturas/estado, lecturas de DVD en curso

@@ -97,7 +97,7 @@
     try {
       const d = await emu.loadIso(file, $("bnrCanvas"));
       showGame(d);
-      rememberGame(d, handle || null);
+      rememberGame(d, handle || null).catch(e => console.warn("Recientes:", e));
       if (d.compat.compatible) setOverlay(true, "Listo — pulsa ▶ Jugar", "Entry point " + hex32(d.dol.entryPoint), 15, false);
       else setOverlay(true, "Esta imagen no se puede arrancar", d.compat.checks.filter(c => !c.ok).map(c => c.label).join(" • "), 0, false);
     } catch (err) {
@@ -234,7 +234,7 @@
     if (st !== "playing" && !emu.stats.hasVideo) setOverlay(!!emu.disc || st === "empty");
   });
 
-  emu.on("status", ({ level, text }) => { if (level === "info") toast(escapeHtml(text)); else banner(level, escapeHtml(text)); });
+  emu.on("status", ({ level, text, clear }) => { if (clear) banner(null); if (level === "info") toast(escapeHtml(text)); else banner(level, escapeHtml(text)); });
 
   /* La carpeta de guardado necesita un clic para renovar el permiso: el siguiente clic o tecla lo pide y guarda. */
   let cardPermAsked = false;
@@ -249,7 +249,10 @@
     window.addEventListener("pointerdown", retry, true); window.addEventListener("keydown", retry, true);
   });
   // Si se cierra la pestaña con una escritura pendiente, se guarda ya (IndexedDB) en vez de esperar al temporizador.
-  window.addEventListener("pagehide", () => { if (emu._cardTimer) emu.flushCard(); });
+  const flushNow = () => { if (emu._cardTimer) emu.flushCard(); };
+  window.addEventListener("pagehide", flushNow);
+  // En ChromeOS y Android la pestaña puede morir en segundo plano sin "pagehide"
+  if (document.addEventListener) document.addEventListener("visibilitychange", () => { if (document.hidden) flushNow(); });
 
   emu.on("stats", st => {
     const speed = st.speedPct < 10 ? st.speedPct.toFixed(1) : Math.round(st.speedPct);
@@ -270,11 +273,14 @@
 
   /* ---------------- estados guardados ---------------- */
   const stateBtns = ["btnStateSave", "btnStateLoad", "btnStateExport", "btnStateImport"];
+  let stateBusy = false;                         // F2/F4 repetidos mientras se comprime el anterior
   async function stateAction(fn, okMsg) {
+    if (stateBusy) return;
+    stateBusy = true;
     for (const b of stateBtns) $(b).disabled = true;
     try { const r = await fn(); if (okMsg) toast(okMsg(r), null, 6000); }
     catch (e) { banner("err", "<strong>Estado:</strong> " + escapeHtml(e.message)); }
-    finally { for (const b of stateBtns) $(b).disabled = !emu.disc; }
+    finally { stateBusy = false; for (const b of stateBtns) $(b).disabled = !emu.disc; }
   }
   const doSave = () => stateAction(() => emu.saveState(), b => `Estado guardado (${(b.length / 1048576).toFixed(1)} MB). F4 o "Cargar estado" vuelve aquí.`);
   const doLoad = (bytes) => stateAction(() => emu.loadState(bytes), h => {
@@ -494,8 +500,10 @@
   $("cardInput").addEventListener("change", async e => {
     const f = e.target.files[0]; e.target.value = "";
     if (!f) return;
-    await emu.importCard(new Uint8Array(await f.arrayBuffer()));
-    $("cardState").textContent = "Importada: " + f.name;
+    try {
+      await emu.importCard(new Uint8Array(await f.arrayBuffer()));
+      $("cardState").textContent = "Importada: " + f.name;
+    } catch (err) { banner("err", "<strong>No se pudo importar " + escapeHtml(f.name) + ":</strong> " + escapeHtml(err.message)); }
   });
   $("btnCardExport").addEventListener("click", async () => {
     const r = await emu.exportCard();

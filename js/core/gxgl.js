@@ -85,7 +85,15 @@ class GxHardware {
     this.flush(); this.gsOk = false;
     const old = { c: this.colorTex, z: this.zTex, d: this.depthRb, f: this.fbo, S: this.S };
     this.S = k;
-    this.makeEfb();
+    // Sin memoria de vídeo para esa resolución: se queda la que había (antes el error impedía hasta abrir la página)
+    try { this.makeEfb(); }
+    catch (e) {
+      console.warn("GX GPU: sin memoria para la resolución " + k + "×:", e);
+      gl.deleteTexture(this.colorTex); gl.deleteTexture(this.zTex); gl.deleteRenderbuffer(this.depthRb); gl.deleteFramebuffer(this.fbo);
+      this.colorTex = old.c; this.zTex = old.z; this.depthRb = old.d; this.fbo = old.f; this.S = old.S;
+      this.restoreDefault();
+      return this.S;
+    }
     // Copia escalada del contenido anterior (color y Z), para que el cambio en marcha no deje un frame negro
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, old.f); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.fbo);
     gl.readBuffer(gl.COLOR_ATTACHMENT0); gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.NONE]);

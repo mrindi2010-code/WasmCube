@@ -3,7 +3,7 @@
 const { spawnSync } = require("child_process"), path = require("path");
 // "archivo|VAR=valor": la misma prueba con una variable de entorno (jit.test.js con JIT=wasm prueba el JIT a Wasm)
 const tests = ["core.test.js", "gpu.test.js", "vtx.test.js", "jit.test.js", "jit.test.js|JIT=wasm", "input.test.js", "audio.test.js",
-  "memcard.test.js", "savestate.test.js", "report.test.js", "launcher.smoke.js"];
+  "memcard.test.js", "savestate.test.js", "stability.test.js", "report.test.js", "launcher.smoke.js"];
 let failed = 0;
 for (const t of tests) {
   const [file, env] = t.split("|"), [k, v] = (env || "").split("=");

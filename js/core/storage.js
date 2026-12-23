@@ -4,8 +4,12 @@
 
 const IDB_NAME = "CubeWasmSaves", IDB_VERSION = 3;
 
+/* Una sola conexión para toda la sesión. Antes cada lectura o escritura abría otra y ninguna se cerraba: se acumulaban
+ * y podían bloquear la actualización de la base en otra pestaña. Si el navegador la cierra, la siguiente llamada la reabre. */
+let cubeDb = null;
 function openCubeDb() {
-  return new Promise(res => {
+  if (cubeDb) return cubeDb;
+  const p = new Promise(res => {
     try {
       const req = indexedDB.open(IDB_NAME, IDB_VERSION);
       req.onupgradeneeded = () => {
@@ -14,11 +18,19 @@ function openCubeDb() {
         if (!db.objectStoreNames.contains("handles")) db.createObjectStore("handles");
         if (!db.objectStoreNames.contains("states")) db.createObjectStore("states");
       };
-      req.onsuccess = () => res(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => { db.close(); if (cubeDb === p) cubeDb = null; };
+        db.onclose = () => { if (cubeDb === p) cubeDb = null; };
+        res(db);
+      };
       req.onerror = () => res(null);
       req.onblocked = () => res(null);
     } catch { res(null); }
   });
+  cubeDb = p;
+  p.then(db => { if (!db && cubeDb === p) cubeDb = null; });      // no se pudo abrir: se reintenta la próxima vez
+  return p;
 }
 
 function idbGet(store, key) {
@@ -31,14 +43,18 @@ function idbGet(store, key) {
   }));
 }
 
-function idbPut(store, key, value) {
+function idbPut(store, key, value) { return idbPutAll(store, [[key, value]]); }
+
+/* Escribe varias claves en una sola transacción (o todas o ninguna) → true si quedaron guardadas. Con el disco lleno
+ * el navegador solo avisa con "abort": sin atenderlo, la promesa no terminaba nunca. */
+function idbPutAll(store, pairs) {
   return openCubeDb().then(db => new Promise(res => {
     if (!db) return res(false);
     try {
-      const tx = db.transaction(store, "readwrite");
-      tx.objectStore(store).put(value, key);
-      tx.oncomplete = () => res(true); tx.onerror = () => res(false);
-    } catch { res(false); }
+      const tx = db.transaction(store, "readwrite"), os = tx.objectStore(store);
+      tx.oncomplete = () => res(true); tx.onerror = tx.onabort = () => res(false);
+      for (const [k, v] of pairs) os.put(v, k);
+    } catch { cubeDb = null; res(false); }
   }));
 }
 
@@ -54,9 +70,11 @@ function mcNormalize(buf) {
 class MemoryCardStore {
   constructor() { this.data = new Uint8Array(MC_SIZE).fill(0xFF); this.gameKey = "MC_A_DEFAULT"; this.time = 0; this.formatted = false; }
   async loadForGame(gameId) {
-    this.gameKey = "MC_A_" + gameId;
-    const saved = await idbGet("cards", this.gameKey);
-    this.time = (await idbGet("cards", this.gameKey + ":time")) || 0;
+    // La clave cambia a la vez que los datos, después de leer: si no, un guardado que cayera en medio escribiría la
+    // tarjeta del juego anterior con la clave del nuevo.
+    const key = "MC_A_" + gameId;
+    const saved = await idbGet("cards", key), time = (await idbGet("cards", key + ":time")) || 0;
+    this.gameKey = key; this.time = time;
     this.data = saved instanceof Uint8Array && saved.length >= 5 * MC_BLOCK ? mcNormalize(saved) : new Uint8Array(MC_SIZE).fill(0xFF);
     if (!(saved instanceof Uint8Array)) this.time = 0;
   }
@@ -67,11 +85,7 @@ class MemoryCardStore {
     return this.formatted;
   }
   touch() { this.time = Date.now(); }
-  async save() {
-    const ok = await idbPut("cards", this.gameKey, this.data);
-    await idbPut("cards", this.gameKey + ":time", this.time);
-    return ok;
-  }
+  save() { return idbPutAll("cards", [[this.gameKey, this.data], [this.gameKey + ":time", this.time]]); }
   /* Reemplaza la tarjeta. Devuelve los bytes nuevos: si cambia el tamaño, el bus tiene que volver a conectarla. */
   importBytes(buf, time) {
     this.data = mcNormalize(buf);

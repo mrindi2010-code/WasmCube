@@ -39,6 +39,9 @@ class CubeEmulator {
     this.applySettings(this.settings);
     this.stats = { fps: 0, gameFps: 0, mips: 0, speedPct: 0 };
     this._t = { lastFrame: 0, lastStat: 0, lastInsns: 0, frames: 0, copies: 0, emaFrame: 16.7, emaRender: 1 };
+    this._opTail = Promise.resolve(); this._booting = 0; this._glResume = false; this._memState = null; this._shots = [];
+    this.gfx.onContext = ev => this._onGlContext(ev);
+    this.bus.onDiscError = e => this.emit("status", { level: "err", text: e.message });
     this._loop = this._loop.bind(this); this._discResume = this._discResume.bind(this);
   }
 
@@ -90,9 +93,37 @@ class CubeEmulator {
     return this.settings;
   }
 
+  /* Cargar un juego, reiniciar y los estados guardados van de uno en uno: todos esperan al disco o a IndexedDB a mitad de
+   * camino, y dos a la vez (dos archivos soltados seguidos, F4 durante un reinicio) mezclaban la memoria de los dos. */
+  async _exclusive(fn) {
+    const prev = this._opTail;
+    let done; this._opTail = new Promise(r => { done = r; });
+    try { await prev; return await fn(); } finally { done(); }
+  }
+  /* Igual, con la RAM a medio preparar: mientras dura no se puede jugar. */
+  async _bootExclusive(fn) {
+    this.pause(); this._booting++;
+    try { return await this._exclusive(fn); } finally { this._booting--; }
+  }
+
+  /* La GPU se perdió o volvió (ver watchContext en gpu.js). El juego espera parado y sigue solo donde estaba. */
+  _onGlContext(ev) {
+    if (ev === "lost") {
+      const was = this.running || this._glResume;
+      this.pause(); this._glResume = was;
+      this.emit("status", { level: "warn", text: "El navegador ha perdido la tarjeta gráfica. El juego espera a recuperarla; si no vuelve en unos segundos, guarda un estado (F2) y recarga la página." });
+      return;
+    }
+    if (ev === "failed") { this._glResume = false; this.emit("status", { level: "err", text: "No se pudieron recuperar los gráficos. Guarda un estado (F2) y recarga la página." }); return; }
+    this.resScale = this.gfx.hw ? this.gfx.hw.S : 1;
+    this.emit("status", { level: "info", text: "Gráficos recuperados", clear: true });
+    if (this._glResume) { this._glResume = false; this.play(); } else this.gfx.renderFrame(false);
+  }
+
   /* ---------------- Carga de disco ---------------- */
-  async loadIso(file, bannerCanvas) {
-    this.pause();
+  loadIso(file, bannerCanvas) { return this._bootExclusive(() => this._loadIso(file, bannerCanvas)); }
+  async _loadIso(file, bannerCanvas) {
+    await this.settleCard();                                 // la partida del juego anterior, antes de cambiar de tarjeta
     const reader = new DiscStreamReader(file, this.preset.discCache);
     if (file.size < APPLOADER_OFFSET + 0x20) throw new Error("El archivo es demasiado pequeño para ser una ISO de GameCube.");
     const bootBytes = await reader.readBytes(0, BOOT_HEADER_SIZE);
@@ -106,6 +137,9 @@ class CubeEmulator {
     }
     const bi2View = await reader.readView(BI2_OFFSET, 0x20);
     const bi2 = { simMemSize: bi2View.getUint32(4, false) >>> 0 };
+    // ISO cortada (descarga a medias): se dice claro en vez de fallar con un error interno o arrancar con datos a cero
+    if (boot.dolOffset + DOL_HEADER_SIZE > file.size || boot.fstOffset + boot.fstSize > file.size || boot.fstSize > MEM1_SIZE / 2)
+      throw new Error("La ISO está incompleta o dañada (faltan el ejecutable o la lista de archivos).");
     const dol = parseDolHeader(await reader.readView(boot.dolOffset, DOL_HEADER_SIZE), boot.dolOffset);
     const fstBytes = await reader.readBytes(boot.fstOffset, boot.fstSize);
     const fst = parseFst(new DataView(fstBytes.buffer), boot.regionInfo.encoding);
@@ -119,7 +153,12 @@ class CubeEmulator {
     this.disc = { file, reader, boot, bi2, dol, fst, fstBytes, bootBytes, compat, banner };
 
     await this.loadCardForGame(boot.gameId);
-    if (compat.compatible) await this.bootFromDisc();
+    if (compat.compatible) {
+      try { await this.bootFromDisc(); }
+      catch (e) { this.disc = null; this.emit("state", this.stateName()); throw e; }      // a medio cargar: no se puede jugar
+    }
+    // Que el navegador no borre las partidas y los estados cuando le falte espacio
+    if (typeof navigator !== "undefined" && navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
     this.emit("state", this.stateName());
     return this.disc;
   }
@@ -127,6 +166,7 @@ class CubeEmulator {
   /* Prepara RAM como lo deja el IPL: low memory del OS, FST/BI2 al final de MEM1, DOL cargado. */
   async bootFromDisc() {
     const d = this.disc, bus = this.bus;
+    this.cpu.halted = true; this.cpu.haltReason = "Arranque a medias";      // cpu.reset lo quita al terminar
     await bus.init(d.reader);
     bus.setVideoStandard(d.boot.regionInfo.tvMode);
     // Juegos PAL: la consola anuncia el modo 60 Hz (EuRGB60); los que lo admiten lo ofrecen al arrancar
@@ -150,21 +190,32 @@ class CubeEmulator {
 
   /* ---------------- Estados guardados (savestates) ---------------- */
   stateKey() { return "SS_" + (this.disc ? this.disc.boot.gameId : "none"); }
-  async saveState() {
+  saveState() { return this._exclusive(() => this._saveState()); }
+  async _saveState() {
     if (!this.disc || !this.bus.wasm) throw new Error("No hay ningún juego en marcha.");
-    const bytes = await createSavestate(this);
-    await idbPut("states", this.stateKey(), bytes);
+    const key = this.stateKey(), bytes = await createSavestate(this);
+    if (!await idbPut("states", key, bytes)) {
+      this._memState = { key, bytes };
+      throw new Error("El navegador no ha podido guardarlo (¿sin espacio?). Queda en memoria hasta cerrar la pestaña: expórtalo ahora.");
+    }
+    this._memState = null;
     return bytes;
   }
-  async lastState() { const b = await idbGet("states", this.stateKey()); return b instanceof Uint8Array ? b : null; }
-  async loadState(bytes) {
+  async lastState() {
+    if (this._memState && this._memState.key === this.stateKey()) return this._memState.bytes;
+    const b = await idbGet("states", this.stateKey()); return b instanceof Uint8Array ? b : null;
+  }
+  loadState(bytes) { return this._exclusive(() => this._loadState(bytes)); }
+  async _loadState(bytes) {
     if (!this.disc || !this.bus.wasm) throw new Error("Carga primero el juego.");
+    const imported = !!bytes;
     bytes = bytes || await this.lastState();
     if (!bytes) throw new Error("Todavía no hay ningún estado guardado para este juego.");
     const head = await loadSavestate(this, bytes);
+    this._t.lastInsns = this.cpu.totalInsns; this._t.credit = 0;
     await this.restoreStateCard(head);
-    if (bytes !== (await this.lastState())) await idbPut("states", this.stateKey(), bytes);
-    this._t.lastInsns = this.cpu.totalInsns;
+    if (imported) await idbPut("states", this.stateKey(), bytes);
+    if (!this.running) this.emit("state", this.stateName());                 // p. ej. estaba "detenido" y ya se puede seguir
     return head;
   }
 
@@ -192,7 +243,12 @@ class CubeEmulator {
   /* ---------------- Control ---------------- */
   play() {
     if (this.running || !this.disc || !this.disc.compat.compatible) return;
-    if (this.cpu.halted) return this.reset(true);
+    if (this._booting) return;
+    if (this.gfx.glLost) { this._glResume = true; return; }                  // sigue solo cuando vuelva la GPU
+    if (this.cpu.halted) {
+      this.reset(true).catch(e => this.emit("status", { level: "err", text: "No se pudo reiniciar: " + e.message }));
+      return;
+    }
     if (this.audio) this.audio.start();
     this.running = true;
     const now = performance.now();
@@ -202,18 +258,36 @@ class CubeEmulator {
     this.rafId = requestAnimationFrame(this._loop);
   }
   pause() {
+    this._glResume = false;
     if (!this.running) return;
     this.running = false;
     if (this.audio) this.audio.suspend();
     if (this.rafId) cancelAnimationFrame(this.rafId);
     this.rafId = 0;
-    if (this._shot) { const grab = this._shot; this._shot = null; this.gfx.renderFrame(false); grab(); }
+    if (this._shots.length) { this.gfx.renderFrame(false); this._takeShots(); }
     this.emit("state", this.stateName());
   }
+  /* Para por un fallo (CPU detenida o excepción). */
+  _stop() {
+    this.running = false; this.rafId = 0; this.bus.onDiDone = null;
+    if (this.audio) this.audio.suspend();
+    this._takeShots();
+  }
+  _crash(err) {
+    console.error(err);
+    const gl = this.gfx.gl;
+    this._stop();
+    // La GPU puede perderse a mitad de un frame y hacer fallar una llamada antes de que llegue el aviso: no es un error
+    // del emulador, se sigue al recuperarla.
+    if (gl && gl.isContextLost && gl.isContextLost()) this._glResume = true;
+    else this.emit("status", { level: "err", text: "Error interno en " + hex32(this.cpu.pc) + ": " + err.message });
+    this.emit("state", this.stateName());
+  }
+  _takeShots() { const s = this._shots; this._shots = []; for (const grab of s) grab(); }
   async reset(autoPlay = true) {
     if (!this.disc) return;
-    this.pause();
-    await this.bootFromDisc();
+    await this._bootExclusive(() => this.disc && this.bootFromDisc());
+    if (!this.disc) return;
     this.gfx.renderFrame(false);
     this.emit("state", "ready");
     this.emit("status", { level: "info", text: "Reiniciado en " + hex32(this.disc.dol.entryPoint) });
@@ -229,7 +303,7 @@ class CubeEmulator {
         try { this.gfx.canvas.toBlob(b => (b ? res(b) : rej(new Error("No se pudo capturar la imagen"))), "image/png"); }
         catch (e) { rej(e); }
       };
-      if (this.running) this._shot = grab;
+      if (this.running) this._shots.push(grab);
       else { this.gfx.renderFrame(false); grab(); }
     });
   }
@@ -273,7 +347,7 @@ class CubeEmulator {
       const r0 = performance.now();
       const hasVideo = gfx.renderFrame(true);
       t.emaRender = t.emaRender * 0.9 + (performance.now() - r0) * 0.1;
-      if (this._shot) { const grab = this._shot; this._shot = null; grab(); }
+      if (this._shots.length) this._takeShots();
       t.frames++;
 
       if (now - t.lastStat >= 1000) {
@@ -298,18 +372,13 @@ class CubeEmulator {
       }
 
       if (cpu.halted) {
-        this.running = false;
+        this._stop();
         this.emit("status", { level: "warn", text: "Ejecución detenida: " + cpu.haltReason });
         this.emit("state", "halted");
         return;
       }
       this.rafId = requestAnimationFrame(this._loop);
-    } catch (err) {
-      this.running = false;
-      console.error(err);
-      this.emit("status", { level: "err", text: "Error interno en " + hex32(cpu.pc) + ": " + err.message });
-      this.emit("state", this.stateName());
-    }
+    } catch (err) { this._crash(err); }
   }
 
   /* La CPU paró a esperar una lectura del archivo de la ISO (cada una tarda 20-30 ms en el navegador) y los datos
@@ -325,12 +394,7 @@ class CubeEmulator {
         const i0 = cpu.totalInsns; cpu.runTimeBudget(left, t.credit); t.credit -= cpu.totalInsns - i0;
       } else cpu.runTimeBudget(left);
       if (cpu.discWait) this.bus.onDiDone = this._discResume;
-    } catch (err) {
-      this.running = false;
-      console.error(err);
-      this.emit("status", { level: "err", text: "Error interno en " + hex32(cpu.pc) + ": " + err.message });
-      this.emit("state", this.stateName());
-    }
+    } catch (err) { if (this.rafId) cancelAnimationFrame(this.rafId); this._crash(err); }
   }
 
   /* Estado de la salida de sonido en el último segundo: cola (ms), cuántas ventanas se estiraron (emulación lenta) y
@@ -386,11 +450,22 @@ class CubeEmulator {
     clearTimeout(this._cardTimer);
     this._cardTimer = setTimeout(() => this.flushCard(), 1500);
   }
-  async flushCard() {
+  flushCard() {
     clearTimeout(this._cardTimer); this._cardTimer = 0;
-    await this.mcStore.save();
+    return (this._cardFlush = this._flushCard());
+  }
+  /* Termina lo que quede por guardar de la tarjeta actual (escritura reciente del juego o guardado a medias). */
+  async settleCard() {
+    if (this._cardTimer) await this.flushCard(); else if (this._cardFlush) await this._cardFlush;
+  }
+  async _flushCard() {
+    const saved = await this.mcStore.save();
     this._cardPendingFolder = !!SaveFolder.handle;
     const toFolder = await this.flushCardToFolder(false);
+    if (!saved && !toFolder) {
+      this.emit("status", { level: "err", text: "¡La partida NO se ha guardado! El navegador no deja escribir (¿sin espacio o en modo privado?). Usa \"Exportar\" en la Memory Card antes de cerrar." });
+      return;
+    }
     this.emit("status", { level: "info", text: "Partida guardada en la Memory Card" + (toFolder ? " (carpeta)" : "") });
   }
   /* Lee la tarjeta de la carpeta; null si no hay permiso todavía (entonces no se escribe nada en la carpeta
@@ -415,7 +490,8 @@ class CubeEmulator {
         return false;
       }
     }
-    const ok = await SaveFolder.writeCard(this.disc.boot.gameId, this.mcStore.data, interactive);
+    const disc = this.disc, ok = await SaveFolder.writeCard(disc.boot.gameId, this.mcStore.data, interactive);
+    if (this.disc !== disc) return ok;                       // se cambió de juego mientras se escribía
     if (ok) this._cardPendingFolder = false;
     else if (!interactive) this.emit("cardPermission", true);
     return ok;
@@ -427,7 +503,10 @@ class CubeEmulator {
     return { blob: new Blob([this.mcStore.data], { type: "application/octet-stream" }), name: gid + "_MemoryCardA.raw" };
   }
   async importCard(buf) {
-    await this.mcStore.importBytes(buf);
+    // Cualquier otro archivo (.gci, una ISO…) sustituía a la tarjeta y se perdían las partidas
+    if (!MC_VALID_SIZES.includes(buf.length) || !(mcHeaderOk(buf) || mcIsBlank(buf)))
+      throw new Error("El archivo no es una Memory Card .raw válida; la tarjeta actual no se ha tocado.");
+    if (!await this.mcStore.importBytes(buf)) this.emit("status", { level: "warn", text: "El navegador no ha podido guardar la tarjeta importada: solo durará hasta cerrar la pestaña." });
     this.attachCard();
     if (this.disc && SaveFolder.handle) await SaveFolder.writeCard(this.disc.boot.gameId, this.mcStore.data, true);
   }

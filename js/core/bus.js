@@ -56,6 +56,7 @@ class GcBusBridge {
     this.aiDmaAt = AI_DMA_IDLE; this.arDmaAt = AI_DMA_IDLE; this.diDmaAt = AI_DMA_IDLE; this.diPending = null;
     this.nextEventAt = this.nextFieldAt;
     this.onDiDone = null;      // el emulador lo pone cuando la CPU paró a esperar una lectura del archivo
+    this.onDiscError = null;   // aviso de que el archivo de la ISO ya no se puede leer
     this.audioOut = null;      // salida de sonido (js/core/audio.js), la pone el emulador
     // Ritmo real del DMA de audio (un AIDINT por bloque, 5 ms con AX) y sonido. false = un AIDINT por campo de vídeo
     // (?audio=0). El emulador lo activa por defecto.
@@ -707,7 +708,9 @@ class GcBusBridge {
     if (cmd === 0xA8 && isDma && len > 0 && this.reader) {
       const discOff = (this.regs.di_cmdbuf1 * 4) >>> 0;
       this.traceMmio("DI_READ " + hex32(discOff) + " -> " + hex32(memPhys) + " (" + len + "B)");
-      if (memPhys + len <= MEM1_SIZE && discOff + len <= this.reader.size) {
+      // Las ISO recortadas acaban justo tras el último archivo y el juego lee múltiplos de 32 bytes o de un sector: si
+      // solo falta la cola de la lectura, se completa con ceros en vez de dar error de disco.
+      if (memPhys + len <= MEM1_SIZE && discOff < this.reader.size && discOff + len <= this.reader.size + 2048) {
         if (this.diDmaAt !== AI_DMA_IDLE) this.diDmaDone();   // no se solapan: la anterior termina antes
         // Datos ya en la caché (lo normal con la lectura adelantada): la CPU sigue corriendo y el fin llega como
         // un evento tras el tiempo de la transferencia. Antes la CPU se paraba en cada lectura hasta el siguiente
@@ -726,12 +729,13 @@ class GcBusBridge {
           const bytes = await this.reader.readBytes(discOff, len).finally(() => { if (gen === this.discGeneration) this.diBusy--; });
           if (gen !== this.discGeneration) return; // se cargó otra ISO / reset mientras leíamos
           this.mem8.set(bytes, memPhys);
+          if (bytes.length < len) this.mem8.fill(0, memPhys + bytes.length, memPhys + len);
           this.notifyRange(memPhys, len);
           this.regs.di_mar = (memPhys + len) >>> 0;
           this.regs.di_length = 0;
           this.completeDi(false);
         } catch (e) {
-          if (gen === this.discGeneration) this.completeDi(true);
+          if (gen === this.discGeneration) { this.completeDi(true); if (this.onDiscError) this.onDiscError(e); }
         }
         // La CPU paró a esperar estos datos: que siga ya, sin esperar al siguiente frame del navegador
         if (gen === this.discGeneration && this.onDiDone) { const w = this.onDiDone; this.onDiDone = null; w(); }

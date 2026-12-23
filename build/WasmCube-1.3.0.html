@@ -845,8 +845,12 @@ function bswap32(v) { return (((v & 0xFF) << 24) | ((v & 0xFF00) << 8) | ((v >>>
 
 const IDB_NAME = "CubeWasmSaves", IDB_VERSION = 3;
 
+/* Una sola conexión para toda la sesión. Antes cada lectura o escritura abría otra y ninguna se cerraba: se acumulaban
+ * y podían bloquear la actualización de la base en otra pestaña. Si el navegador la cierra, la siguiente llamada la reabre. */
+let cubeDb = null;
 function openCubeDb() {
-  return new Promise(res => {
+  if (cubeDb) return cubeDb;
+  const p = new Promise(res => {
     try {
       const req = indexedDB.open(IDB_NAME, IDB_VERSION);
       req.onupgradeneeded = () => {
@@ -855,11 +859,19 @@ function openCubeDb() {
         if (!db.objectStoreNames.contains("handles")) db.createObjectStore("handles");
         if (!db.objectStoreNames.contains("states")) db.createObjectStore("states");
       };
-      req.onsuccess = () => res(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => { db.close(); if (cubeDb === p) cubeDb = null; };
+        db.onclose = () => { if (cubeDb === p) cubeDb = null; };
+        res(db);
+      };
       req.onerror = () => res(null);
       req.onblocked = () => res(null);
     } catch { res(null); }
   });
+  cubeDb = p;
+  p.then(db => { if (!db && cubeDb === p) cubeDb = null; });      // no se pudo abrir: se reintenta la próxima vez
+  return p;
 }
 
 function idbGet(store, key) {
@@ -872,14 +884,18 @@ function idbGet(store, key) {
   }));
 }
 
-function idbPut(store, key, value) {
+function idbPut(store, key, value) { return idbPutAll(store, [[key, value]]); }
+
+/* Escribe varias claves en una sola transacción (o todas o ninguna) → true si quedaron guardadas. Con el disco lleno
+ * el navegador solo avisa con "abort": sin atenderlo, la promesa no terminaba nunca. */
+function idbPutAll(store, pairs) {
   return openCubeDb().then(db => new Promise(res => {
     if (!db) return res(false);
     try {
-      const tx = db.transaction(store, "readwrite");
-      tx.objectStore(store).put(value, key);
-      tx.oncomplete = () => res(true); tx.onerror = () => res(false);
-    } catch { res(false); }
+      const tx = db.transaction(store, "readwrite"), os = tx.objectStore(store);
+      tx.oncomplete = () => res(true); tx.onerror = tx.onabort = () => res(false);
+      for (const [k, v] of pairs) os.put(v, k);
+    } catch { cubeDb = null; res(false); }
   }));
 }
 
@@ -895,9 +911,11 @@ function mcNormalize(buf) {
 class MemoryCardStore {
   constructor() { this.data = new Uint8Array(MC_SIZE).fill(0xFF); this.gameKey = "MC_A_DEFAULT"; this.time = 0; this.formatted = false; }
   async loadForGame(gameId) {
-    this.gameKey = "MC_A_" + gameId;
-    const saved = await idbGet("cards", this.gameKey);
-    this.time = (await idbGet("cards", this.gameKey + ":time")) || 0;
+    // La clave cambia a la vez que los datos, después de leer: si no, un guardado que cayera en medio escribiría la
+    // tarjeta del juego anterior con la clave del nuevo.
+    const key = "MC_A_" + gameId;
+    const saved = await idbGet("cards", key), time = (await idbGet("cards", key + ":time")) || 0;
+    this.gameKey = key; this.time = time;
     this.data = saved instanceof Uint8Array && saved.length >= 5 * MC_BLOCK ? mcNormalize(saved) : new Uint8Array(MC_SIZE).fill(0xFF);
     if (!(saved instanceof Uint8Array)) this.time = 0;
   }
@@ -908,11 +926,7 @@ class MemoryCardStore {
     return this.formatted;
   }
   touch() { this.time = Date.now(); }
-  async save() {
-    const ok = await idbPut("cards", this.gameKey, this.data);
-    await idbPut("cards", this.gameKey + ":time", this.time);
-    return ok;
-  }
+  save() { return idbPutAll("cards", [[this.gameKey, this.data], [this.gameKey + ":time", this.time]]); }
   /* Reemplaza la tarjeta. Devuelve los bytes nuevos: si cambia el tamaño, el bus tiene que volver a conectarla. */
   importBytes(buf, time) {
     this.data = mcNormalize(buf);
@@ -1004,6 +1018,8 @@ const RecentGames = {
 /* WasmCube — lectura de imagen ISO/GCM y parsers de cabeceras (boot.bin, DOL, FST, banner). */
 "use strict";
 
+const DISC_RETRY_MS = [100, 400, 1500];     // esperas entre reintentos de una lectura fallida
+
 /* Lector por streaming con caché LRU de bloques: la ISO nunca se carga entera en RAM
  * (importante en Chromebooks de 4 GB) y las lecturas repetidas del DVD no tocan disco. */
 class DiscStreamReader {
@@ -1016,6 +1032,17 @@ class DiscStreamReader {
     this.runBlocks = 4; this.pending = new Map(); this.lastIdx = -2;
     this.lastBlock = Math.ceil(this.size / this.blockSize);
   }
+  /* Lee del archivo con reintentos: un disco externo que se duerme o una unidad de red fallan a veces una sola vez, y
+   * sin reintentar el juego recibía un error de lectura del DVD y se quedaba en su pantalla de error. */
+  async _read(off, end) {
+    for (let i = 0; ; i++) {
+      try { return new Uint8Array(await this.file.slice(off, end).arrayBuffer()); }
+      catch (e) {
+        if (i >= DISC_RETRY_MS.length) throw new Error("No se puede leer el archivo del juego (¿se movió, se borró o se desconectó el disco?). Vuelve a cargarlo.", { cause: e });
+        await new Promise(r => setTimeout(r, DISC_RETRY_MS[i]));
+      }
+    }
+  }
   _put(idx, b) {
     this.cache.delete(idx); this.cache.set(idx, b);
     while (this.cache.size > this.maxBlocks) this.cache.delete(this.cache.keys().next().value);
@@ -1026,8 +1053,7 @@ class DiscStreamReader {
     let n = 0;
     while (n < this.runBlocks && idx + n < this.lastBlock && !this.cache.has(idx + n) && !this.pending.has(idx + n)) n++;
     if (!n) return null;
-    const p = this.file.slice(idx * bs, Math.min(this.size, (idx + n) * bs)).arrayBuffer().then(buf => {
-      const all = new Uint8Array(buf);
+    const p = this._read(idx * bs, Math.min(this.size, (idx + n) * bs)).then(all => {
       this.totalBytesRead += all.length;
       for (let k = 0; k < n && k * bs < all.length; k++) this._put(idx + k, all.subarray(k * bs, Math.min(all.length, (k + 1) * bs)));
     }).finally(() => { for (let k = 0; k < n; k++) if (this.pending.get(idx + k) === p) this.pending.delete(idx + k); });
@@ -1053,7 +1079,7 @@ class DiscStreamReader {
       b = this.cache.get(idx);
       if (!b) {                                        // expulsado antes de usarlo: se lee solo
         const off = idx * this.blockSize;
-        b = new Uint8Array(await this.file.slice(off, Math.min(this.size, off + this.blockSize)).arrayBuffer());
+        b = await this._read(off, Math.min(this.size, off + this.blockSize));
         this.totalBytesRead += b.length; this._put(idx, b);
       }
     }
@@ -1080,7 +1106,7 @@ class DiscStreamReader {
     const out = new Uint8Array(len);
     // Lecturas grandes (carga del DOL, DMAs de varios MB) van directas, sin ensuciar la caché.
     if (len > this.blockSize * 4) {
-      out.set(new Uint8Array(await this.file.slice(off, off + len).arrayBuffer()));
+      out.set(await this._read(off, off + len));
       this.totalBytesRead += len;
       return out;
     }
@@ -1734,6 +1760,12 @@ class AudioOut {
     const attempt = (url, mode) => this.ctx.audioWorklet.addModule(url).then(() => {
       this.node = new AudioWorkletNode(this.ctx, "cube-audio", { numberOfInputs: 0, outputChannelCount: [2] });
       this.port = this.node.port;
+      // Si el procesador lanza, el navegador lo deja mudo para siempre: se pasa a la salida de reserva
+      this.node.onprocessorerror = () => {
+        console.warn("Audio: el AudioWorklet falló, se usa ScriptProcessor");
+        this.ready = false; this.node.disconnect(); if (this.gain) this.gain.disconnect();
+        this.startScriptProcessor();
+      };
       this.port.onmessage = e => { if (e.data && e.data.grains !== undefined) this.onStats(e.data); };
       this.connect(mode);
     });
@@ -2026,6 +2058,7 @@ class GcBusBridge {
     this.aiDmaAt = AI_DMA_IDLE; this.arDmaAt = AI_DMA_IDLE; this.diDmaAt = AI_DMA_IDLE; this.diPending = null;
     this.nextEventAt = this.nextFieldAt;
     this.onDiDone = null;      // el emulador lo pone cuando la CPU paró a esperar una lectura del archivo
+    this.onDiscError = null;   // aviso de que el archivo de la ISO ya no se puede leer
     this.audioOut = null;      // salida de sonido (js/core/audio.js), la pone el emulador
     // Ritmo real del DMA de audio (un AIDINT por bloque, 5 ms con AX) y sonido. false = un AIDINT por campo de vídeo
     // (?audio=0). El emulador lo activa por defecto.
@@ -2677,7 +2710,9 @@ class GcBusBridge {
     if (cmd === 0xA8 && isDma && len > 0 && this.reader) {
       const discOff = (this.regs.di_cmdbuf1 * 4) >>> 0;
       this.traceMmio("DI_READ " + hex32(discOff) + " -> " + hex32(memPhys) + " (" + len + "B)");
-      if (memPhys + len <= MEM1_SIZE && discOff + len <= this.reader.size) {
+      // Las ISO recortadas acaban justo tras el último archivo y el juego lee múltiplos de 32 bytes o de un sector: si
+      // solo falta la cola de la lectura, se completa con ceros en vez de dar error de disco.
+      if (memPhys + len <= MEM1_SIZE && discOff < this.reader.size && discOff + len <= this.reader.size + 2048) {
         if (this.diDmaAt !== AI_DMA_IDLE) this.diDmaDone();   // no se solapan: la anterior termina antes
         // Datos ya en la caché (lo normal con la lectura adelantada): la CPU sigue corriendo y el fin llega como
         // un evento tras el tiempo de la transferencia. Antes la CPU se paraba en cada lectura hasta el siguiente
@@ -2696,12 +2731,13 @@ class GcBusBridge {
           const bytes = await this.reader.readBytes(discOff, len).finally(() => { if (gen === this.discGeneration) this.diBusy--; });
           if (gen !== this.discGeneration) return; // se cargó otra ISO / reset mientras leíamos
           this.mem8.set(bytes, memPhys);
+          if (bytes.length < len) this.mem8.fill(0, memPhys + bytes.length, memPhys + len);
           this.notifyRange(memPhys, len);
           this.regs.di_mar = (memPhys + len) >>> 0;
           this.regs.di_length = 0;
           this.completeDi(false);
         } catch (e) {
-          if (gen === this.discGeneration) this.completeDi(true);
+          if (gen === this.discGeneration) { this.completeDi(true); if (this.onDiscError) this.onDiscError(e); }
         }
         // La CPU paró a esperar estos datos: que siga ya, sin esperar al siguiente frame del navegador
         if (gen === this.discGeneration && this.onDiDone) { const w = this.onDiDone; this.onDiDone = null; w(); }
@@ -5122,7 +5158,15 @@ class GxHardware {
     this.flush(); this.gsOk = false;
     const old = { c: this.colorTex, z: this.zTex, d: this.depthRb, f: this.fbo, S: this.S };
     this.S = k;
-    this.makeEfb();
+    // Sin memoria de vídeo para esa resolución: se queda la que había (antes el error impedía hasta abrir la página)
+    try { this.makeEfb(); }
+    catch (e) {
+      console.warn("GX GPU: sin memoria para la resolución " + k + "×:", e);
+      gl.deleteTexture(this.colorTex); gl.deleteTexture(this.zTex); gl.deleteRenderbuffer(this.depthRb); gl.deleteFramebuffer(this.fbo);
+      this.colorTex = old.c; this.zTex = old.z; this.depthRb = old.d; this.fbo = old.f; this.S = old.S;
+      this.restoreDefault();
+      return this.S;
+    }
     // Copia escalada del contenido anterior (color y Z), para que el cambio en marcha no deje un frame negro
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, old.f); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.fbo);
     gl.readBuffer(gl.COLOR_ATTACHMENT0); gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.NONE]);
@@ -6377,6 +6421,40 @@ class FlipperWebGL2 {
     this.resetState();
     if (this.gl) this.initShaders();
     this.gpuName = this.detectGpuName();
+    this.watchContext();
+  }
+
+  /* El navegador puede quitarle la GPU a la página (reinicio del driver, suspensión del portátil, falta de memoria de
+   * vídeo). Sin preventDefault() no la devuelve nunca; al devolverla, todos los objetos de WebGL han desaparecido y hay
+   * que crearlos de nuevo. onContext("lost" | "restored" | "failed") lo pone el emulador, que para y reanuda. */
+  watchContext() {
+    const c = this.canvas;
+    this.glLost = false; this.onContext = null; this.lostMode = null; this.lostScale = 0;
+    if (!this.gl || !c || !c.addEventListener) return;
+    c.addEventListener("webglcontextlost", e => {
+      e.preventDefault(); this.glLost = true;
+      if (this.onContext) this.onContext("lost");
+    });
+    c.addEventListener("webglcontextrestored", () => {
+      this.glLost = false;
+      let ok = false;
+      try { ok = this.rebuildGl(); } catch (e) { console.error("No se pudieron rehacer los gráficos:", e); }
+      if (this.onContext) this.onContext(ok ? "restored" : "failed");
+    });
+  }
+  /* Rehace shaders, texturas y renderizador tras recuperar la GPU. El EFB y las copias que solo vivían en ella se
+   * pierden, igual que al cargar un estado: el juego los vuelve a dibujar en los siguientes frames. */
+  rebuildGl() {
+    const mode = this.lostMode || this.renderMode, scale = this.lostScale || (this.hw ? this.hw.S : 1), wasGpu = this.renderMode === "gpu";
+    this.lostMode = null; this.lostScale = 0;
+    this.hw = null; this.renderMode = "soft"; this.drawState = null; this.stateDirty = true;
+    this.peekCRows.fill(-1); this.peekZRows.fill(-1); this.copiesSinceShow = 1;
+    for (const u of this.texUnits) u.gpuTex = null;
+    if (wasGpu) this.efb32.fill(this.clearColor);              // la copia en RAM no se actualiza en modo GPU: es vieja
+    this.initShaders();
+    if (!this.shadersOk) return false;
+    this.setRenderer(mode); this.setResScale(scale);
+    return true;
   }
 
   /* Tras cargar un estado guardado: descarta todo lo derivado de los registros y de la RAM. */
@@ -6413,6 +6491,7 @@ class FlipperWebGL2 {
    * manda el software y en cada frame se mide cuánto difiere la imagen de la GPU). */
   setRenderer(mode) {
     if (mode !== "gpu" && mode !== "compare") mode = "soft";
+    if (this.glLost) { this.lostMode = mode; return this.renderMode; }      // se aplica al recuperar la GPU
     if (mode !== "soft" && !this.hw && this.gl && typeof GxHardware === "function") {
       const hw = new GxHardware(this.gl, this.efbW, this.efbH);
       if (hw.ok) { this.hw = hw; hw.xfWords = this.xf; } else this.hwError = hw.error;
@@ -6548,7 +6627,8 @@ class FlipperWebGL2 {
         // PE_CTRL = PE_CTRL | 4, que reescribe también el bit de FINISH pendiente y lo borraba: el juego se quedaba
         // esperando el draw done para siempre (pantalla negra en Sunshine al terminar un vídeo).
         const reg = m[pos];
-        if ((reg === 0x45 || reg === 0x48) && m === this.bus.gxWgp && this.pePending()) {
+        // (con la FIFO casi llena no se espera: lo que no cupiera se perdería y desincronizaría todos los comandos)
+        if ((reg === 0x45 || reg === 0x48) && m === this.bus.gxWgp && end < m.length - 65536 && this.pePending()) {
           if (++this.peStall < 4096) return start;                           // (tope por si la CPU no la atiende)
         }
         this.peStall = 0;
@@ -7545,6 +7625,7 @@ class FlipperWebGL2 {
           this.xfbInfo = { addr: dst, w: w & ~1, h: lines, stride: (this.bp[0x4D] & 0x3FF) * 32 || w * 2, gpu: true };
         }
         this.trisThisFrame = 0; this.hw.endFrame();
+        if ((this.frameNo & 63) === 0) this.dropStaleCopies();
         this.efbCopies++; this.frameNo++; this.stateDirty = true;
         if ((val & (1 << 11))) this.clearEfb(sx, sy, w, h);
         return;
@@ -7693,7 +7774,14 @@ class FlipperWebGL2 {
     const px = this.hw.readCopy(e), w = e.w;
     this.hw.dropCopy(dst);
     encodeGxTexture(this.bus.mem8, dst, e.w, e.h, e.layout, false, e.stride, (x, y) => px[y * w + x]);
-    this.invalidateTextures(dst, e.len);
+    this.invalidateTextures(dst, e.len); this.bus.notifyRange(dst, e.len);
+  }
+  /* Las copias que el juego ya pisó en la RAM no se volverán a usar: se liberan. Antes solo se borraban si el juego
+   * leía justo esa dirección, y con direcciones que cambian (cada zona del juego) la memoria de vídeo crecía sin fin. */
+  dropStaleCopies() {
+    const m = this.bus.mem8;
+    for (const [a, c] of this.hw.copies)
+      if (((m[a] << 24 | m[a + 1] << 16 | m[a + 2] << 8 | m[a + 3]) >>> 0) !== c.sig) this.hw.dropCopy(a);
   }
 
   copyEfbToTexture(val, dst, sx, sy, w, h, stride) {
@@ -7756,11 +7844,14 @@ class FlipperWebGL2 {
     if (w >= 64 && h >= 48 && (w !== c.width || h !== c.height)) { c.width = w; c.height = h; }
   }
   /* Resolución interna del renderizador de la GPU (1 = nativa 640×528 … 4). Devuelve la aplicada. */
-  setResScale(k) { return this.hw ? this.hw.setScale(k) : 1; }
+  setResScale(k) {
+    if (this.glLost) { this.lostScale = k; return k; }
+    return this.hw ? this.hw.setScale(k) : 1;
+  }
 
   renderFrame(isRunning) {
     const gl = this.gl;
-    if (!gl || !this.shadersOk) return false;
+    if (!gl || !this.shadersOk || this.glLost) return false;
     if (this.hw !== null) { this.hw.flush(); this.hw.restoreDefault(); }
     const xfb = this.getActiveXfbPhys();
     this.fitCanvas();
@@ -7920,7 +8011,9 @@ class InputManager {
   }
   static axis(v) { return Math.max(0, Math.min(255, Math.round(128 + v * 127))); }
   static firstPad() {
-    const pads = (typeof navigator !== "undefined" && navigator.getGamepads) ? navigator.getGamepads() : [];
+    let pads = [];
+    // Dentro de un iframe sin permiso para mandos getGamepads() lanza: no debe parar la emulación
+    try { if (typeof navigator !== "undefined" && navigator.getGamepads) pads = navigator.getGamepads(); } catch { /* sin mandos */ }
     for (const gp of pads) if (gp && gp.connected) return gp;
     return null;
   }
@@ -7957,7 +8050,9 @@ class InputManager {
       else if (v >= 0.5) buttons |= ctl.bit;
     }
     const cl = x => x > 1 ? 1 : x < -1 ? -1 : x;
-    s.buttons = this.enabled ? buttons : 0;
+    // Con un diálogo abierto (ayuda, controles) el juego no recibe nada: antes los sticks y gatillos sí pasaban
+    if (!this.enabled) { buttons = 0; l = r = 0; st.sx = st.sy = st.cx = st.cy = 0; }
+    s.buttons = buttons;
     s.stickX = InputManager.axis(cl(st.sx)); s.stickY = InputManager.axis(cl(st.sy));
     s.cX = InputManager.axis(cl(st.cx)); s.cY = InputManager.axis(cl(st.cy));
     s.l = Math.round(l * 255); s.r = Math.round(r * 255);
@@ -8005,7 +8100,8 @@ function ssUnpack(p, blobs, cur, ctx) {
   let o = cur;
   if (p.$c) {
     const C = SS_CLASSES()[p.$c];
-    if (!o || !(o instanceof C)) { o = Object.create(C.prototype); o.bus = ctx.bus; }
+    // El ucode se rehace entero: sus campos se crean sobre la marcha y los que no trae el estado serían de la partida actual
+    if (!o || !(o instanceof C) || p.$c === "DspUcodeHle") { o = Object.create(C.prototype); o.bus = ctx.bus; }
   } else if (!o || typeof o !== "object") o = {};
   for (const k of Object.keys(p)) if (k !== "$c") o[k] = ssUnpack(p[k], blobs, o[k], ctx);
   return o;
@@ -8037,17 +8133,57 @@ async function createSavestate(emu) {
   return ssGzip(out, true);
 }
 
+const SS_ARRAYS = new Set(["Uint8Array", "Int8Array", "Uint8ClampedArray", "Uint16Array", "Int16Array", "Uint32Array", "Int32Array", "Float32Array", "Float64Array"]);
+/* Comprueba el estado entero antes de tocar nada: si el archivo está cortado o dañado, la partida en curso sigue intacta. */
+function ssCheck(p, blobs) {
+  if (p === null || typeof p !== "object") return;
+  if (Array.isArray(p)) { for (const x of p) ssCheck(x, blobs); return; }
+  if (p.$t !== undefined) {
+    if (!SS_ARRAYS.has(p.$t) || !blobs[p.$b] || blobs[p.$b].length % globalThis[p.$t].BYTES_PER_ELEMENT) throw new Error("bloque no válido");
+    return;
+  }
+  if (p.$c !== undefined && !SS_CLASSES()[p.$c]) throw new Error("clase desconocida");
+  for (const k of Object.keys(p)) ssCheck(p[k], blobs);
+}
+/* Las memorias y los registros se rellenan en su sitio (el JIT captura sus vistas): tienen que medir lo mismo. */
+function ssCheckSizes(obj, packed, fields, blobs) {
+  if (!packed || typeof packed !== "object") throw new Error("faltan datos");
+  for (const k of Object.keys(packed)) {
+    if (!fields.includes(k)) throw new Error("campo desconocido " + k);
+    if (ArrayBuffer.isView(obj[k]) && !(packed[k] && packed[k].$t && blobs[packed[k].$b].length === obj[k].byteLength)) throw new Error("tamaño de " + k);
+  }
+}
+/* Descomprime y separa cabecera y bloques. */
+async function ssParse(gz) {
+  const raw = await ssGzip(gz, false), dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  if (raw[0] !== 0x43 || raw[1] !== 0x57 || raw[2] !== 0x53 || raw[3] !== 0x53) throw new Error("firma");
+  if (dv.getUint32(4) !== SAVESTATE_VERSION) return { version: dv.getUint32(4) };
+  const jl = dv.getUint32(8), head = JSON.parse(new TextDecoder().decode(raw.subarray(12, 12 + jl)));
+  const blobs = []; let o = 12 + jl;
+  while (o < raw.length) {
+    const n = dv.getUint32(o);
+    if (o + 4 + n > raw.length) throw new Error("archivo cortado");
+    blobs.push(raw.subarray(o + 4, o + 4 + n)); o += 4 + n;
+  }
+  return { version: SAVESTATE_VERSION, head, blobs };
+}
+
 /* Restaura un estado creado por createSavestate. Devuelve la cabecera (juego, fecha). */
 async function loadSavestate(emu, gz) {
-  const raw = await ssGzip(gz, false), dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-  if (raw[0] !== 0x43 || raw[1] !== 0x57 || raw[2] !== 0x53 || raw[3] !== 0x53) throw new Error("No es un estado de WasmCube.");
-  if (dv.getUint32(4) !== SAVESTATE_VERSION) throw new Error("Estado de otra versión de WasmCube.");
-  const jl = dv.getUint32(8), head = JSON.parse(new TextDecoder().decode(raw.subarray(12, 12 + jl)));
+  const bad = e => new Error("El archivo no es un estado de WasmCube o está dañado (" + (e && e.message || e) + ").");
+  let st;
+  try { st = await ssParse(gz); } catch (e) { throw bad(e); }
+  if (st.version !== SAVESTATE_VERSION) throw new Error("Estado de otra versión de WasmCube.");
+  const { head, blobs } = st;
   if (emu.disc && head.game && head.game !== emu.disc.boot.gameId) throw new Error("Este estado es de otro juego (" + head.game + ").");
-  const blobs = []; let o = 12 + jl;
-  while (o < raw.length) { const n = dv.getUint32(o); blobs.push(raw.subarray(o + 4, o + 4 + n)); o += 4 + n; }
   const cpu = emu.cpu, bus = emu.bus, gfx = emu.gfx, ctx = { bus };
+  try {
+    ssCheck(head, blobs);
+    ssCheckSizes(cpu, head.cpu, SS_CPU_FIELDS, blobs); ssCheckSizes(bus, head.bus, SS_BUS_FIELDS, blobs); ssCheckSizes(gfx, head.gfx, SS_GFX_FIELDS, blobs);
+  } catch (e) { throw bad(e); }
   ssPut(cpu, head.cpu, blobs, ctx); ssPut(bus, head.bus, blobs, ctx); ssPut(gfx, head.gfx, blobs, ctx);
+  // El tamaño que anuncia la tarjeta es el de la conectada ahora, que puede no ser la del estado (tarjeta importada)
+  if (bus.memCard && bus.memCard.data) bus.memCard.id = (bus.memCard.data.length / 0x20000) >>> 0;
   // Bytes de la tarjeta del estado (los aplica Emulator.loadState, que también la guarda en disco)
   head.cardBytes = head.card !== undefined && blobs[head.card] ? blobs[head.card].slice() : null;
   // Todo lo derivado se reconstruye: código JIT, cachés de vértices/texturas/estado, lecturas de DVD en curso
@@ -8122,6 +8258,9 @@ class CubeEmulator {
     this.applySettings(this.settings);
     this.stats = { fps: 0, gameFps: 0, mips: 0, speedPct: 0 };
     this._t = { lastFrame: 0, lastStat: 0, lastInsns: 0, frames: 0, copies: 0, emaFrame: 16.7, emaRender: 1 };
+    this._opTail = Promise.resolve(); this._booting = 0; this._glResume = false; this._memState = null; this._shots = [];
+    this.gfx.onContext = ev => this._onGlContext(ev);
+    this.bus.onDiscError = e => this.emit("status", { level: "err", text: e.message });
     this._loop = this._loop.bind(this); this._discResume = this._discResume.bind(this);
   }
 
@@ -8173,9 +8312,37 @@ class CubeEmulator {
     return this.settings;
   }
 
+  /* Cargar un juego, reiniciar y los estados guardados van de uno en uno: todos esperan al disco o a IndexedDB a mitad de
+   * camino, y dos a la vez (dos archivos soltados seguidos, F4 durante un reinicio) mezclaban la memoria de los dos. */
+  async _exclusive(fn) {
+    const prev = this._opTail;
+    let done; this._opTail = new Promise(r => { done = r; });
+    try { await prev; return await fn(); } finally { done(); }
+  }
+  /* Igual, con la RAM a medio preparar: mientras dura no se puede jugar. */
+  async _bootExclusive(fn) {
+    this.pause(); this._booting++;
+    try { return await this._exclusive(fn); } finally { this._booting--; }
+  }
+
+  /* La GPU se perdió o volvió (ver watchContext en gpu.js). El juego espera parado y sigue solo donde estaba. */
+  _onGlContext(ev) {
+    if (ev === "lost") {
+      const was = this.running || this._glResume;
+      this.pause(); this._glResume = was;
+      this.emit("status", { level: "warn", text: "El navegador ha perdido la tarjeta gráfica. El juego espera a recuperarla; si no vuelve en unos segundos, guarda un estado (F2) y recarga la página." });
+      return;
+    }
+    if (ev === "failed") { this._glResume = false; this.emit("status", { level: "err", text: "No se pudieron recuperar los gráficos. Guarda un estado (F2) y recarga la página." }); return; }
+    this.resScale = this.gfx.hw ? this.gfx.hw.S : 1;
+    this.emit("status", { level: "info", text: "Gráficos recuperados", clear: true });
+    if (this._glResume) { this._glResume = false; this.play(); } else this.gfx.renderFrame(false);
+  }
+
   /* ---------------- Carga de disco ---------------- */
-  async loadIso(file, bannerCanvas) {
-    this.pause();
+  loadIso(file, bannerCanvas) { return this._bootExclusive(() => this._loadIso(file, bannerCanvas)); }
+  async _loadIso(file, bannerCanvas) {
+    await this.settleCard();                                 // la partida del juego anterior, antes de cambiar de tarjeta
     const reader = new DiscStreamReader(file, this.preset.discCache);
     if (file.size < APPLOADER_OFFSET + 0x20) throw new Error("El archivo es demasiado pequeño para ser una ISO de GameCube.");
     const bootBytes = await reader.readBytes(0, BOOT_HEADER_SIZE);
@@ -8189,6 +8356,9 @@ class CubeEmulator {
     }
     const bi2View = await reader.readView(BI2_OFFSET, 0x20);
     const bi2 = { simMemSize: bi2View.getUint32(4, false) >>> 0 };
+    // ISO cortada (descarga a medias): se dice claro en vez de fallar con un error interno o arrancar con datos a cero
+    if (boot.dolOffset + DOL_HEADER_SIZE > file.size || boot.fstOffset + boot.fstSize > file.size || boot.fstSize > MEM1_SIZE / 2)
+      throw new Error("La ISO está incompleta o dañada (faltan el ejecutable o la lista de archivos).");
     const dol = parseDolHeader(await reader.readView(boot.dolOffset, DOL_HEADER_SIZE), boot.dolOffset);
     const fstBytes = await reader.readBytes(boot.fstOffset, boot.fstSize);
     const fst = parseFst(new DataView(fstBytes.buffer), boot.regionInfo.encoding);
@@ -8202,7 +8372,12 @@ class CubeEmulator {
     this.disc = { file, reader, boot, bi2, dol, fst, fstBytes, bootBytes, compat, banner };
 
     await this.loadCardForGame(boot.gameId);
-    if (compat.compatible) await this.bootFromDisc();
+    if (compat.compatible) {
+      try { await this.bootFromDisc(); }
+      catch (e) { this.disc = null; this.emit("state", this.stateName()); throw e; }      // a medio cargar: no se puede jugar
+    }
+    // Que el navegador no borre las partidas y los estados cuando le falte espacio
+    if (typeof navigator !== "undefined" && navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
     this.emit("state", this.stateName());
     return this.disc;
   }
@@ -8210,6 +8385,7 @@ class CubeEmulator {
   /* Prepara RAM como lo deja el IPL: low memory del OS, FST/BI2 al final de MEM1, DOL cargado. */
   async bootFromDisc() {
     const d = this.disc, bus = this.bus;
+    this.cpu.halted = true; this.cpu.haltReason = "Arranque a medias";      // cpu.reset lo quita al terminar
     await bus.init(d.reader);
     bus.setVideoStandard(d.boot.regionInfo.tvMode);
     // Juegos PAL: la consola anuncia el modo 60 Hz (EuRGB60); los que lo admiten lo ofrecen al arrancar
@@ -8233,21 +8409,32 @@ class CubeEmulator {
 
   /* ---------------- Estados guardados (savestates) ---------------- */
   stateKey() { return "SS_" + (this.disc ? this.disc.boot.gameId : "none"); }
-  async saveState() {
+  saveState() { return this._exclusive(() => this._saveState()); }
+  async _saveState() {
     if (!this.disc || !this.bus.wasm) throw new Error("No hay ningún juego en marcha.");
-    const bytes = await createSavestate(this);
-    await idbPut("states", this.stateKey(), bytes);
+    const key = this.stateKey(), bytes = await createSavestate(this);
+    if (!await idbPut("states", key, bytes)) {
+      this._memState = { key, bytes };
+      throw new Error("El navegador no ha podido guardarlo (¿sin espacio?). Queda en memoria hasta cerrar la pestaña: expórtalo ahora.");
+    }
+    this._memState = null;
     return bytes;
   }
-  async lastState() { const b = await idbGet("states", this.stateKey()); return b instanceof Uint8Array ? b : null; }
-  async loadState(bytes) {
+  async lastState() {
+    if (this._memState && this._memState.key === this.stateKey()) return this._memState.bytes;
+    const b = await idbGet("states", this.stateKey()); return b instanceof Uint8Array ? b : null;
+  }
+  loadState(bytes) { return this._exclusive(() => this._loadState(bytes)); }
+  async _loadState(bytes) {
     if (!this.disc || !this.bus.wasm) throw new Error("Carga primero el juego.");
+    const imported = !!bytes;
     bytes = bytes || await this.lastState();
     if (!bytes) throw new Error("Todavía no hay ningún estado guardado para este juego.");
     const head = await loadSavestate(this, bytes);
+    this._t.lastInsns = this.cpu.totalInsns; this._t.credit = 0;
     await this.restoreStateCard(head);
-    if (bytes !== (await this.lastState())) await idbPut("states", this.stateKey(), bytes);
-    this._t.lastInsns = this.cpu.totalInsns;
+    if (imported) await idbPut("states", this.stateKey(), bytes);
+    if (!this.running) this.emit("state", this.stateName());                 // p. ej. estaba "detenido" y ya se puede seguir
     return head;
   }
 
@@ -8275,7 +8462,12 @@ class CubeEmulator {
   /* ---------------- Control ---------------- */
   play() {
     if (this.running || !this.disc || !this.disc.compat.compatible) return;
-    if (this.cpu.halted) return this.reset(true);
+    if (this._booting) return;
+    if (this.gfx.glLost) { this._glResume = true; return; }                  // sigue solo cuando vuelva la GPU
+    if (this.cpu.halted) {
+      this.reset(true).catch(e => this.emit("status", { level: "err", text: "No se pudo reiniciar: " + e.message }));
+      return;
+    }
     if (this.audio) this.audio.start();
     this.running = true;
     const now = performance.now();
@@ -8285,18 +8477,36 @@ class CubeEmulator {
     this.rafId = requestAnimationFrame(this._loop);
   }
   pause() {
+    this._glResume = false;
     if (!this.running) return;
     this.running = false;
     if (this.audio) this.audio.suspend();
     if (this.rafId) cancelAnimationFrame(this.rafId);
     this.rafId = 0;
-    if (this._shot) { const grab = this._shot; this._shot = null; this.gfx.renderFrame(false); grab(); }
+    if (this._shots.length) { this.gfx.renderFrame(false); this._takeShots(); }
     this.emit("state", this.stateName());
   }
+  /* Para por un fallo (CPU detenida o excepción). */
+  _stop() {
+    this.running = false; this.rafId = 0; this.bus.onDiDone = null;
+    if (this.audio) this.audio.suspend();
+    this._takeShots();
+  }
+  _crash(err) {
+    console.error(err);
+    const gl = this.gfx.gl;
+    this._stop();
+    // La GPU puede perderse a mitad de un frame y hacer fallar una llamada antes de que llegue el aviso: no es un error
+    // del emulador, se sigue al recuperarla.
+    if (gl && gl.isContextLost && gl.isContextLost()) this._glResume = true;
+    else this.emit("status", { level: "err", text: "Error interno en " + hex32(this.cpu.pc) + ": " + err.message });
+    this.emit("state", this.stateName());
+  }
+  _takeShots() { const s = this._shots; this._shots = []; for (const grab of s) grab(); }
   async reset(autoPlay = true) {
     if (!this.disc) return;
-    this.pause();
-    await this.bootFromDisc();
+    await this._bootExclusive(() => this.disc && this.bootFromDisc());
+    if (!this.disc) return;
     this.gfx.renderFrame(false);
     this.emit("state", "ready");
     this.emit("status", { level: "info", text: "Reiniciado en " + hex32(this.disc.dol.entryPoint) });
@@ -8312,7 +8522,7 @@ class CubeEmulator {
         try { this.gfx.canvas.toBlob(b => (b ? res(b) : rej(new Error("No se pudo capturar la imagen"))), "image/png"); }
         catch (e) { rej(e); }
       };
-      if (this.running) this._shot = grab;
+      if (this.running) this._shots.push(grab);
       else { this.gfx.renderFrame(false); grab(); }
     });
   }
@@ -8356,7 +8566,7 @@ class CubeEmulator {
       const r0 = performance.now();
       const hasVideo = gfx.renderFrame(true);
       t.emaRender = t.emaRender * 0.9 + (performance.now() - r0) * 0.1;
-      if (this._shot) { const grab = this._shot; this._shot = null; grab(); }
+      if (this._shots.length) this._takeShots();
       t.frames++;
 
       if (now - t.lastStat >= 1000) {
@@ -8381,18 +8591,13 @@ class CubeEmulator {
       }
 
       if (cpu.halted) {
-        this.running = false;
+        this._stop();
         this.emit("status", { level: "warn", text: "Ejecución detenida: " + cpu.haltReason });
         this.emit("state", "halted");
         return;
       }
       this.rafId = requestAnimationFrame(this._loop);
-    } catch (err) {
-      this.running = false;
-      console.error(err);
-      this.emit("status", { level: "err", text: "Error interno en " + hex32(cpu.pc) + ": " + err.message });
-      this.emit("state", this.stateName());
-    }
+    } catch (err) { this._crash(err); }
   }
 
   /* La CPU paró a esperar una lectura del archivo de la ISO (cada una tarda 20-30 ms en el navegador) y los datos
@@ -8408,12 +8613,7 @@ class CubeEmulator {
         const i0 = cpu.totalInsns; cpu.runTimeBudget(left, t.credit); t.credit -= cpu.totalInsns - i0;
       } else cpu.runTimeBudget(left);
       if (cpu.discWait) this.bus.onDiDone = this._discResume;
-    } catch (err) {
-      this.running = false;
-      console.error(err);
-      this.emit("status", { level: "err", text: "Error interno en " + hex32(cpu.pc) + ": " + err.message });
-      this.emit("state", this.stateName());
-    }
+    } catch (err) { if (this.rafId) cancelAnimationFrame(this.rafId); this._crash(err); }
   }
 
   /* Estado de la salida de sonido en el último segundo: cola (ms), cuántas ventanas se estiraron (emulación lenta) y
@@ -8469,11 +8669,22 @@ class CubeEmulator {
     clearTimeout(this._cardTimer);
     this._cardTimer = setTimeout(() => this.flushCard(), 1500);
   }
-  async flushCard() {
+  flushCard() {
     clearTimeout(this._cardTimer); this._cardTimer = 0;
-    await this.mcStore.save();
+    return (this._cardFlush = this._flushCard());
+  }
+  /* Termina lo que quede por guardar de la tarjeta actual (escritura reciente del juego o guardado a medias). */
+  async settleCard() {
+    if (this._cardTimer) await this.flushCard(); else if (this._cardFlush) await this._cardFlush;
+  }
+  async _flushCard() {
+    const saved = await this.mcStore.save();
     this._cardPendingFolder = !!SaveFolder.handle;
     const toFolder = await this.flushCardToFolder(false);
+    if (!saved && !toFolder) {
+      this.emit("status", { level: "err", text: "¡La partida NO se ha guardado! El navegador no deja escribir (¿sin espacio o en modo privado?). Usa \"Exportar\" en la Memory Card antes de cerrar." });
+      return;
+    }
     this.emit("status", { level: "info", text: "Partida guardada en la Memory Card" + (toFolder ? " (carpeta)" : "") });
   }
   /* Lee la tarjeta de la carpeta; null si no hay permiso todavía (entonces no se escribe nada en la carpeta
@@ -8498,7 +8709,8 @@ class CubeEmulator {
         return false;
       }
     }
-    const ok = await SaveFolder.writeCard(this.disc.boot.gameId, this.mcStore.data, interactive);
+    const disc = this.disc, ok = await SaveFolder.writeCard(disc.boot.gameId, this.mcStore.data, interactive);
+    if (this.disc !== disc) return ok;                       // se cambió de juego mientras se escribía
     if (ok) this._cardPendingFolder = false;
     else if (!interactive) this.emit("cardPermission", true);
     return ok;
@@ -8510,7 +8722,10 @@ class CubeEmulator {
     return { blob: new Blob([this.mcStore.data], { type: "application/octet-stream" }), name: gid + "_MemoryCardA.raw" };
   }
   async importCard(buf) {
-    await this.mcStore.importBytes(buf);
+    // Cualquier otro archivo (.gci, una ISO…) sustituía a la tarjeta y se perdían las partidas
+    if (!MC_VALID_SIZES.includes(buf.length) || !(mcHeaderOk(buf) || mcIsBlank(buf)))
+      throw new Error("El archivo no es una Memory Card .raw válida; la tarjeta actual no se ha tocado.");
+    if (!await this.mcStore.importBytes(buf)) this.emit("status", { level: "warn", text: "El navegador no ha podido guardar la tarjeta importada: solo durará hasta cerrar la pestaña." });
     this.attachCard();
     if (this.disc && SaveFolder.handle) await SaveFolder.writeCard(this.disc.boot.gameId, this.mcStore.data, true);
   }
@@ -9477,7 +9692,7 @@ function renderPerfHud(el, history, running) {
     try {
       const d = await emu.loadIso(file, $("bnrCanvas"));
       showGame(d);
-      rememberGame(d, handle || null);
+      rememberGame(d, handle || null).catch(e => console.warn("Recientes:", e));
       if (d.compat.compatible) setOverlay(true, "Listo — pulsa ▶ Jugar", "Entry point " + hex32(d.dol.entryPoint), 15, false);
       else setOverlay(true, "Esta imagen no se puede arrancar", d.compat.checks.filter(c => !c.ok).map(c => c.label).join(" • "), 0, false);
     } catch (err) {
@@ -9614,7 +9829,7 @@ function renderPerfHud(el, history, running) {
     if (st !== "playing" && !emu.stats.hasVideo) setOverlay(!!emu.disc || st === "empty");
   });
 
-  emu.on("status", ({ level, text }) => { if (level === "info") toast(escapeHtml(text)); else banner(level, escapeHtml(text)); });
+  emu.on("status", ({ level, text, clear }) => { if (clear) banner(null); if (level === "info") toast(escapeHtml(text)); else banner(level, escapeHtml(text)); });
 
   /* La carpeta de guardado necesita un clic para renovar el permiso: el siguiente clic o tecla lo pide y guarda. */
   let cardPermAsked = false;
@@ -9629,7 +9844,10 @@ function renderPerfHud(el, history, running) {
     window.addEventListener("pointerdown", retry, true); window.addEventListener("keydown", retry, true);
   });
   // Si se cierra la pestaña con una escritura pendiente, se guarda ya (IndexedDB) en vez de esperar al temporizador.
-  window.addEventListener("pagehide", () => { if (emu._cardTimer) emu.flushCard(); });
+  const flushNow = () => { if (emu._cardTimer) emu.flushCard(); };
+  window.addEventListener("pagehide", flushNow);
+  // En ChromeOS y Android la pestaña puede morir en segundo plano sin "pagehide"
+  if (document.addEventListener) document.addEventListener("visibilitychange", () => { if (document.hidden) flushNow(); });
 
   emu.on("stats", st => {
     const speed = st.speedPct < 10 ? st.speedPct.toFixed(1) : Math.round(st.speedPct);
@@ -9650,11 +9868,14 @@ function renderPerfHud(el, history, running) {
 
   /* ---------------- estados guardados ---------------- */
   const stateBtns = ["btnStateSave", "btnStateLoad", "btnStateExport", "btnStateImport"];
+  let stateBusy = false;                         // F2/F4 repetidos mientras se comprime el anterior
   async function stateAction(fn, okMsg) {
+    if (stateBusy) return;
+    stateBusy = true;
     for (const b of stateBtns) $(b).disabled = true;
     try { const r = await fn(); if (okMsg) toast(okMsg(r), null, 6000); }
     catch (e) { banner("err", "<strong>Estado:</strong> " + escapeHtml(e.message)); }
-    finally { for (const b of stateBtns) $(b).disabled = !emu.disc; }
+    finally { stateBusy = false; for (const b of stateBtns) $(b).disabled = !emu.disc; }
   }
   const doSave = () => stateAction(() => emu.saveState(), b => `Estado guardado (${(b.length / 1048576).toFixed(1)} MB). F4 o "Cargar estado" vuelve aquí.`);
   const doLoad = (bytes) => stateAction(() => emu.loadState(bytes), h => {
@@ -9874,8 +10095,10 @@ function renderPerfHud(el, history, running) {
   $("cardInput").addEventListener("change", async e => {
     const f = e.target.files[0]; e.target.value = "";
     if (!f) return;
-    await emu.importCard(new Uint8Array(await f.arrayBuffer()));
-    $("cardState").textContent = "Importada: " + f.name;
+    try {
+      await emu.importCard(new Uint8Array(await f.arrayBuffer()));
+      $("cardState").textContent = "Importada: " + f.name;
+    } catch (err) { banner("err", "<strong>No se pudo importar " + escapeHtml(f.name) + ":</strong> " + escapeHtml(err.message)); }
   });
   $("btnCardExport").addEventListener("click", async () => {
     const r = await emu.exportCard();

@@ -1,6 +1,8 @@
 /* WasmCube — lectura de imagen ISO/GCM y parsers de cabeceras (boot.bin, DOL, FST, banner). */
 "use strict";
 
+const DISC_RETRY_MS = [100, 400, 1500];     // esperas entre reintentos de una lectura fallida
+
 /* Lector por streaming con caché LRU de bloques: la ISO nunca se carga entera en RAM
  * (importante en Chromebooks de 4 GB) y las lecturas repetidas del DVD no tocan disco. */
 class DiscStreamReader {
@@ -13,6 +15,17 @@ class DiscStreamReader {
     this.runBlocks = 4; this.pending = new Map(); this.lastIdx = -2;
     this.lastBlock = Math.ceil(this.size / this.blockSize);
   }
+  /* Lee del archivo con reintentos: un disco externo que se duerme o una unidad de red fallan a veces una sola vez, y
+   * sin reintentar el juego recibía un error de lectura del DVD y se quedaba en su pantalla de error. */
+  async _read(off, end) {
+    for (let i = 0; ; i++) {
+      try { return new Uint8Array(await this.file.slice(off, end).arrayBuffer()); }
+      catch (e) {
+        if (i >= DISC_RETRY_MS.length) throw new Error("No se puede leer el archivo del juego (¿se movió, se borró o se desconectó el disco?). Vuelve a cargarlo.", { cause: e });
+        await new Promise(r => setTimeout(r, DISC_RETRY_MS[i]));
+      }
+    }
+  }
   _put(idx, b) {
     this.cache.delete(idx); this.cache.set(idx, b);
     while (this.cache.size > this.maxBlocks) this.cache.delete(this.cache.keys().next().value);
@@ -23,8 +36,7 @@ class DiscStreamReader {
     let n = 0;
     while (n < this.runBlocks && idx + n < this.lastBlock && !this.cache.has(idx + n) && !this.pending.has(idx + n)) n++;
     if (!n) return null;
-    const p = this.file.slice(idx * bs, Math.min(this.size, (idx + n) * bs)).arrayBuffer().then(buf => {
-      const all = new Uint8Array(buf);
+    const p = this._read(idx * bs, Math.min(this.size, (idx + n) * bs)).then(all => {
       this.totalBytesRead += all.length;
       for (let k = 0; k < n && k * bs < all.length; k++) this._put(idx + k, all.subarray(k * bs, Math.min(all.length, (k + 1) * bs)));
     }).finally(() => { for (let k = 0; k < n; k++) if (this.pending.get(idx + k) === p) this.pending.delete(idx + k); });
@@ -50,7 +62,7 @@ class DiscStreamReader {
       b = this.cache.get(idx);
       if (!b) {                                        // expulsado antes de usarlo: se lee solo
         const off = idx * this.blockSize;
-        b = new Uint8Array(await this.file.slice(off, Math.min(this.size, off + this.blockSize)).arrayBuffer());
+        b = await this._read(off, Math.min(this.size, off + this.blockSize));
         this.totalBytesRead += b.length; this._put(idx, b);
       }
     }
@@ -77,7 +89,7 @@ class DiscStreamReader {
     const out = new Uint8Array(len);
     // Lecturas grandes (carga del DOL, DMAs de varios MB) van directas, sin ensuciar la caché.
     if (len > this.blockSize * 4) {
-      out.set(new Uint8Array(await this.file.slice(off, off + len).arrayBuffer()));
+      out.set(await this._read(off, off + len));
       this.totalBytesRead += len;
       return out;
     }

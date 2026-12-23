@@ -103,7 +103,9 @@ class InputManager {
   }
   static axis(v) { return Math.max(0, Math.min(255, Math.round(128 + v * 127))); }
   static firstPad() {
-    const pads = (typeof navigator !== "undefined" && navigator.getGamepads) ? navigator.getGamepads() : [];
+    let pads = [];
+    // Dentro de un iframe sin permiso para mandos getGamepads() lanza: no debe parar la emulación
+    try { if (typeof navigator !== "undefined" && navigator.getGamepads) pads = navigator.getGamepads(); } catch { /* sin mandos */ }
     for (const gp of pads) if (gp && gp.connected) return gp;
     return null;
   }
@@ -140,7 +142,9 @@ class InputManager {
       else if (v >= 0.5) buttons |= ctl.bit;
     }
     const cl = x => x > 1 ? 1 : x < -1 ? -1 : x;
-    s.buttons = this.enabled ? buttons : 0;
+    // Con un diálogo abierto (ayuda, controles) el juego no recibe nada: antes los sticks y gatillos sí pasaban
+    if (!this.enabled) { buttons = 0; l = r = 0; st.sx = st.sy = st.cx = st.cy = 0; }
+    s.buttons = buttons;
     s.stickX = InputManager.axis(cl(st.sx)); s.stickY = InputManager.axis(cl(st.sy));
     s.cX = InputManager.axis(cl(st.cx)); s.cY = InputManager.axis(cl(st.cy));
     s.l = Math.round(l * 255); s.r = Math.round(r * 255);
