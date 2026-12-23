@@ -32,6 +32,7 @@ con doble clic (`file://`). Licencia MIT.
 | `?res=1..4` | Resolución interna |
 | `?audio=0` | Sin sonido |
 | `?speed=max` | Sin limitador |
+| `?jit=wasm\|mix` | JIT a WebAssembly: todo, o solo los bloques con bucles (experimental) |
 
 ## Mapa del código (`js/core/`)
 - **`bus.js`**

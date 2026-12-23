@@ -110,7 +110,7 @@ function setup(mode, prog) {
     cpu.gqr[2] = 7 | (4 << 8);            // escritura s16
     cpu.fpr[4] = cpu.ps1[4] = 0.5;
     // En Node se compila en el acto; en el navegador, de forma asíncrona (como en el emulador)
-    if (mode === "wasm") { cpu.enableWasmJit(true); cpu.wasmJit.sync = typeof process !== "undefined"; }
+    if (mode !== "js") { cpu.enableWasmJit(true); cpu.wasmJit.sync = typeof process !== "undefined"; cpu.wasmJit.onlyLoops = mode === "mix"; }
     return { bus, cpu };
   });
 }
@@ -137,10 +137,10 @@ async function measure(mode, prog) {
   const { spawnSync } = require("child_process");
   const med = a => a.slice().sort((x, y) => x - y)[a.length >> 1];
   for (const prog of ["bucle", "tree"]) {
-    const res = { js: [], wasm: [] };
+    const res = { js: [], wasm: [], mix: [] };
     console.log(prog === "tree" ? "— Árbol de funciones (bloques cortos, llamadas)" : "— Bucle de vértices (psq_l/psq_st, funciones hoja)");
     for (let r = 0; r < rounds; r++) {
-      for (const mode of ["js", "wasm"]) {
+      for (const mode of ["js", "wasm", "mix"]) {
         const out = spawnSync(process.execPath, [__filename, String(secs)], { env: { ...process.env, ONE: mode + ":" + prog }, encoding: "utf8" }).stdout;
         const m = /RESULT ([\d.]+)(.*)/.exec(out || "");
         const mips = m ? +m[1] : 0;
@@ -148,6 +148,7 @@ async function measure(mode, prog) {
         console.log(`${mode.padEnd(4)} ronda ${r + 1}: ${mips.toFixed(1)} MIPS${m ? m[2] : "  (falló: " + out + ")"}`);
       }
     }
-    console.log(`Mediana: JS ${med(res.js).toFixed(1)} MIPS, Wasm ${med(res.wasm).toFixed(1)} MIPS (${((med(res.wasm) / med(res.js) - 1) * 100).toFixed(1)} %)`);
+    const pct = x => ((med(x) / med(res.js) - 1) * 100).toFixed(1);
+    console.log(`Mediana: JS ${med(res.js).toFixed(1)} MIPS, Wasm ${med(res.wasm).toFixed(1)} (${pct(res.wasm)} %), mixto ${med(res.mix).toFixed(1)} (${pct(res.mix)} %)`);
   }
 })();

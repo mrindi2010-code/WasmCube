@@ -203,6 +203,10 @@ Licencia MIT: no copiar código GPL (Dolphin); escribir a partir de la documenta
     un estado el JIT tarda unos segundos en calentar. Con los cambios: Sunshine ~100 % estable (24-26 fps).
   - JIT: enlace directo dentro del código compilado, quitar comprobaciones por instrucción y registrar las variables locales de los registros.
   - Revisar `bus.checkEvents` y la temporización.
+  - JIT a Wasm integrado (opcional): `?jit=wasm` (todo) o `?jit=mix` (solo bloques con bucles). Registros en locales,
+    enlace directo entre bloques del mismo lote (`return_call`), bucles internos como `loop` de Wasm y un único
+    despachador que importa la tabla. En Chromium sin ventana: bucle psq +45 % (wasm) / +26 % (mix); árbol de 63
+    funciones −20 % (wasm) / igual (mix, no pasa nada a Wasm). Falta medir RE4 enchufado antes de activarlo por defecto.
 - WebGL: menos cambios de estado y de `bufferData` por lote; agrupar dibujos con el mismo programa.
 - Probar `cpuShare` más alto (0,92) en el perfil "PC potente".
 - Estados guardados: guardar también la EFB de la GPU para que el primer frame tras cargar no salga vacío.

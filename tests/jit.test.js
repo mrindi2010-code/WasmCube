@@ -74,6 +74,8 @@ const MID = [
   () => ((16 << 26) | (pick([4, 12, 16, 18, 0, 2, 8, 10]) << 21) | (ri(32) << 16) | pick([8, 12, 16, 20])) >>> 0, // bc hacia delante
   () => ((19 << 26) | (pick([12, 4]) << 21) | (ri(32) << 16) | (16 << 1)) >>> 0,                          // beqlr/bnelr
   pos => ((16 << 26) | (pick([16, 16, 0, 8, 4, 12]) << 21) | (ri(32) << 16) | ((-pos * 4) & 0xFFFC)) >>> 0, // vuelta al inicio
+  // vuelta a una instrucción intermedia (bucle interno del superbloque)
+  pos => ((16 << 26) | (pick([16, 16, 0, 8, 4, 12]) << 21) | (ri(32) << 16) | ((-(1 + ri(Math.max(1, pos - 1))) * 4) & 0xFFFC)) >>> 0,
 ];
 
 (async () => {

@@ -40,20 +40,62 @@ function wjSec(out, id, body) { out.push(id); wjU(out, body.length); for (const 
 const WJ_F64B = new Float64Array(1), WJ_F64U8 = new Uint8Array(WJ_F64B.buffer);
 
 /* Importaciones (índices de función) */
+const WJ_IMPORTS = 14;                  // funciones importadas por cada módulo de bloques (WI)
 const WI = { R8: 0, R16: 1, R32: 2, W8: 3, W16: 4, W32: 5, RF32: 6, RF64: 7, WF64: 8, CW: 9, VEC: 10, PSL: 11, PSS: 12, EX: 13 };
+
+/* ¿Soporta el motor llamadas de cola? (Chrome 112+, Node 20+). Sin ellas no hay enlaces directos entre bloques del
+ * mismo módulo (todo va por el despachador). */
+const WJ_TAILCALL = (() => {
+  try {
+    return typeof WebAssembly === "object" && WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0,
+      1, 5, 1, 0x60, 0, 1, 0x7F, 3, 2, 1, 0, 10, 6, 1, 4, 0, 0x12, 0, 0x0B]));
+  } catch (e) { return false; }
+})();
+
+/* ¿Se puede traducir el bloque? No: palabras a cero (las vigila el intérprete), bucles de espera (el despachador los
+ * salta) y bucles de caché (el intérprete se los salta enteros). */
+function wjCanTranslate(cpu, insns) {
+  for (const d of insns) {
+    if (d.raw === 0) return false;
+    if (d.kind !== OP.BC || d.aa) continue;
+    const t = (d.pc + d.branchImm) >>> 0;
+    if (!cpu.isCodeAddr(t) || !(d.branchImm < 0 && d.branchImm >= -64)) continue;
+    if (d._idle === undefined) d._idle = cpu.idleLoopLoads(d, t);
+    if (d._idle) return false;
+    if ((d.rd & 0x16) === 0x10 && cpu.analyzeCacheLoop(d, t)) return false;
+  }
+  return true;
+}
+
+/* ¿El bloque vuelve a su propio inicio (b/bc sin enlace)? Ahí Wasm gana con claridad: los registros se quedan en
+ * locales durante todas las vueltas. En código de llamadas cortas el JIT a JS de V8 actual es igual o más rápido. */
+// ¿Tiene el bloque algún bucle (salto hacia atrás a su inicio o a una instrucción suya)? Es lo que el modo mixto
+// pasa a Wasm: ahí los registros en locales ganan; en código con muchas llamadas cortas gana el JIT a JS.
+function wjHasSelfLoop(insns) {
+  const start = insns[0].pc >>> 0, end = insns[insns.length - 1].pc >>> 0;
+  for (const d of insns) {
+    if ((d.kind !== OP.B && d.kind !== OP.BC) || d.lk) continue;
+    const t = d.aa ? (d.branchImm >>> 0) : ((d.pc + d.branchImm) >>> 0);
+    if (t >= start && t <= (d.pc >>> 0) && t <= end) return true;
+  }
+  return false;
+}
 
 /* Despachador en Wasm: run(ranura, cnt, lim) llama al bloque de esa ranura de la tabla y sigue con el que este le
  * devuelva hasta que devuelva -1. Es el único módulo que importa la tabla de enlaces: V8 guarda en cada instancia que
  * la importa una copia de 65 536 entradas (~1,5 MB), y con un módulo por lote eso se comía la memoria. */
 function wjDispatcherBytes() {
   const o = [0, 97, 115, 109, 1, 0, 0, 0];
-  wjSec(o, 1, [2, 0x60, 2, 0x7F, 0x7F, 2, 0x7F, 0x7F, 0x60, 3, 0x7F, 0x7F, 0x7F, 1, 0x7F]);
-  const imp = [1]; wjStr(imp, "e"); wjStr(imp, "t"); imp.push(0x01, 0x70, 0x00); wjU(imp, WJ_SLOTS);
+  wjSec(o, 1, [2, 0x60, 2, 0x7F, 0x7F, 1, 0x7F, 0x60, 3, 0x7F, 0x7F, 0x7F, 1, 0x7F]);
+  const imp = [2]; wjStr(imp, "e"); wjStr(imp, "t"); imp.push(0x01, 0x70, 0x00); wjU(imp, WJ_SLOTS);
+  wjStr(imp, "e"); wjStr(imp, "m"); imp.push(0x02, 0x01); wjU(imp, WJ_MEM_PAGES); wjU(imp, WJ_MEM_MAX);
   wjSec(o, 2, imp);
   wjSec(o, 3, [1, 1]);
   const ex = [1]; wjStr(ex, "run"); ex.push(0, 0); wjSec(o, 7, ex);
-  // (param slot cnt lim): loop { cnt, slot = call_indirect(cnt, lim, slot); br_if slot >= 0 } → cnt
-  const body = [0, 0x03, 0x40, 0x20, 1, 0x20, 2, 0x20, 0, 0x11, 0, 0, 0x21, 0, 0x21, 1, 0x20, 0, 0x41, 0, 0x4E, 0x0D, 0, 0x0B, 0x20, 1, 0x0B];
+  // (param slot cnt lim): loop { slot = call_indirect(cnt, lim, slot); cnt = mem[WJ_CNT]; br_if slot >= 0 } → cnt
+  const body = [0, 0x03, 0x40, 0x20, 1, 0x20, 2, 0x20, 0, 0x11, 0, 0, 0x21, 0, 0x41, 0, 0x28, 2];
+  wjU(body, WJ_WORDS + 28);
+  body.push(0x21, 1, 0x20, 0, 0x41, 0, 0x4E, 0x0D, 0, 0x0B, 0x20, 1, 0x0B);
   const code = [1]; wjU(code, body.length); code.push(...body); wjSec(o, 10, code);
   return new Uint8Array(o);
 }
@@ -62,7 +104,7 @@ function wjDispatcherBytes() {
  * o de caché, palabras a cero). Las instrucciones raras que no se traducen las ejecuta el intérprete sin salir del bloque.
  * Va en dos pasadas: la primera solo averigua qué registros usa y escribe el bloque, porque cada llamada al intérprete
  * tiene que guardarlos antes y volver a leerlos después. */
-function wjTranslate(cpu, insns, pre) {
+function wjTranslate(cpu, insns, pre, links) {
   const n = insns.length, bus = cpu.bus, SZ = MEM1_SIZE, LCB = MEM1_SIZE + ARAM_SIZE;
   for (const d of insns) { d._jin = false; if (d.raw === 0) return null; }
   const start = insns[0].pc >>> 0;
@@ -85,14 +127,23 @@ function wjTranslate(cpu, insns, pre) {
   const mem = (o, off) => { c.push(o, 0); wjU(c, off); };   // alineación 1: el Gekko admite accesos sin alinear
   const call = f => { c.push(0x10); wjU(c, f); };
   // Registros del Gekko en locales (se cargan al entrar si se usan, se guardan al salir si se escriben)
-  const rg = r => { used.add(WL.R0 + r); get(WL.R0 + r); };
-  const wg = r => { used.add(WL.R0 + r); dirty.add(WL.R0 + r); set(WL.R0 + r); };
-  const sp = l => { used.add(l); get(l); };                    // CR, XER, LR, CTR
-  const wsp = l => { used.add(l); dirty.add(l); set(l); };
-  const rf = r => { used.add(WL.F0 + r); get(WL.F0 + r); };
-  const wf = r => { used.add(WL.F0 + r); dirty.add(WL.F0 + r); set(WL.F0 + r); };
-  const rq = r => { used.add(WL.Q0 + r); get(WL.Q0 + r); };
-  const wq = r => { used.add(WL.Q0 + r); dirty.add(WL.Q0 + r); set(WL.Q0 + r); };
+  // Un registro que se escribe antes de leerse y antes de cualquier salida (o llamada al intérprete) no hace falta
+  // cargarlo en el prólogo: ninguna salida guardaría su valor sin haberlo escrito antes (writeFirst).
+  const seen = new Set(), writeFirst = new Set();
+  let exitSeen = false;
+  const acc = (l, w) => {
+    used.add(l);
+    if (!seen.has(l)) { seen.add(l); if (w && !exitSeen) writeFirst.add(l); }
+    if (w) dirty.add(l);
+  };
+  const rg = r => { acc(WL.R0 + r, false); get(WL.R0 + r); };
+  const wg = r => { acc(WL.R0 + r, true); set(WL.R0 + r); };
+  const sp = l => { acc(l, false); get(l); };                  // CR, XER, LR, CTR
+  const wsp = l => { acc(l, true); set(l); };
+  const rf = r => { acc(WL.F0 + r, false); get(WL.F0 + r); };
+  const wf = r => { acc(WL.F0 + r, true); set(WL.F0 + r); };
+  const rq = r => { acc(WL.Q0 + r, false); get(WL.Q0 + r); };
+  const wq = r => { acc(WL.Q0 + r, true); set(WL.Q0 + r); };
   const IF = (t = 0x40) => { op(0x04, t); dep++; };
   const ELSE = () => op(0x05);
   const END = () => { op(0x0B); dep--; };
@@ -103,8 +154,20 @@ function wjTranslate(cpu, insns, pre) {
   };
   const fround = () => op(0xB6, 0xBB);               // f64 → f32 → f64 (Math.fround)
   // Salida del bloque: suma las instrucciones de esta pasada, guarda el PC de destino y va al epílogo
-  const exitTo = (k, emitPc) => { get(WL.CNT); I(k); op(0x6A); set(WL.CNT); emitPc(); set(WL.NPC); op(0x0C); wjU(c, 1 + dep); };
-  const exitConst = (k, pc) => exitTo(k, () => I(pc | 0));
+  // HP lleva a qué destino fijo enlazar directamente (índice en `direct`) o -1 (destino dinámico: por la tabla)
+  const direct = [], directIdx = new Map();
+  const exitTo = (k, emitPc, id = -1) => {
+    exitSeen = true; get(WL.CNT); I(k); op(0x6A); set(WL.CNT); emitPc(); set(WL.NPC); I(id); set(WL.HP); op(0x0C); wjU(c, 1 + dep);
+  };
+  const exitConst = (k, pc) => {
+    const t = pc >>> 0;
+    let id = -1;
+    if (links && links.has(t)) {                     // el destino va en el mismo módulo: llamada de cola directa
+      id = directIdx.get(t);
+      if (id === undefined) { id = direct.length; direct.push([t, links.get(t)]); directIdx.set(t, id); }
+    }
+    exitTo(k, () => I(pc | 0), id);
+  };
   // ¿p (local P) dentro de MEM1 con `extra` bytes más? (sin signo)
   const inMem = extra => { get(WL.EA); I(0x80000000 | 0); op(0x6B); tee(WL.P); I(SZ - extra); op(0x49); };
   const codeCheck = (plus) => {                      // escritura en una página con código → bus.codeWrite
@@ -164,11 +227,12 @@ function wjTranslate(cpu, insns, pre) {
     get(WL.T); I(0x1FFFFFFF); op(0x71); I(0x100); op(0x6B); I(SZ - 0x100); op(0x49, 0x71);
   };
   const selfLoop = k => {                            // vuelta al inicio: sigue en el loop si queda margen y el código no cambió
+    exitSeen = true;
     get(WL.CNT); I(k + 1); op(0x6A); tee(WL.CNT); get(WL.LIM); op(0x48);
     I(0); mem(0x28, WJ_PAGEGEN + pg0 * 4); I(g0 | 0); op(0x46, 0x71);
     I(0); mem(0x28, WJ_PAGEGEN + pg1 * 4); I(g1 | 0); op(0x46, 0x71);
     op(0x0D); wjU(c, dep);                           // br_if al loop
-    I(start | 0); set(WL.NPC); op(0x0C); wjU(c, 1 + dep);
+    I(start | 0); set(WL.NPC); I(-1); set(WL.HP); op(0x0C); wjU(c, 1 + dep);
   };
   const isCodeConst = t => cpu.isCodeAddr(t);
   const idxOf = new Map(insns.map((d, i) => [d.pc >>> 0, i]));
@@ -176,17 +240,56 @@ function wjTranslate(cpu, insns, pre) {
   // los registros escritos y después se vuelven a leer todos los usados. Si era un salto o paró la CPU, se sale sin
   // enlazar (puede haber cambiado el MSR: sc, rfi, mtmsr).
   const fb = k => {
+    exitSeen = true;
     const d = insns[k];
     for (const l of preDirty) { I(0); get(l); mem(isF(l) ? 0x39 : 0x36, addr(l)); }
     I(d.pc | 0); I(d.raw | 0); call(WI.EX); set(WL.S);
     for (const l of preUsed) { I(0); mem(isF(l) ? 0x2B : 0x28, addr(l)); set(l); }
-    const out = () => { I(0); set(WL.LIM); get(WL.CNT); I(k + 1); op(0x6A); set(WL.CNT); I(0); mem(0x28, WJ_WORDS + 16); set(WL.NPC); op(0x0C); wjU(c, 1 + dep); };
+    const out = () => { I(0); set(WL.LIM); get(WL.CNT); I(k + 1); op(0x6A); set(WL.CNT); I(0); mem(0x28, WJ_WORDS + 16); set(WL.NPC); I(-1); set(WL.HP); op(0x0C); wjU(c, 1 + dep); };
     if (d.isTerm) out(); else { get(WL.S); IF(); out(); END(); }
   };
   const brT = d => d.aa ? (d.branchImm >>> 0) : ((d.pc + d.branchImm) >>> 0);
 
+  // Bucles internos: un b/bc sin enlace de la instrucción k a una j anterior (0 < j ≤ k) del propio bloque. Cada uno es
+  // un `loop` de Wasm de j a k; tienen que estar anidados (los que se cruzan con otro ya aceptado salen del bloque).
+  const loops = [];
+  for (let k = 0; k < n; k++) {
+    const d = insns[k];
+    if ((d.kind !== OP.B && d.kind !== OP.BC) || d.lk) continue;
+    const t = brT(d), j = idxOf.get(t);
+    if (j === undefined || j === 0 || j > k || !isCodeConst(t)) continue;
+    const L = loops.find(x => x.j === j);
+    if (L) { if (k > L.k) L.k = k; continue; }
+    loops.push({ j, k, level: 0 });
+  }
+  for (let i = 0; i < loops.length; i++) {          // fuera los que se cruzan (ni dentro ni fuera de uno anterior)
+    const a = loops[i];
+    if (loops.some((b, x) => x < i && !b.bad && a.j < b.j && a.k >= b.j && a.k < b.k)) a.bad = true;
+    else if (loops.some((b, x) => x < i && !b.bad && b.j < a.j && b.k >= a.j && b.k < a.k)) a.bad = true;
+  }
+  const loopAt = new Map(loops.filter(L => !L.bad).map(L => [L.j, L]));
+  const innerLoop = (k, L, t) => {                   // vuelta a la instrucción L.j del bloque
+    exitSeen = true;
+    // cnt lleva las instrucciones como si cada pasada empezara en 0: al volver a j se descuentan las j que la
+    // siguiente salida contará de más (y se suman si al final no se vuelve)
+    get(WL.CNT); I(k + 1 - L.j); op(0x6A); tee(WL.CNT); I(L.j); op(0x6A); get(WL.LIM); op(0x48);
+    I(0); mem(0x28, WJ_PAGEGEN + pg0 * 4); I(g0 | 0); op(0x46, 0x71);
+    I(0); mem(0x28, WJ_PAGEGEN + pg1 * 4); I(g1 | 0); op(0x46, 0x71);
+    op(0x0D); wjU(c, dep - L.level);
+    get(WL.CNT); I(L.j); op(0x6A); set(WL.CNT); I(t | 0); set(WL.NPC); I(-1); set(WL.HP); op(0x0C); wjU(c, 1 + dep);
+  };
+  const open = k => {
+    const ls = loops.filter(L => !L.bad && L.j === k).sort((a, b) => b.k - a.k);
+    for (const L of ls) { op(0x03, 0x40); dep++; L.level = dep; }
+  };
+  const close = k => {
+    const ls = loops.filter(L => !L.bad && L.k === k).sort((a, b) => b.j - a.j);
+    for (const L of ls) { op(0x0B); dep--; }
+  };
+
   for (let k = 0; k < n; k++) {
     const d = insns[k], rd = d.rd, ra = d.ra, rb = d.rb, K = d.kind;
+    open(k);
     switch (K) {
       case OP.NOP: break;
       case OP.ADDI: case OP.ADDIS: {
@@ -508,6 +611,7 @@ function wjTranslate(cpu, insns, pre) {
         if (!isCodeConst(t)) { fb(k); break; }
         if (d.lk) { I((d.pc + 4) | 0); wsp(WL.LR); }
         if (!d.lk && t === start) { d._jin = true; selfLoop(k); break; }
+        if (!d.lk && loopAt.has(idxOf.get(t)) && idxOf.get(t) <= k) { d._jin = true; innerLoop(k, loopAt.get(idxOf.get(t)), t); break; }
         exitConst(k + 1, t); break;
       }
       case OP.BC: {
@@ -524,7 +628,10 @@ function wjTranslate(cpu, insns, pre) {
         const hasCond = bcond(bo, bi);
         if (!hasCond) I(1);
         IF();
-        if (!d.lk && t === start) { d._jin = true; selfLoop(k); } else exitConst(k + 1, t);
+        const jt = idxOf.get(t);
+        if (!d.lk && t === start) { d._jin = true; selfLoop(k); }
+        else if (!d.lk && loopAt.has(jt) && jt <= k) { d._jin = true; innerLoop(k, loopAt.get(jt), t); }
+        else exitConst(k + 1, t);
         END();
         if (k === n - 1) exitConst(k + 1, fall);
         break;
@@ -545,15 +652,16 @@ function wjTranslate(cpu, insns, pre) {
       default:
         fb(k);
     }
+    close(k);
   }
   exitConst(n, (insns[n - 1].pc + 4) | 0);
 
   // Prólogo (cargar lo usado) + block $exit { loop $top { cuerpo } } + epílogo (guardar lo escrito, enlazar)
-  if (!pre) return wjTranslate(cpu, insns, { used, dirty });
+  if (!pre) return wjTranslate(cpu, insns, { used, dirty, writeFirst }, links);
   const out = [];
   wjU(out, 3); wjU(out, WJ_I32_LOCALS); out.push(0x7F); wjU(out, 1); out.push(0x7E); wjU(out, WJ_F64_LOCALS); out.push(0x7C);
   const sorted = [...used].sort((a, b) => a - b);
-  for (const l of sorted) { out.push(0x41, 0); out.push(isF(l) ? 0x2B : 0x28, isF(l) ? 3 : 2); wjU(out, addr(l)); out.push(0x21); wjU(out, l); }
+  for (const l of sorted) { if (pre.writeFirst.has(l)) continue; out.push(0x41, 0); out.push(isF(l) ? 0x2B : 0x28, isF(l) ? 3 : 2); wjU(out, addr(l)); out.push(0x21); wjU(out, l); }
   out.push(0x02, 0x40, 0x03, 0x40);
   for (const b of c) out.push(b);
   out.push(0x0B, 0x0B);
@@ -564,15 +672,31 @@ function wjTranslate(cpu, insns, pre) {
   out.push(0x41, 0, 0x20); wjU(out, WL.NPC); out.push(0x36, 2); wjU(out, WJ_WORDS + 16);   // pc
   // Enlace: si quedan instrucciones y la ranura del destino lleva su PC, se devuelve esa ranura y el despachador Wasm
   // llama a ese bloque sin volver a JS; si no, -1 (con MSR[FP] apagado no se enlaza: el destino podría usar la FPU y
-  // tiene que pasar por el despachador de JS). Devuelve (instrucciones, ranura).
+  // tiene que pasar por el despachador de JS). Devuelve la ranura; las instrucciones quedan en WJ_WORDS+28.
   out.push(0x41, 0x7F, 0x21, WL.V);
   out.push(0x20, WL.CNT, 0x20, WL.LIM, 0x48, 0x41, 0, 0x28, 2); wjU(out, WJ_WORDS + 20);
   out.push(0x41, 13, 0x76, 0x41, 1, 0x71, 0x71, 0x04, 0x40);
+  if (direct.length) {
+    // Destinos fijos del mismo módulo: br_table por HP; si la ranura sigue llevando ese PC, return_call directo
+    // (sin pasar por el despachador ni por call_indirect). Si no, sigue al camino de la tabla.
+    const m = direct.length;
+    out.push(0x02, 0x40); for (let i = 0; i < m; i++) out.push(0x02, 0x40);
+    out.push(0x20, WL.HP, 0x0E); wjU(out, m); for (let i = 0; i <= m; i++) wjU(out, i);
+    for (let i = 0; i < m; i++) {
+      const [t, f] = direct[i];
+      out.push(0x0B, 0x41, 0); out.push(0x28, 2); wjU(out, WJ_TAGS + ((t >>> 2) & (WJ_SLOTS - 1)) * 4);
+      out.push(0x41); wjS(out, t | 0); out.push(0x46, 0x04, 0x40);
+      out.push(0x20, WL.CNT, 0x20, WL.LIM, 0x12); wjU(out, f); out.push(0x0B);
+      out.push(0x0C); wjU(out, m - 1 - i);
+    }
+    out.push(0x0B);
+  }
   out.push(0x20, WL.NPC, 0x41, 2, 0x76, 0x41); wjS(out, WJ_SLOTS - 1); out.push(0x71, 0x22, WL.T);
   out.push(0x41, 2, 0x74, 0x28, 2); wjU(out, WJ_TAGS); out.push(0x20, WL.NPC, 0x46, 0x04, 0x40);
   out.push(0x20, WL.T, 0x21, WL.V);
   out.push(0x0B, 0x0B);
-  out.push(0x20, WL.CNT, 0x20, WL.V, 0x0B);
+  out.push(0x41, 0, 0x20, WL.CNT, 0x36, 2); wjU(out, WJ_WORDS + 28);
+  out.push(0x20, WL.V, 0x0B);
   return out;
 }
 
@@ -580,7 +704,7 @@ function wjTranslate(cpu, insns, pre) {
 function wjModuleBytes(bodies) {
   const o = [0, 97, 115, 109, 1, 0, 0, 0];
   const I32 = 0x7F, F64 = 0x7C;
-  const types = [[[I32, I32], [I32, I32]], [[I32], [I32]], [[I32, I32], []], [[I32], [F64]], [[I32, F64], []], [[I32], []], [[], []],
+  const types = [[[I32, I32], [I32]], [[I32], [I32]], [[I32, I32], []], [[I32], [F64]], [[I32, F64], []], [[I32], []], [[], []],
     [[I32, I32, I32, I32], []], [[I32, I32], [I32]]];
   const t = []; wjU(t, types.length);
   for (const [p, r] of types) { t.push(0x60); wjU(t, p.length); t.push(...p); wjU(t, r.length); t.push(...r); }
@@ -616,13 +740,15 @@ class WasmJit {
       psl: (r, a, w, i) => cpu.psqLoad(r, u(a), w, i), pss: (r, a, w, i) => cpu.psqStore(r, u(a), w, i),
       ex: (pc, raw) => this.interp(u(pc), u(raw))
     } };
-    this.run = new WebAssembly.Instance(new WebAssembly.Module(wjDispatcherBytes()), { e: { t: this.table } }).exports.run;
+    this.run = new WebAssembly.Instance(new WebAssembly.Module(wjDispatcherBytes()), { e: { t: this.table, m: bus.memory } }).exports.run;
     this.dc = new Map();                     // instrucciones decodificadas para el intérprete, por PC
     new Float64Array(bus.memory.buffer, WJ_DEQ, 64).set(GQR_DEQUANT);
     new Float64Array(bus.memory.buffer, WJ_QNT, 64).set(GQR_QUANT);
-    this.st = new Uint32Array(bus.memory.buffer, WJ_WORDS, 7);
+    this.st = new Uint32Array(bus.memory.buffer, WJ_WORDS, 8);   // cr xer lr ctr pc msr deopt cnt
     this.queue = []; this.inFlight = 0;
     this.sync = false;                       // true: compilar en el acto (pruebas en Node)
+    this.onlyLoops = false;                  // true: solo los bloques con bucle sobre sí mismos (modo mixto)
+    this.skipped = 0;
     this.blocks = 0; this.rejected = 0; this.interpCalls = 0; this.batches = 0; this.stale = 0;
   }
   /* Una instrucción no traducida: los registros especiales pasan de la memoria a la CPU y vuelta. Devuelve 1 si la CPU
@@ -644,7 +770,7 @@ class WasmJit {
       S[0] = c.cr; S[1] = c.xer; S[2] = c.lr; S[3] = c.ctr; S[5] = c.msr;
       let n;
       if (W[ws] === pc) n = run(ws, 0, c.jitLim);          // el bloque está en la tabla: todo dentro de Wasm
-      else { const r = fn(0, c.jitLim); n = r[1] >= 0 ? run(r[1], r[0], c.jitLim) : r[0]; }   // ranura ocupada por otro
+      else { const s = fn(0, c.jitLim); n = s >= 0 ? run(s, S[7], c.jitLim) : S[7]; }   // ranura ocupada por otro
       c.cr = S[0]; c.xer = S[1]; c.lr = S[2]; c.ctr = S[3]; c.pc = S[4];
       // blr/bctr a una dirección basura: lo ejecuta el intérprete (como jit.js)
       if (S[6]) { S[6] = 0; c.execDecoded(c.decode(c.pc, c.bus.read32(c.pc))); return n + 1; }
@@ -655,17 +781,24 @@ class WasmJit {
   enqueue(insns, slot) {
     if (insns.wq) return;
     insns.wq = true;
-    const body = wjTranslate(this.cpu, insns);
-    if (!body) { this.rejected++; return; }
+    if (!wjCanTranslate(this.cpu, insns)) { this.rejected++; return; }
+    if (this.onlyLoops && !wjHasSelfLoop(insns)) { this.skipped++; return; }
     const b = this.bus, pc = insns[0].pc >>> 0, pg = a => ((a & 0x1FFFFFFF) >>> PAGE_SHIFT) % PAGE_COUNT;
     const p0 = pg(pc), p1 = pg(insns[insns.length - 1].pc);
-    this.queue.push({ insns, slot, pc, body, p0, g0: b.pageGen[p0], p1, g1: b.pageGen[p1] });
+    this.queue.push({ insns, slot, pc, p0, g0: b.pageGen[p0], p1, g1: b.pageGen[p1] });
     if (this.queue.length >= WJ_BATCH) this.flush();
   }
   flush() {
     if (!this.queue.length) return;
-    const q = this.queue; this.queue = [];
-    const bytes = wjModuleBytes(q.map(e => e.body));
+    const q0 = this.queue; this.queue = [];
+    // Bloques cuyo código cambió mientras esperaban: fuera. Los demás se traducen ahora, sabiendo qué índice de
+    // función tendrá cada uno en el módulo (enlaces directos entre ellos).
+    const b = this.bus, q = q0.filter(e => b.pageGen[e.p0] === e.g0 && b.pageGen[e.p1] === e.g1);
+    this.stale += q0.length - q.length;
+    if (!q.length) return;
+    const links = WJ_TAILCALL ? new Map(q.map((e, i) => [e.pc, WJ_IMPORTS + i])) : null;
+    const bodies = q.map(e => wjTranslate(this.cpu, e.insns, null, links));
+    const bytes = wjModuleBytes(bodies);
     this.batches++;
     if (this.sync) { this.install(q, new WebAssembly.Instance(new WebAssembly.Module(bytes), this.imports)); return; }
     this.inFlight++;
@@ -685,8 +818,8 @@ class WasmJit {
   }
   /* Para pruebas: compila un bloque suelto en el acto (sin instalarlo en la tabla de enlaces). */
   compileNow(insns) {
+    if (!wjCanTranslate(this.cpu, insns)) return null;
     const body = wjTranslate(this.cpu, insns);
-    if (!body) return null;
     const inst = new WebAssembly.Instance(new WebAssembly.Module(wjModuleBytes([body])), this.imports);
     return this.entry(inst.exports.b0, insns[0].pc >>> 0);
   }

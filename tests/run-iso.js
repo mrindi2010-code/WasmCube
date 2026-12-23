@@ -41,7 +41,10 @@ function writePng(file, W, H, raw, zlib) {
     if (dol.bssSize) bus.mem8.fill(0, dol.bssAddr - MEM1_BASE, dol.bssAddr - MEM1_BASE + dol.bssSize);
     for (const s of dol.sections) bus.mem8.set(await reader.readBytes(s.discOffset, s.size), s.ramAddr - MEM1_BASE);
     cpu.reset(dol.entryPoint);
-    if (process.env.JIT === "wasm" && !cpu.enableWasmJit(true)) throw new Error("JIT a Wasm no disponible");
+    if (process.env.JIT === "wasm" || process.env.JIT === "mix") {
+      if (!cpu.enableWasmJit(true)) throw new Error("JIT a Wasm no disponible");
+      cpu.wasmJit.onlyLoops = process.env.JIT === "mix";
+    }
     globalThis.cardData = new Uint8Array(MC_SIZE).fill(0xFF); globalThis.cardWrites = 0;
     bus.attachMemoryCard(cardData, () => cardWrites++);
   })()`);
@@ -146,7 +149,7 @@ function writePng(file, W, H, raw, zlib) {
     halted: cpu.halted, haltReason: cpu.haltReason, pc: hex32(cpu.pc), lr: hex32(cpu.lr), irqs: cpu.irqCount,
     fields: bus.fieldCount, dvdReads: bus.dvdReads, efbCopies: gx.efbCopies, tris: gx.trisTotal, prims: gx.gxPrimCount,
     gxBytes: bus.devCounts.gx, jitBlocks: cpu.jitBlocks,
-    wasm: cpu.wasmJit && { blocks: cpu.wasmJit.blocks, rejected: cpu.wasmJit.rejected, stale: cpu.wasmJit.stale, batches: cpu.wasmJit.batches, err: cpu.wasmJit.lastError },
+    wasm: cpu.wasmJit && { blocks: cpu.wasmJit.blocks, rejected: cpu.wasmJit.rejected, stale: cpu.wasmJit.stale, batches: cpu.wasmJit.batches, skipped: cpu.wasmJit.skipped, err: cpu.wasmJit.lastError },
     boot: bus.bootActivity, devCounts: bus.devCounts, xfb: hex32(gx.getActiveXfbPhys()) }, null, 1)`));
   console.log("Ãšltimos MMIO:", run("bus.mmioTrace.join(' | ')"));
   console.log("Log HLE:", run("cpu.hleLog.slice(-12).join(' | ')"));

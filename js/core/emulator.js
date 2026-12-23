@@ -71,8 +71,12 @@ class CubeEmulator {
     if (typeof location !== "undefined") this.gfx.gpuVertices = new URLSearchParams(location.search).get("vtx") !== "cpu";
     // ?speed=max quita el limitador de velocidad (pruebas de rendimiento)
     this.speedLimit = typeof location === "undefined" || new URLSearchParams(location.search).get("speed") !== "max";
-    // ?jit=wasm: JIT a WebAssembly (experimental, js/core/wasmjit.js); ?jit=js o sin parámetro: solo el JIT a JS
-    if (typeof location !== "undefined") this.cpu.enableWasmJit(new URLSearchParams(location.search).get("jit") === "wasm");
+    // ?jit=wasm: todo bloque al JIT a WebAssembly (experimental, js/core/wasmjit.js); ?jit=mix: solo los bloques con
+    // bucles, que es donde Wasm gana (+25-45 % en Chromium), y el resto en JS; ?jit=js o sin parámetro: solo el JIT a JS
+    if (typeof location !== "undefined") {
+      const jm = new URLSearchParams(location.search).get("jit");
+      if (this.cpu.enableWasmJit(jm === "wasm" || jm === "mix")) this.cpu.wasmJit.onlyLoops = jm === "mix";
+    }
     this.bus.viIrqEnabled = this.settings.viIrq !== false;
     this.frameSkip = this.settings.frameSkip === "auto" ? p.skip : (parseInt(this.settings.frameSkip, 10) || 0);
     // Controles
